@@ -29,5 +29,5 @@ url.workspace = true
 sysinfo.workspace = true
 
 [dev-dependencies]
-gspawn-devbroker = { path = "../gspawn-devbroker" }
+gspawn-devbroker = { path = "../gspawn-devbroker", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

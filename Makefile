@@ -16,8 +16,8 @@ check:
 
 # The workspace builds on its declared rust-version.
 msrv:
-	rustup toolchain install 1.85 --profile minimal
-	cargo +1.85 check --workspace --all-targets
+	rustup toolchain install 1.88 --profile minimal
+	cargo +1.88 check --workspace --all-targets
 
 # Regenerate the protocol JSON Schema from the Rust types.
 schema:

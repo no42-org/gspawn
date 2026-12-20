@@ -79,14 +79,6 @@ async fn a_non_json_answer_is_a_bad_response() {
     assert!(matches!(err, EnrollError::BadResponse(_)), "{err:?}");
 }
 
-#[test]
-fn a_private_ca_is_not_supported_yet() {
-    let err = Trust::new(Some(std::path::Path::new("/x.pem")))
-        .err()
-        .unwrap();
-    assert!(err.to_string().contains("not supported yet"));
-}
-
 #[tokio::test]
 async fn a_redirect_is_refused_and_never_followed() {
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();

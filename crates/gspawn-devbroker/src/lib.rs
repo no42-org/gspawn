@@ -8,10 +8,13 @@
 //! [`DevBroker`] plays the broker side of the gspawn protocol.
 //! It is the reference implementation of that side and the driver for agent tests.
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -29,11 +32,16 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use rand::distr::{Alphanumeric, SampleString};
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
 
 /// How long [`DevBroker::request`] waits for a reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,7 +58,8 @@ pub struct DevBrokerOptions {
     pub tls: Option<TlsFiles>,
 }
 
-/// PEM files for serving HTTPS.
+/// PEM files for serving HTTPS and WSS.
+/// `cert` holds the certificate chain, server certificate first.
 pub struct TlsFiles {
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -83,20 +92,19 @@ pub enum RequestError {
 pub struct DevBroker {
     shared: Arc<Shared>,
     addr: SocketAddr,
+    /// `Some` when serving TLS.
+    tls: Option<TlsAcceptor>,
     /// None while paused.
     run: Mutex<Option<Run>>,
 }
 
 impl DevBroker {
     /// Binds `options.listen` and starts serving.
-    /// Returns `Unsupported` for `tls: Some(..)`, which is not implemented yet.
+    /// With `tls: Some(..)` it serves HTTPS and WSS.
+    /// A certificate or key file that is missing or holds no usable PEM
+    /// gives an `InvalidInput` error naming the file.
     pub async fn start(options: DevBrokerOptions) -> io::Result<DevBroker> {
-        if options.tls.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "TLS is not supported yet",
-            ));
-        }
+        let tls = options.tls.as_ref().map(tls_acceptor).transpose()?;
         let listener = TcpListener::bind(options.listen).await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -104,8 +112,13 @@ impl DevBroker {
             events: broadcast::channel(EVENT_BACKLOG).0,
             state: Mutex::default(),
         });
-        let run = Mutex::new(Some(serve(listener, &shared)));
-        Ok(DevBroker { shared, addr, run })
+        let run = Mutex::new(Some(serve(listener, &shared, tls.clone())));
+        Ok(DevBroker {
+            shared,
+            addr,
+            tls,
+            run,
+        })
     }
 
     /// The address the broker listens on, with the real port when port 0 was asked for.
@@ -206,7 +219,7 @@ impl DevBroker {
             return Ok(());
         }
         let listener = TcpListener::bind(self.addr).await?;
-        *self.run.lock().unwrap() = Some(serve(listener, &self.shared));
+        *self.run.lock().unwrap() = Some(serve(listener, &self.shared, self.tls.clone()));
         Ok(())
     }
 }
@@ -298,7 +311,8 @@ impl Shared {
 
 /// Serves until the returned run is stopped.
 /// Owns every connection it accepts, so stopping cuts them all.
-fn serve(listener: TcpListener, shared: &Arc<Shared>) -> Run {
+/// Each connection does its own TLS handshake, so a slow or failing one blocks nothing else.
+fn serve(listener: TcpListener, shared: &Arc<Shared>, tls: Option<TlsAcceptor>) -> Run {
     let (stop_tx, mut stop) = watch::channel(false);
     let app = Router::new()
         .route("/enroll", post(enroll))
@@ -314,11 +328,16 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> Run {
                 _ = stop.wait_for(|stopped| *stopped) => break,
                 Ok((tcp, _)) = listener.accept() => {
                     let service = TowerToHyperService::new(app.clone());
+                    let tls = tls.clone();
                     connections.spawn(async move {
-                        let _ = http1::Builder::new()
-                            .serve_connection(TokioIo::new(tcp), service)
-                            .with_upgrades()
-                            .await;
+                        match tls {
+                            Some(acceptor) => {
+                                if let Ok(stream) = acceptor.accept(tcp).await {
+                                    serve_http(stream, service).await;
+                                }
+                            }
+                            None => serve_http(tcp, service).await,
+                        }
                     });
                 }
                 // Finished connections must not pile up.
@@ -331,6 +350,43 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>) -> Run {
         stop: stop_tx,
         task,
     }
+}
+
+async fn serve_http<S>(stream: S, service: TowerToHyperService<Router>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let _ = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+fn invalid_input(path: &Path, what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{}: {what}", path.display()),
+    )
+}
+
+/// Builds the acceptor with the ring provider, so no process-wide default is needed.
+fn tls_acceptor(files: &TlsFiles) -> io::Result<TlsAcceptor> {
+    let certs = CertificateDer::pem_file_iter(&files.cert)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| invalid_input(&files.cert, e))?;
+    if certs.is_empty() {
+        return Err(invalid_input(&files.cert, "no certificate found"));
+    }
+    let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|e| invalid_input(&files.key, e))?;
+    // ring's default_provider is deprecated for lacking post-quantum key exchange.
+    // A dev broker does not need it, and ring is the project's chosen provider.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .and_then(|builder| builder.with_no_client_auth().with_single_cert(certs, key))
+        .map_err(|e| invalid_input(&files.cert, e))?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 /// Router state: the broker, and the signal that ends the run serving this router.

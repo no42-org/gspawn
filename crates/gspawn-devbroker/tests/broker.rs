@@ -7,13 +7,15 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError};
+use gspawn_devbroker::testing::TestPki;
+use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
     AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_REASON_PROTOCOL_MISMATCH,
     CLOSE_REASON_UNAUTHORIZED, CLOSE_UNAUTHORIZED, Hello, Outcome, PROTOCOL_VERSION,
     ProtocolVersion, Reply, ReplyBody,
 };
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::Receiver;
 use tokio::time::timeout;
@@ -362,21 +364,110 @@ async fn pause_frees_the_port_and_drops_agents_and_resume_keeps_credentials() {
     assert_eq!(broker.agents(), ["agent-1"]);
 }
 
-#[tokio::test]
-async fn tls_is_not_supported_yet() {
-    let result = DevBroker::start(DevBrokerOptions {
+async fn start_tls(pki: &TestPki) -> DevBroker {
+    DevBroker::start(DevBrokerOptions {
         listen: "127.0.0.1:0".parse().unwrap(),
         token: TOKEN.into(),
-        tls: Some(gspawn_devbroker::TlsFiles {
-            cert: "c".into(),
-            key: "k".into(),
+        tls: Some(TlsFiles {
+            cert: pki.server.cert.clone(),
+            key: pki.server.key.clone(),
         }),
     })
-    .await;
-    assert_eq!(
-        result.err().unwrap().kind(),
-        std::io::ErrorKind::Unsupported
-    );
+    .await
+    .unwrap()
+}
+
+/// A client that trusts only the test CA.
+fn tls_client(pki: &TestPki) -> reqwest::Client {
+    let _ = client();
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&pki.ca_cert).unwrap()).unwrap();
+    reqwest::Client::builder()
+        .tls_certs_only([ca])
+        .build()
+        .unwrap()
+}
+
+async fn tls_enroll(client: &reqwest::Client, port: u16) -> reqwest::Result<reqwest::Response> {
+    client
+        .post(format!("https://localhost:{port}/enroll"))
+        .json(&json!({ "token": TOKEN }))
+        .send()
+        .await
+}
+
+#[tokio::test]
+async fn a_tls_broker_answers_an_https_enroll() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let broker = start_tls(&pki).await;
+    let response = tls_enroll(&tls_client(&pki), broker.addr().port())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["agent_id"], "agent-1");
+}
+
+#[tokio::test]
+async fn a_failed_handshake_ends_only_its_own_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let broker = start_tls(&pki).await;
+    let mut junk = TcpStream::connect(broker.addr()).await.unwrap();
+    junk.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    // A silent client holds its connection open without finishing a handshake.
+    let _silent = TcpStream::connect(broker.addr()).await.unwrap();
+    let response = timeout(WAIT, tls_enroll(&tls_client(&pki), broker.addr().port()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn pause_and_resume_work_for_a_tls_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let broker = start_tls(&pki).await;
+    let port = broker.addr().port();
+    let client = tls_client(&pki);
+    assert_eq!(tls_enroll(&client, port).await.unwrap().status(), 200);
+    broker.pause().await;
+    // Either the pooled connection is dead or the reconnect is refused.
+    assert!(tls_enroll(&client, port).await.is_err());
+    broker.resume().await.unwrap();
+    let response = timeout(WAIT, tls_enroll(&tls_client(&pki), port))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn unusable_tls_files_are_invalid_input_naming_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let garbage = dir.path().join("garbage.pem");
+    std::fs::write(&garbage, "hello").unwrap();
+    let missing = dir.path().join("missing.pem");
+    let cases = [
+        (missing.clone(), pki.server.key.clone(), missing.clone()),
+        (garbage.clone(), pki.server.key.clone(), garbage.clone()),
+        (pki.server.cert.clone(), missing.clone(), missing.clone()),
+        (pki.server.cert.clone(), garbage.clone(), garbage.clone()),
+    ];
+    for (cert, key, named) in cases {
+        let err = DevBroker::start(DevBrokerOptions {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: TOKEN.into(),
+            tls: Some(TlsFiles { cert, key }),
+        })
+        .await
+        .err()
+        .expect("start fails");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains(named.to_str().unwrap()), "{err}");
+    }
 }
 
 #[tokio::test]

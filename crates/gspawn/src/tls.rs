@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use rustls::{ClientConfig, RootCertStore};
 use tokio_tungstenite::Connector;
 
@@ -22,15 +24,17 @@ pub struct Trust {
 }
 
 impl Trust {
-    /// A private CA (`ca_cert`) is not supported yet, so `Some` is an error.
+    /// `ca_cert` is a PEM file with one or more CA certificates.
+    /// All of them are trusted in addition to the system roots.
+    /// A file that is unreadable or holds no certificate is an error that names the path.
     pub fn new(ca_cert: Option<&Path>) -> Result<Trust, TlsError> {
-        if ca_cert.is_some() {
-            return Err(TlsError("a private CA is not supported yet".into()));
-        }
         let mut roots = RootCertStore::empty();
         // Skip what fails to load or parse: one bad certificate must not stop enrollment.
         let loaded = rustls_native_certs::load_native_certs();
         roots.add_parsable_certificates(loaded.certs);
+        if let Some(path) = ca_cert {
+            add_pem_file(&mut roots, path)?;
+        }
         // ring's default_provider is deprecated for lacking post-quantum key exchange.
         // The broker link does not need it, and ring is the project's chosen provider.
         #[allow(deprecated)]
@@ -60,6 +64,20 @@ impl Trust {
     pub fn websocket_connector(&self) -> Connector {
         Connector::Rustls(self.config.clone())
     }
+}
+
+fn add_pem_file(roots: &mut RootCertStore, path: &Path) -> Result<(), TlsError> {
+    let fail = |why: String| TlsError(format!("{}: {why}", path.display()));
+    let mut added = 0;
+    for cert in CertificateDer::pem_file_iter(path).map_err(|e| fail(e.to_string()))? {
+        let cert = cert.map_err(|e| fail(e.to_string()))?;
+        roots.add(cert).map_err(|e| fail(e.to_string()))?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(fail("no certificate found".into()));
+    }
+    Ok(())
 }
 
 /// Why a `Trust` could not be built.

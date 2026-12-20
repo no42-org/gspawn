@@ -8,7 +8,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
@@ -23,6 +23,8 @@ url = "2.5.9"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.55.0" }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 tokio-tungstenite = { version = "0.30.0" }
 tracing = "0.1.45"
 futures-util = "0.3.34"

@@ -14,13 +14,21 @@ gspawn-protocol.workspace = true
 hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
 rand.workspace = true
+rcgen = { workspace = true, optional = true }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[features]
+# Test certificate helper in `gspawn_devbroker::testing`.
+testing = ["dep:rcgen"]
 
 [dev-dependencies]
+gspawn-devbroker = { path = ".", features = ["testing"] }
+tempfile.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 tokio-tungstenite.workspace = true

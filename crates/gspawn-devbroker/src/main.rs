@@ -52,6 +52,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Installed before the line below, which tells a waiting script the broker is ready to signal.
+    let signals = signal(SignalKind::interrupt()).and_then(|interrupt| {
+        let terminate = signal(SignalKind::terminate())?;
+        Ok((interrupt, terminate))
+    });
+    let (mut interrupt, mut terminate) = match signals {
+        Ok(signals) => signals,
+        Err(e) => {
+            eprintln!("gspawn-devbroker: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     eprintln!("listening on {}, type help for commands", broker.addr());
 
     let mut events = broker.events();
@@ -76,17 +88,10 @@ async fn main() -> ExitCode {
         }
         std::future::pending::<()>().await
     };
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(sigterm) => sigterm,
-        Err(e) => {
-            eprintln!("gspawn-devbroker: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     tokio::select! {
         _ = prompt => {}
-        _ = tokio::signal::ctrl_c() => {}
-        _ = sigterm.recv() => {}
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
     }
     drop(broker);
     // Stdin is read on a blocking thread that nothing can interrupt.

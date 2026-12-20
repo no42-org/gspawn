@@ -45,6 +45,9 @@ use tokio_rustls::TlsAcceptor;
 /// How long [`DevBroker::request`] waits for a reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The pause after a failed accept, so a persistent error does not spin the loop.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
 /// Capacity of the event channel. A receiver that falls further behind loses the oldest events.
 const EVENT_BACKLOG: usize = 1024;
 
@@ -69,7 +72,7 @@ pub struct TlsFiles {
 pub enum BrokerEvent {
     /// A box enrolled and received an agent ID and credential.
     Enrolled { agent_id: String },
-    /// An agent's hello was accepted and answered with a welcome.
+    /// An agent's hello was accepted. The welcome goes out right after this event.
     Connected { hello: Hello },
     /// The agent's connection ended. Not emitted when a newer connection replaced it.
     Disconnected { agent_id: String },
@@ -323,25 +326,30 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>, tls: Option<TlsAcceptor>) 
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
-            tokio::select! {
+            // A refutable `Ok(..)` pattern on accept would disable that branch after one error,
+            // such as running out of file descriptors, and the broker would go deaf.
+            let accepted = tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => break,
-                Ok((tcp, _)) = listener.accept() => {
-                    let service = TowerToHyperService::new(app.clone());
-                    let tls = tls.clone();
-                    connections.spawn(async move {
-                        match tls {
-                            Some(acceptor) => {
-                                if let Ok(stream) = acceptor.accept(tcp).await {
-                                    serve_http(stream, service).await;
-                                }
-                            }
-                            None => serve_http(tcp, service).await,
-                        }
-                    });
-                }
+                accepted = listener.accept() => accepted,
                 // Finished connections must not pile up.
-                Some(_) = connections.join_next() => {}
-            }
+                Some(_) = connections.join_next() => continue,
+            };
+            let Ok((tcp, _)) = accepted else {
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            };
+            let service = TowerToHyperService::new(app.clone());
+            let tls = tls.clone();
+            connections.spawn(async move {
+                match tls {
+                    Some(acceptor) => {
+                        if let Ok(stream) = acceptor.accept(tcp).await {
+                            serve_http(stream, service).await;
+                        }
+                    }
+                    None => serve_http(tcp, service).await,
+                }
+            });
         }
         connections.shutdown().await;
     });
@@ -479,13 +487,15 @@ async fn close_with(socket: &mut WebSocket, reason: CloseReason) {
 
 /// The handshake, then the message loop.
 /// Sets `conn_id` once the agent is registered, so the caller knows what to clean up.
+/// The agent is registered before the welcome goes out,
+/// so a request made as soon as the agent has the welcome finds it.
 async fn converse(
     shared: &Shared,
     socket: &mut WebSocket,
     agent_id: &str,
     conn_id: &mut Option<u64>,
 ) {
-    let Some(hello) = handshake(socket, agent_id).await else {
+    let Some(hello) = accept_hello(socket, agent_id).await else {
         return;
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -499,6 +509,10 @@ async fn converse(
         }
         *conn_id = Some(id);
         shared.emit(BrokerEvent::Connected { hello });
+    }
+    let welcome = serde_json::to_string(&BrokerMessage::Welcome).expect("welcome serialises");
+    if socket.send(Message::text(welcome)).await.is_err() {
+        return;
     }
     loop {
         tokio::select! {
@@ -523,9 +537,9 @@ async fn converse(
     }
 }
 
-/// Reads the hello and answers it with a welcome.
+/// Reads and checks the hello.
 /// Closes the socket with the matching code and returns None when the agent is not acceptable.
-async fn handshake(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
+async fn accept_hello(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
     let first = loop {
         match socket.recv().await? {
             Ok(Message::Text(text)) => break text,
@@ -545,8 +559,6 @@ async fn handshake(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
         close_with(socket, CloseReason::Unauthorized).await;
         return None;
     }
-    let welcome = serde_json::to_string(&BrokerMessage::Welcome).expect("welcome serialises");
-    socket.send(Message::text(welcome)).await.ok()?;
     Some(hello)
 }
 

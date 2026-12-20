@@ -216,6 +216,17 @@ async fn hello_is_answered_with_welcome_and_the_agent_is_listed() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_listed_by_the_time_it_reads_the_welcome() {
+    let broker = start().await;
+    // The race is short and needs a second thread, so try it many times.
+    for _ in 0..50 {
+        let (id, credential) = enrolled(broker.addr()).await;
+        let _socket = welcomed(broker.addr(), &id, &credential).await;
+        assert!(broker.agents().contains(&id), "{id} is not listed yet");
+    }
+}
+
 #[tokio::test]
 async fn request_returns_the_reply_with_the_same_id() {
     let broker = start().await;

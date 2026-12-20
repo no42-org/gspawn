@@ -5,6 +5,7 @@
 
 //! Trading a one-time enrollment token for a long-lived credential.
 
+use std::error::Error;
 use std::time::Duration;
 
 use gspawn_protocol::{EnrollRefusal, EnrollRequest, EnrollResponse};
@@ -13,6 +14,7 @@ use crate::config::BrokerUrl;
 use crate::tls::Trust;
 
 /// Display for `Refused` carries the broker's message.
+/// Display for `Unreachable` carries the cause, such as a certificate the agent does not trust.
 /// No variant prints the token.
 #[derive(Debug, thiserror::Error)]
 pub enum EnrollError {
@@ -45,12 +47,9 @@ pub async fn enroll(
         })
         .send()
         .await
-        .map_err(|e| EnrollError::Unreachable(e.to_string()))?;
+        .map_err(unreachable)?;
     let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|e| EnrollError::Unreachable(e.to_string()))?;
+    let body = response.bytes().await.map_err(unreachable)?;
     if status != reqwest::StatusCode::OK {
         let message = serde_json::from_slice::<EnrollRefusal>(&body)
             .map_or_else(|_| status.to_string(), |r| r.error);
@@ -58,4 +57,18 @@ pub async fn enroll(
     }
     serde_json::from_slice(&body)
         .map_err(|_| EnrollError::BadResponse("the answer is not the expected JSON".into()))
+}
+
+/// Keeps the whole cause chain: reqwest's own message names only the URL,
+/// and the reason, such as `UnknownIssuer`, sits in its sources.
+/// The URL holds no secret, and the token travels in the body, which no cause shows.
+fn unreachable(error: reqwest::Error) -> EnrollError {
+    let mut shown = error.to_string();
+    let mut cause = error.source();
+    while let Some(e) = cause {
+        shown.push_str(": ");
+        shown.push_str(&e.to_string());
+        cause = e.source();
+    }
+    EnrollError::Unreachable(shown)
 }

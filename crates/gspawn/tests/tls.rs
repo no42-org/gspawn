@@ -82,6 +82,45 @@ async fn an_untrusted_certificate_is_rejected() {
         .await
         .unwrap_err();
     assert!(matches!(err, EnrollError::Unreachable(_)), "{err:?}");
+    // The operator must see why: the certificate, not only "cannot reach broker".
+    let shown = err.to_string();
+    assert!(shown.contains("UnknownIssuer"), "{shown}");
+    assert!(!shown.contains("t0ken"), "{shown}");
+}
+
+#[tokio::test]
+async fn the_link_never_connects_to_an_untrusted_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let (broker, url) = tls_broker(&pki).await;
+    // Enroll with the CA, then run the link without it.
+    let got = enroll(&url, "t0ken", &Trust::new(Some(&pki.ca_cert)).unwrap())
+        .await
+        .unwrap();
+    let config = AgentConfig {
+        broker: url,
+        agent_id: got.agent_id,
+        credential: got.credential,
+        ca_cert: None,
+        insecure: false,
+        max_servers: None,
+    };
+    let mut events = broker.events();
+    let link = tokio::spawn(async move {
+        let trust = Trust::new(None).unwrap();
+        let agent = Arc::new(Agent::new(&config, HostFacts::detect()));
+        link::run(&config, &trust, agent).await;
+    });
+    let connected = tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(events.recv().await.unwrap(), BrokerEvent::Connected { .. }) {}
+    })
+    .await;
+    assert!(
+        connected.is_err(),
+        "the link connected without trusting the CA"
+    );
+    assert!(!link.is_finished());
+    link.abort();
 }
 
 #[test]

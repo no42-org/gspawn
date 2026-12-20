@@ -6,4 +6,6 @@
 //! The gspawn agent library.
 
 pub mod config;
+pub mod enroll;
 pub mod host;
+pub mod tls;

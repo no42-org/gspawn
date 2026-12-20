@@ -59,7 +59,7 @@ pub trait LinkPeer: Send + Sync + 'static {
 pub async fn run(config: &AgentConfig, trust: &Trust, peer: Arc<impl LinkPeer>) -> Infallible {
     let mut attempt = 0u32;
     loop {
-        let ended = connect_and_serve(config, trust, &peer).await;
+        let ended = connect_and_serve(config, trust, &peer, KEEPALIVE).await;
         tracing::error!(reason = %ended.reason, "link to the broker ended");
         if ended.welcomed {
             attempt = 0;
@@ -97,10 +97,25 @@ impl Ended {
     }
 }
 
+/// How the link checks that the broker is alive.
+/// A parameter so that tests can use short real intervals. A paused test clock is no option:
+/// it jumps to the silence deadline while a pong is still in flight on the real socket.
+#[derive(Clone, Copy)]
+struct Keepalive {
+    ping_interval: Duration,
+    silence: Duration,
+}
+
+const KEEPALIVE: Keepalive = Keepalive {
+    ping_interval: PING_INTERVAL,
+    silence: LINK_SILENCE,
+};
+
 async fn connect_and_serve(
     config: &AgentConfig,
     trust: &Trust,
     peer: &Arc<impl LinkPeer>,
+    keepalive: Keepalive,
 ) -> Ended {
     let mut socket = match tokio::time::timeout(HANDSHAKE_TIMEOUT, open(config, trust)).await {
         Ok(Ok(socket)) => socket,
@@ -115,7 +130,7 @@ async fn connect_and_serve(
     tracing::info!("connected to the broker");
     Ended {
         welcomed: true,
-        reason: serve(socket, peer).await,
+        reason: serve(socket, peer, keepalive).await,
     }
 }
 
@@ -158,17 +173,20 @@ async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
 }
 
 /// Serves requests until the connection ends. Returns why it ended.
-async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>) -> String {
+async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>, keepalive: Keepalive) -> String {
     let (replies_tx, mut replies) = mpsc::unbounded_channel::<Reply>();
-    let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    let mut ping = tokio::time::interval_at(
+        Instant::now() + keepalive.ping_interval,
+        keepalive.ping_interval,
+    );
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut silence_deadline = Instant::now() + LINK_SILENCE;
+    let mut silence_deadline = Instant::now() + keepalive.silence;
     loop {
         let result = tokio::select! {
             frame = socket.next() => match frame {
                 Some(Ok(frame)) => {
                     // Any frame, a pong included, proves the broker is alive.
-                    silence_deadline = Instant::now() + LINK_SILENCE;
+                    silence_deadline = Instant::now() + keepalive.silence;
                     match frame {
                         Message::Text(text) => {
                             on_text(&text, peer, &replies_tx);
@@ -184,7 +202,7 @@ async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>) -> String {
             Some(reply) = replies.recv() => send(&mut socket, &AgentMessage::Reply(reply)).await,
             _ = ping.tick() => socket.send(Message::Ping(Default::default())).await.map_err(|e| e.to_string()),
             _ = tokio::time::sleep_until(silence_deadline) => {
-                return format!("no frame from the broker for {LINK_SILENCE:?}");
+                return format!("no frame from the broker for {:?}", keepalive.silence);
             }
         };
         if let Err(reason) = result {
@@ -273,6 +291,13 @@ mod tests {
         }
     }
 
+    /// Short real intervals, so the keepalive tests finish in a few seconds.
+    /// Ten pings fit into one silence window, so a stalled test runner does not end the link.
+    const FAST: Keepalive = Keepalive {
+        ping_interval: Duration::from_millis(100),
+        silence: Duration::from_secs(1),
+    };
+
     fn config_for(url: &str) -> AgentConfig {
         AgentConfig {
             broker: crate::config::BrokerUrl::parse(url, true).unwrap(),
@@ -305,13 +330,11 @@ mod tests {
         });
         let trust = Trust::new(None).unwrap();
         let config = config_for(&url);
-        let link =
-            tokio::spawn(async move { connect_and_serve(&config, &trust, &Arc::new(Quiet)).await });
+        let link = tokio::spawn(async move {
+            connect_and_serve(&config, &trust, &Arc::new(Quiet), FAST).await
+        });
         serving_rx.await.unwrap();
-        // The clock is paused only now: with it paused during the handshake,
-        // the 10 s handshake timeout can fire before real network I/O completes.
-        tokio::time::pause();
-        let ended = tokio::time::timeout(2 * LINK_SILENCE, link)
+        let ended = tokio::time::timeout(10 * FAST.silence, link)
             .await
             .expect("the silence rule ends the connection")
             .unwrap();
@@ -341,12 +364,11 @@ mod tests {
         });
         let trust = Trust::new(None).unwrap();
         let config = config_for(&url);
-        let link =
-            tokio::spawn(async move { connect_and_serve(&config, &trust, &Arc::new(Quiet)).await });
+        let link = tokio::spawn(async move {
+            connect_and_serve(&config, &trust, &Arc::new(Quiet), FAST).await
+        });
         serving_rx.await.unwrap();
-        // Paused only now, for the reason given in `a_silent_broker_ends_the_connection`.
-        tokio::time::pause();
-        let still_serving = tokio::time::timeout(3 * LINK_SILENCE, link).await;
+        let still_serving = tokio::time::timeout(3 * FAST.silence, link).await;
         assert!(
             still_serving.is_err(),
             "the link ended: {}",

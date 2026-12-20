@@ -20,7 +20,7 @@ pub struct BrokerUrl(Url);
 impl BrokerUrl {
     /// Accepts https, and http only when `insecure` is true.
     /// Refuses a user name, a password, a query and a fragment,
-    /// because the URL is saved in the config file and shown in logs.
+    /// because the URL is saved in the config file and shown in messages.
     /// An error repeats the input only once it is known to hold none of them.
     pub fn parse(input: &str, insecure: bool) -> Result<BrokerUrl, ConfigError> {
         let url = Url::parse(input).map_err(|e| ConfigError::Url(e.to_string()))?;

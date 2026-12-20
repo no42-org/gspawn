@@ -17,7 +17,6 @@ use gspawn_protocol::{
     AgentMessage, BrokerMessage, ErrorCode, Hello, Outcome, ProtocolError, Reply,
 };
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -48,6 +47,9 @@ pub trait LinkPeer: Send + Sync + 'static {
     /// The state sent as `hello` on every connect.
     fn hello(&self) -> Hello;
     /// Answers one broker request. Only messages that carry an ID reach it.
+    /// The request runs to completion even if the link drops meanwhile,
+    /// so a handler is never cut in half by a reconnect.
+    /// The reply is discarded when the connection the request arrived on is gone.
     fn handle(&self, request: BrokerMessage) -> impl Future<Output = Outcome> + Send;
 }
 
@@ -157,8 +159,6 @@ async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
 
 /// Serves requests until the connection ends. Returns why it ended.
 async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>) -> String {
-    // Dropping the set at the end of this function cancels requests still running.
-    let mut requests = JoinSet::new();
     let (replies_tx, mut replies) = mpsc::unbounded_channel::<Reply>();
     let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -171,7 +171,7 @@ async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>) -> String {
                     silence_deadline = Instant::now() + LINK_SILENCE;
                     match frame {
                         Message::Text(text) => {
-                            on_text(&text, peer, &mut requests, &replies_tx);
+                            on_text(&text, peer, &replies_tx);
                             Ok(())
                         }
                         Message::Close(frame) => return describe_close(frame),
@@ -194,20 +194,16 @@ async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>) -> String {
 }
 
 /// Handles one text frame from the broker.
-/// Requests run in their own task so a slow one blocks neither pings nor other requests.
-fn on_text(
-    text: &str,
-    peer: &Arc<impl LinkPeer>,
-    requests: &mut JoinSet<()>,
-    replies: &mpsc::UnboundedSender<Reply>,
-) {
+/// Each request runs in its own detached task, so a slow one blocks neither pings nor other requests.
+fn on_text(text: &str, peer: &Arc<impl LinkPeer>, replies: &mpsc::UnboundedSender<Reply>) {
     match serde_json::from_str::<BrokerMessage>(text) {
         Ok(BrokerMessage::Welcome) => tracing::warn!("ignoring a welcome after the handshake"),
         Ok(request) => {
             let Some(id) = request.id() else { return };
             let (peer, replies) = (peer.clone(), replies.clone());
-            requests.spawn(async move {
+            tokio::spawn(async move {
                 let outcome = peer.handle(request).await;
+                // A send error means the connection is gone and the reply has nowhere to go.
                 let _ = replies.send(Reply { id, outcome });
             });
         }

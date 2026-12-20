@@ -9,9 +9,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-futures-util = "0.3.34"
-gspawn-protocol = { version = "0.1.0", path = "../gspawn-protocol" }
-rand = "0.10.5"
+futures-util.workspace = true
+gspawn-protocol.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-native-certs = "0.8.5"

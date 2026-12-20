@@ -10,7 +10,7 @@ use gspawn::agent::Agent;
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::enroll::enroll;
 use gspawn::host::HostFacts;
-use gspawn::link;
+use gspawn::link::{self, LinkPeer};
 use gspawn::tls::Trust;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
 use gspawn_protocol::{BrokerMessage, ErrorCode, Outcome, PROTOCOL_VERSION, ReplyBody};
@@ -197,5 +197,55 @@ async fn a_revoked_credential_keeps_retrying_without_a_panic() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(!link.is_finished());
     assert!(broker.agents().is_empty());
+    link.abort();
+}
+
+/// A peer whose handler is slow and records that it finished.
+struct Slow {
+    finished: Arc<std::sync::atomic::AtomicBool>,
+    agent: Agent,
+}
+
+impl LinkPeer for Slow {
+    fn hello(&self) -> gspawn_protocol::Hello {
+        self.agent.hello()
+    }
+
+    async fn handle(&self, _: BrokerMessage) -> Outcome {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Outcome::Result(ReplyBody::List { servers: vec![] })
+    }
+}
+
+#[tokio::test]
+async fn a_request_finishes_even_when_the_link_drops() {
+    let broker = start().await;
+    let config = enrolled(&broker).await;
+    let mut events = broker.events();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer = Arc::new(Slow {
+        finished: finished.clone(),
+        agent: Agent::new(&config, HostFacts::detect()),
+    });
+    let link = tokio::spawn(async move {
+        let trust = Trust::new(None).unwrap();
+        link::run(&config, &trust, peer).await;
+    });
+    connected(&mut events).await;
+    broker
+        .send_raw("agent-1", r#"{"type":"list","id":1}"#)
+        .await
+        .unwrap();
+    broker.disconnect("agent-1");
+    tokio::time::timeout(WAIT, async {
+        while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the handler finished");
+    connected(&mut events).await;
     link.abort();
 }

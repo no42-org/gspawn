@@ -25,3 +25,6 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 tokio = { version = "1.55.0" }
 tokio-tungstenite = { version = "0.30.0" }
 tracing = "0.1.45"
+futures-util = "0.3.34"
+rand = "0.10.5"
+gspawn-protocol = { version = "0.1.0", path = "crates/gspawn-protocol" }

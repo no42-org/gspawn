@@ -11,6 +11,7 @@
 mod agent;
 mod broker;
 mod close;
+mod enroll;
 mod schema;
 mod server;
 mod version;
@@ -20,6 +21,7 @@ pub use agent::{
 };
 pub use broker::BrokerMessage;
 pub use close::CloseReason;
+pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};
 pub use schema::schema;
 pub use server::{ServerState, ServerSummary};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

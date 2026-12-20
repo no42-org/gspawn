@@ -14,6 +14,7 @@ The broker in `crates/gspawn-devbroker` is a working reference for the broker si
 The schema root validates nothing.
 Validate what an agent sends against `#/$defs/AgentMessage`.
 Validate what a broker sends against `#/$defs/BrokerMessage`.
+The enrollment bodies are `#/$defs/EnrollRequest`, `#/$defs/EnrollResponse` and `#/$defs/EnrollRefusal`.
 
 Every message is one JSON object in one WebSocket text frame.
 The `type` member names the message.
@@ -26,16 +27,29 @@ Parse them as big integers, not as doubles.
 ## Enrollment
 
 An agent enrolls once, with a one-time token the operator gives it.
-It sends `POST <broker>/enroll` with a JSON object that has one member, `token`.
+It sends `POST <broker>/enroll` with an `EnrollRequest` body.
+Request and answer bodies are JSON, sent with `Content-Type: application/json`.
 
-On success the broker answers `200` with a JSON object that has two members.
+```json
+{"token": "t0ken"}
+```
+
+On success the broker answers `200` with an `EnrollResponse` body.
 `agent_id` is the agent's name from now on.
 `credential` is a secret the agent presents on every connection.
 The agent stores both in its config file with mode 0600.
 
-On failure the broker answers a non-200 status with a JSON object that has one member, `error`.
-The agent shows that text to the operator.
+```json
+{"agent_id": "agent-1", "credential": "Zq8rX2vLk9TnWb4YcHs7JmPd3FgA6eRu"}
+```
+
+On failure the broker answers a non-200 status with an `EnrollRefusal` body.
+The agent shows the `error` text to the operator.
 The agent never follows a redirect from this endpoint, because the request body holds the token.
+
+```json
+{"error": "invalid token"}
+```
 
 ## Connecting
 

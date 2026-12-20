@@ -26,7 +26,8 @@ use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CloseReason, Hello, Outcome, PROTOCOL_VERSION, Reply,
+    AgentMessage, BrokerMessage, CloseReason, EnrollRefusal, EnrollRequest, EnrollResponse, Hello,
+    Outcome, PROTOCOL_VERSION, Reply,
 };
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -35,8 +36,6 @@ use rand::distr::{Alphanumeric, SampleString};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use serde::Deserialize;
-use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -396,11 +395,6 @@ struct App {
     stop: watch::Receiver<bool>,
 }
 
-#[derive(Deserialize)]
-struct EnrollRequest {
-    token: String,
-}
-
 async fn enroll(
     State(app): State<App>,
     body: Result<Json<EnrollRequest>, JsonRejection>,
@@ -418,11 +412,17 @@ async fn enroll(
             shared.emit(BrokerEvent::Enrolled {
                 agent_id: agent_id.clone(),
             });
-            Json(json!({"agent_id": agent_id, "credential": credential})).into_response()
+            Json(EnrollResponse {
+                agent_id,
+                credential,
+            })
+            .into_response()
         }
         _ => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "invalid token"})),
+            Json(EnrollRefusal {
+                error: "invalid token".into(),
+            }),
         )
             .into_response(),
     }

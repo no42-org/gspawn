@@ -70,6 +70,50 @@
         }
       ]
     },
+    "EnrollRefusal": {
+      "description": "The broker's answer to a refused enrollment, with a status other than 200.",
+      "properties": {
+        "error": {
+          "description": "Why the broker refused, for the operator to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "type": "object"
+    },
+    "EnrollRequest": {
+      "description": "What the agent posts to enroll. Debug redacts `token`.",
+      "properties": {
+        "token": {
+          "description": "The one-time enrollment token the operator gave the agent.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "type": "object"
+    },
+    "EnrollResponse": {
+      "description": "The broker's answer to an accepted enrollment, with status 200. Debug redacts `credential`.",
+      "properties": {
+        "agent_id": {
+          "description": "The agent's ID from now on. The agent sends it in every hello.",
+          "type": "string"
+        },
+        "credential": {
+          "description": "The secret the agent presents as `Authorization: Bearer <credential>` on every connection.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "credential"
+      ],
+      "type": "object"
+    },
     "ErrorCode": {
       "enum": [
         "unknown_request",

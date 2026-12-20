@@ -22,15 +22,18 @@ use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_UNAUTHORIZED, Hello, Outcome,
-    PROTOCOL_VERSION, Reply,
+    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_REASON_PROTOCOL_MISMATCH,
+    CLOSE_REASON_UNAUTHORIZED, CLOSE_UNAUTHORIZED, Hello, Outcome, PROTOCOL_VERSION, Reply,
 };
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use rand::distr::{Alphanumeric, SampleString};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// How long [`DevBroker::request`] waits for a reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,7 +83,8 @@ pub enum RequestError {
 pub struct DevBroker {
     shared: Arc<Shared>,
     addr: SocketAddr,
-    server: Mutex<Option<JoinHandle<()>>>,
+    /// None while paused.
+    run: Mutex<Option<Run>>,
 }
 
 impl DevBroker {
@@ -98,15 +102,10 @@ impl DevBroker {
         let shared = Arc::new(Shared {
             token: options.token,
             events: broadcast::channel(EVENT_BACKLOG).0,
-            stop: watch::channel(0).0,
             state: Mutex::default(),
         });
-        let server = Mutex::new(Some(serve(listener, &shared)));
-        Ok(DevBroker {
-            shared,
-            addr,
-            server,
-        })
+        let run = Mutex::new(Some(serve(listener, &shared)));
+        Ok(DevBroker { shared, addr, run })
     }
 
     /// The address the broker listens on, with the real port when port 0 was asked for.
@@ -186,36 +185,53 @@ impl DevBroker {
         }
     }
 
-    /// Stops accepting connections, drops every agent connection and frees the port.
-    /// `resume` binds the same port again.
+    /// Stops accepting connections, drops every open connection, HTTP and agent alike,
+    /// and frees the port.
+    /// When it returns, nothing is served until `resume`, which binds the same port again.
     pub async fn pause(&self) {
-        let server = self.server.lock().unwrap().take();
-        if let Some(server) = server {
-            server.abort();
-            let _ = server.await;
+        let run = self.run.lock().unwrap().take();
+        if let Some(run) = run {
+            run.stop().await;
         }
-        // Aborting the server leaves connections it already accepted running.
-        self.shared.stop.send_modify(|stops| *stops += 1);
+        // Agent tasks end on the stop signal. Wait until they have unregistered.
+        while !self.shared.state().conns.is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Binds the address `start` reported and serves again.
     /// Issued credentials stay valid. Does nothing when the broker is not paused.
     pub async fn resume(&self) -> io::Result<()> {
-        if self.server.lock().unwrap().is_some() {
+        if self.run.lock().unwrap().is_some() {
             return Ok(());
         }
         let listener = TcpListener::bind(self.addr).await?;
-        *self.server.lock().unwrap() = Some(serve(listener, &self.shared));
+        *self.run.lock().unwrap() = Some(serve(listener, &self.shared));
         Ok(())
     }
 }
 
 impl Drop for DevBroker {
     fn drop(&mut self) {
-        if let Some(server) = self.server.get_mut().unwrap().take() {
-            server.abort();
+        if let Some(run) = self.run.get_mut().unwrap().take() {
+            run.stop.send_replace(true);
+            run.task.abort();
         }
-        self.shared.stop.send_modify(|stops| *stops += 1);
+    }
+}
+
+/// One stretch of serving, from `start` or `resume` until `pause`.
+struct Run {
+    /// Set to true to end the run: the accept loop, every HTTP connection and every agent task.
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Run {
+    /// Returns once the listener and all accepted HTTP connections are closed.
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        let _ = self.task.await;
     }
 }
 
@@ -229,8 +245,6 @@ enum Out {
 struct Shared {
     token: String,
     events: broadcast::Sender<BrokerEvent>,
-    /// Counts pauses. Connection tasks end when it changes.
-    stop: watch::Sender<u64>,
     state: Mutex<BrokerState>,
 }
 
@@ -282,14 +296,48 @@ impl Shared {
     }
 }
 
-fn serve(listener: TcpListener, shared: &Arc<Shared>) -> JoinHandle<()> {
+/// Serves until the returned run is stopped.
+/// Owns every connection it accepts, so stopping cuts them all.
+fn serve(listener: TcpListener, shared: &Arc<Shared>) -> Run {
+    let (stop_tx, mut stop) = watch::channel(false);
     let app = Router::new()
         .route("/enroll", post(enroll))
         .route("/agent", get(agent))
-        .with_state(shared.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    })
+        .with_state(App {
+            shared: shared.clone(),
+            stop: stop_tx.subscribe(),
+        });
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => break,
+                Ok((tcp, _)) = listener.accept() => {
+                    let service = TowerToHyperService::new(app.clone());
+                    connections.spawn(async move {
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(tcp), service)
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+                // Finished connections must not pile up.
+                Some(_) = connections.join_next() => {}
+            }
+        }
+        connections.shutdown().await;
+    });
+    Run {
+        stop: stop_tx,
+        task,
+    }
+}
+
+/// Router state: the broker, and the signal that ends the run serving this router.
+#[derive(Clone)]
+struct App {
+    shared: Arc<Shared>,
+    stop: watch::Receiver<bool>,
 }
 
 #[derive(Deserialize)]
@@ -298,9 +346,10 @@ struct EnrollRequest {
 }
 
 async fn enroll(
-    State(shared): State<Arc<Shared>>,
+    State(app): State<App>,
     body: Result<Json<EnrollRequest>, JsonRejection>,
 ) -> Response {
+    let shared = app.shared;
     match body {
         Ok(Json(request)) if request.token == shared.token => {
             let credential = Alphanumeric.sample_string(&mut rand::rng(), 32);
@@ -323,29 +372,32 @@ async fn enroll(
     }
 }
 
-async fn agent(
-    State(shared): State<Arc<Shared>>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Response {
+async fn agent(State(app): State<App>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    let App { shared, stop } = app;
     let agent_id = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .and_then(|credential| shared.state().credentials.get(credential).cloned());
-    upgrade.on_upgrade(move |socket| run_connection(shared, socket, agent_id))
+    upgrade.on_upgrade(move |socket| run_connection(shared, stop, socket, agent_id))
 }
 
 /// Runs one agent connection from handshake to end, then cleans up after it.
-async fn run_connection(shared: Arc<Shared>, mut socket: WebSocket, agent_id: Option<String>) {
+async fn run_connection(
+    shared: Arc<Shared>,
+    mut stop: watch::Receiver<bool>,
+    mut socket: WebSocket,
+    agent_id: Option<String>,
+) {
     let Some(agent_id) = agent_id else {
-        close_with(&mut socket, CLOSE_UNAUTHORIZED).await;
+        close_with(&mut socket, CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED).await;
         return;
     };
-    let mut stop = shared.stop.subscribe();
     let mut conn_id = None;
+    // Biased, so a stopped run never registers a new agent.
     tokio::select! {
-        _ = stop.changed() => {}
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => {}
         _ = converse(&shared, &mut socket, &agent_id, &mut conn_id) => {}
     }
     let Some(conn_id) = conn_id else { return };
@@ -361,10 +413,10 @@ async fn run_connection(shared: Arc<Shared>, mut socket: WebSocket, agent_id: Op
     }
 }
 
-async fn close_with(socket: &mut WebSocket, code: u16) {
+async fn close_with(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let frame = CloseFrame {
         code,
-        reason: "".into(),
+        reason: reason.into(),
     };
     let _ = socket.send(Message::Close(Some(frame))).await;
 }
@@ -426,15 +478,25 @@ async fn handshake(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
         }
     };
     let Ok(AgentMessage::Hello(hello)) = serde_json::from_str(&first) else {
-        close_with(socket, CLOSE_PROTOCOL_MISMATCH).await;
+        close_with(
+            socket,
+            CLOSE_PROTOCOL_MISMATCH,
+            CLOSE_REASON_PROTOCOL_MISMATCH,
+        )
+        .await;
         return None;
     };
     if !PROTOCOL_VERSION.is_compatible_with(hello.protocol) {
-        close_with(socket, CLOSE_PROTOCOL_MISMATCH).await;
+        close_with(
+            socket,
+            CLOSE_PROTOCOL_MISMATCH,
+            CLOSE_REASON_PROTOCOL_MISMATCH,
+        )
+        .await;
         return None;
     }
     if hello.agent_id != agent_id {
-        close_with(socket, CLOSE_UNAUTHORIZED).await;
+        close_with(socket, CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED).await;
         return None;
     }
     let welcome = serde_json::to_string(&BrokerMessage::Welcome).expect("welcome serialises");

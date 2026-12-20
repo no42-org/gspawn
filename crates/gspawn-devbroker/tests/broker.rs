@@ -9,8 +9,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_UNAUTHORIZED, Hello, Outcome,
-    PROTOCOL_VERSION, ProtocolVersion, Reply, ReplyBody,
+    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_REASON_PROTOCOL_MISMATCH,
+    CLOSE_REASON_UNAUTHORIZED, CLOSE_UNAUTHORIZED, Hello, Outcome, PROTOCOL_VERSION,
+    ProtocolVersion, Reply, ReplyBody,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -36,12 +37,16 @@ async fn start() -> DevBroker {
     .unwrap()
 }
 
-async fn enroll(addr: SocketAddr, token: &str) -> reqwest::Response {
-    // reqwest is built without a TLS provider. Installing one twice is harmless.
+/// reqwest is built without a TLS provider. Installing one twice is harmless.
+fn client() -> reqwest::Client {
     // ring's default_provider is deprecated for lacking post-quantum groups, which plain HTTP tests do not need.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::new()
+}
+
+async fn enroll(addr: SocketAddr, token: &str) -> reqwest::Response {
+    client()
         .post(format!("http://{addr}/enroll"))
         .json(&json!({ "token": token }))
         .send()
@@ -110,10 +115,12 @@ async fn next_broker_message(socket: &mut Socket) -> BrokerMessage {
     }
 }
 
-async fn close_code(socket: &mut Socket) -> u16 {
+async fn close_frame(socket: &mut Socket) -> (u16, String) {
     loop {
         match timeout(WAIT, socket.next()).await.unwrap() {
-            Some(Ok(Message::Close(Some(frame)))) => return frame.code.into(),
+            Some(Ok(Message::Close(Some(frame)))) => {
+                return (frame.code.into(), frame.reason.to_string());
+            }
             Some(Ok(_)) => {}
             other => panic!("expected a close frame, got {other:?}"),
         }
@@ -159,9 +166,15 @@ async fn enroll_with_a_wrong_token_is_401() {
 async fn agent_without_credential_is_closed_with_4001() {
     let broker = start().await;
     let mut socket = connect(broker.addr(), None).await;
-    assert_eq!(close_code(&mut socket).await, CLOSE_UNAUTHORIZED);
+    assert_eq!(
+        close_frame(&mut socket).await,
+        (CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED.into())
+    );
     let mut socket = connect(broker.addr(), Some("bogus")).await;
-    assert_eq!(close_code(&mut socket).await, CLOSE_UNAUTHORIZED);
+    assert_eq!(
+        close_frame(&mut socket).await,
+        (CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED.into())
+    );
 }
 
 #[tokio::test]
@@ -171,7 +184,13 @@ async fn hello_with_major_1_is_closed_with_4000() {
     let mut socket = connect(broker.addr(), Some(&credential)).await;
     let future = ProtocolVersion { major: 1, minor: 0 };
     socket.send(hello(&id, future)).await.unwrap();
-    assert_eq!(close_code(&mut socket).await, CLOSE_PROTOCOL_MISMATCH);
+    assert_eq!(
+        close_frame(&mut socket).await,
+        (
+            CLOSE_PROTOCOL_MISMATCH,
+            CLOSE_REASON_PROTOCOL_MISMATCH.into()
+        )
+    );
 }
 
 #[tokio::test]
@@ -183,7 +202,10 @@ async fn hello_for_another_agent_id_is_closed_with_4001() {
         .send(hello("agent-99", PROTOCOL_VERSION))
         .await
         .unwrap();
-    assert_eq!(close_code(&mut socket).await, CLOSE_UNAUTHORIZED);
+    assert_eq!(
+        close_frame(&mut socket).await,
+        (CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED.into())
+    );
 }
 
 #[tokio::test]
@@ -355,4 +377,22 @@ async fn tls_is_not_supported_yet() {
         result.err().unwrap().kind(),
         std::io::ErrorKind::Unsupported
     );
+}
+
+#[tokio::test]
+async fn pause_cuts_connections_a_client_already_holds() {
+    let broker = start().await;
+    let addr = broker.addr();
+    let client = client();
+    let enroll = || async {
+        client
+            .post(format!("http://{addr}/enroll"))
+            .json(&json!({ "token": TOKEN }))
+            .send()
+            .await
+    };
+    assert_eq!(enroll().await.unwrap().status(), 200);
+    broker.pause().await;
+    // Either the pooled connection is dead or the reconnect is refused.
+    assert!(enroll().await.is_err());
 }

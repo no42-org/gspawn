@@ -403,6 +403,8 @@ dependencies = [
  "axum",
  "futures-util",
  "gspawn-protocol",
+ "hyper",
+ "hyper-util",
  "rand 0.10.5",
  "reqwest",
  "rustls",

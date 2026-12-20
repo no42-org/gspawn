@@ -7,9 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 use url::Url;
 
 /// A broker base URL. Knows the two URLs an agent needs.
@@ -18,19 +19,32 @@ pub struct BrokerUrl(Url);
 
 impl BrokerUrl {
     /// Accepts https, and http only when `insecure` is true.
+    /// Refuses a user name, a password, a query and a fragment,
+    /// because the URL is saved in the config file and shown in logs.
+    /// An error repeats the input only once it is known to hold none of them.
     pub fn parse(input: &str, insecure: bool) -> Result<BrokerUrl, ConfigError> {
-        let url = Url::parse(input).map_err(|e| ConfigError::Url(format!("{input}: {e}")))?;
+        let url = Url::parse(input).map_err(|e| ConfigError::Url(e.to_string()))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(ConfigError::Url(
+                "a user name or password is not allowed".into(),
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(ConfigError::Url(
+                "a query or fragment is not allowed".into(),
+            ));
+        }
         match url.scheme() {
             "https" => {}
             "http" if insecure => {}
             "http" => {
                 return Err(ConfigError::Url(format!(
-                    "{input}: plain http needs insecure = true"
+                    "{url}: plain http needs --insecure"
                 )));
             }
             other => {
                 return Err(ConfigError::Url(format!(
-                    "{input}: unsupported scheme {other}"
+                    "{url}: unsupported scheme {other}"
                 )));
             }
         }
@@ -123,15 +137,20 @@ impl AgentConfig {
         // the credential. Report only where the problem is.
         let file: FileConfig = toml::from_str(&text).map_err(|e| ConfigError::Invalid {
             path: path.to_path_buf(),
-            location: e.span().map_or_else(String::new, |s| {
+            detail: e.span().map_or_else(String::new, |s| {
                 let before = &text[..s.start];
                 let line = before.matches('\n').count() + 1;
                 let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
                 format!(" at line {line}, column {column}")
             }),
         })?;
+        let broker =
+            BrokerUrl::parse(&file.broker, file.insecure).map_err(|e| ConfigError::Invalid {
+                path: path.to_path_buf(),
+                detail: format!(": {e}"),
+            })?;
         Ok(AgentConfig {
-            broker: BrokerUrl::parse(&file.broker, file.insecure)?,
+            broker,
             agent_id: file.agent_id,
             credential: file.credential,
             ca_cert: file.ca_cert,
@@ -140,33 +159,81 @@ impl AgentConfig {
         })
     }
 
-    /// Writes the file with mode 0600 through a temporary file and a rename.
-    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let io = |source| ConfigError::Write {
+    /// Claims `path` for a new config file, before anything is spent on its content.
+    /// Creates missing parent directories with mode 0700
+    /// and a temporary file beside `path` with mode 0600.
+    /// Fails with `Exists` when `path` exists and with `Write` when it cannot be written.
+    /// Dropping the reservation removes the temporary file and keeps the directories.
+    pub fn reserve(path: &Path) -> Result<Reservation, ConfigError> {
+        let io = |source: io::Error| ConfigError::Write {
             path: path.to_path_buf(),
-            source,
+            source: without_temp_path(source),
         };
-        let file = FileConfig {
-            broker: self.broker.to_string(),
-            agent_id: self.agent_id.clone(),
-            credential: self.credential.clone(),
-            ca_cert: self.ca_cert.clone(),
-            insecure: self.insecure,
-            max_servers: self.max_servers,
-        };
-        let text = toml::to_string(&file).expect("config serializes to TOML");
+        if path.symlink_metadata().is_ok() {
+            return Err(ConfigError::Exists(path.to_path_buf()));
+        }
         // The temp file sits beside the target so the rename stays on one filesystem.
         let dir = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
-        tmp.as_file()
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(io)?;
+        let file = NamedTempFile::new_in(dir).map_err(io)?;
+        file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(io)?;
-        tmp.write_all(text.as_bytes()).map_err(io)?;
-        tmp.persist(path).map_err(|e| io(e.error))?;
-        Ok(())
+        Ok(Reservation {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+}
+
+/// A claim on a config path, from [`AgentConfig::reserve`].
+pub struct Reservation {
+    path: PathBuf,
+    file: NamedTempFile,
+}
+
+impl Reservation {
+    /// Writes `config` to the reserved path, mode 0600.
+    /// Never replaces a file that appeared since `reserve`: that fails with `Exists`.
+    pub fn commit(mut self, config: &AgentConfig) -> Result<(), ConfigError> {
+        let path = self.path;
+        let io = |source: io::Error| ConfigError::Write {
+            path: path.clone(),
+            source: without_temp_path(source),
+        };
+        let file = FileConfig {
+            broker: config.broker.to_string(),
+            agent_id: config.agent_id.clone(),
+            credential: config.credential.clone(),
+            ca_cert: config.ca_cert.clone(),
+            insecure: config.insecure,
+            max_servers: config.max_servers,
+        };
+        let text = toml::to_string(&file).expect("config serializes to TOML");
+        self.file.write_all(text.as_bytes()).map_err(io)?;
+        match self.file.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(ConfigError::Exists(path))
+            }
+            Err(e) => Err(io(e.error)),
+        }
+    }
+}
+
+/// tempfile appends the temporary file's name to some errors.
+/// The operator knows only the config path, which the caller's error names.
+fn without_temp_path(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(_) => error,
+        None => io::Error::from(error.kind()),
     }
 }
 
@@ -175,8 +242,9 @@ impl AgentConfig {
 pub enum ConfigError {
     #[error("{}: no config file, run `gspawn up`", .0.display())]
     Missing(PathBuf),
-    #[error("{}: invalid config{location}", path.display())]
-    Invalid { path: PathBuf, location: String },
+    /// `detail` is empty or starts with a separator, such as " at line 3, column 1".
+    #[error("{}: invalid config{detail}", path.display())]
+    Invalid { path: PathBuf, detail: String },
     #[error("{}: cannot access config, run `gspawn up`: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -187,7 +255,12 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("invalid broker URL {0}")]
+    #[error(
+        "{}: a config file already exists, remove it to enroll again",
+        .0.display()
+    )]
+    Exists(PathBuf),
+    #[error("invalid broker URL: {0}")]
     Url(String),
 }
 
@@ -226,14 +299,72 @@ mod tests {
     }
 
     #[test]
+    fn urls_with_userinfo_a_query_or_a_fragment_are_refused() {
+        for input in [
+            "https://admin:hunter2@b.example",
+            "https://admin@b.example",
+            "https://b.example/?hunter2",
+            "https://b.example/#hunter2",
+        ] {
+            let err = BrokerUrl::parse(input, false).unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_plain_http_error_names_the_flag() {
+        let err = BrokerUrl::parse("http://10.0.0.1:8787", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--insecure"), "{err}");
+    }
+
+    #[test]
+    fn a_bad_broker_url_in_the_file_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let body = "broker = \"ftp://b.example\"\nagent_id = \"a\"\ncredential = \"c\"\n";
+        std::fs::write(&path, body).unwrap();
+        let err = AgentConfig::load(&path).unwrap_err().to_string();
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
+        assert!(err.contains("ftp"), "{err}");
+    }
+
+    #[test]
     fn config_round_trips_with_mode_0600() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.toml");
         let config = sample();
-        config.save(&path).unwrap();
+        AgentConfig::reserve(&path)
+            .unwrap()
+            .commit(&config)
+            .unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(AgentConfig::load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn reserve_refuses_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "kept").unwrap();
+        let err = AgentConfig::reserve(&path).err().unwrap();
+        assert!(matches!(err, ConfigError::Exists(_)), "{err}");
+        assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn commit_never_replaces_a_file_that_appeared_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let reservation = AgentConfig::reserve(&path).unwrap();
+        std::fs::write(&path, "kept").unwrap();
+        let err = reservation.commit(&sample()).unwrap_err();
+        assert!(matches!(err, ConfigError::Exists(_)), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        // The temporary file is gone too.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -301,10 +432,14 @@ mod tests {
     }
 
     #[test]
-    fn save_failure_names_path_without_up_hint() {
-        let path = Path::new("/nonexistent-dir/agent.toml");
-        let err = sample().save(path).unwrap_err().to_string();
-        assert!(err.contains("/nonexistent-dir/agent.toml"), "{err}");
+    fn reserve_failure_names_the_config_path_without_up_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where a directory should be fails for root too.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let path = file.join("agent.toml");
+        let err = AgentConfig::reserve(&path).err().unwrap().to_string();
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
         assert!(!err.contains("gspawn up"), "{err}");
     }
 }

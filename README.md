@@ -49,6 +49,8 @@ cargo run -p gspawn-devbroker -- --token t0ken
 Enroll the agent in a second terminal.
 This writes the config file.
 It refuses to replace a file that exists.
+It creates the file's directory with mode 0700 when it is missing.
+It checks that it can write the file before it sends the token, so a bad path does not use the token up.
 
 ```sh
 cargo run -p gspawn -- up --broker http://127.0.0.1:8787 --insecure --token t0ken --config /tmp/gspawn-agent.toml
@@ -79,6 +81,7 @@ Enroll again with a new config path.
 ### Options
 
 `gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.
+It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.
 It reads the token from `GSPAWN_TOKEN` when `--token` is absent, which keeps it out of your shell history.
 The default config path is `/etc/gspawn/agent.toml`.
 `gspawn run` exits with status 2 when the config is missing or invalid.

@@ -27,11 +27,6 @@ pub struct UpOptions {
 /// Why `up` did not enroll. No variant prints the token.
 #[derive(Debug, thiserror::Error)]
 pub enum UpError {
-    #[error(
-        "{}: a config file already exists, remove it to enroll again",
-        .0.display()
-    )]
-    AlreadyEnrolled(PathBuf),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -41,23 +36,29 @@ pub enum UpError {
 }
 
 /// Enrolls with the broker and writes the config to `options.config`, mode 0600.
+/// Creates the config file's missing directories, mode 0700.
 /// An existing file is never replaced, so a second run cannot destroy a working credential.
-/// Nothing is written when any step fails.
+/// The token is sent only once the config path is known to be writable,
+/// so a bad path never spends it. No config file is written when any step fails.
+/// A relative `ca_cert` is stored as an absolute path.
 pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
     let broker = BrokerUrl::parse(&options.broker, options.insecure)?;
-    if options.config.exists() {
-        return Err(UpError::AlreadyEnrolled(options.config.clone()));
-    }
     let trust = Trust::new(options.ca_cert.as_deref())?;
+    // `gspawn run` may start in another directory than `up`.
+    let ca_cert = options.ca_cert.as_deref().map(|path| {
+        std::path::absolute(path)
+            .expect("the CA file was just read, so the working directory exists")
+    });
+    let reservation = AgentConfig::reserve(&options.config)?;
     let enrollment = enroll(&broker, &options.token, &trust).await?;
     let config = AgentConfig {
         broker,
         agent_id: enrollment.agent_id,
         credential: enrollment.credential,
-        ca_cert: options.ca_cert.clone(),
+        ca_cert,
         insecure: options.insecure,
         max_servers: options.max_servers,
     };
-    config.save(&options.config)?;
+    reservation.commit(&config)?;
     Ok(config)
 }

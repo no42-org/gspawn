@@ -12,7 +12,9 @@ use std::time::Duration;
 use assert_cmd::Command;
 use assert_cmd::assert::Assert;
 use gspawn::config::AgentConfig;
-use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
+use gspawn_devbroker::testing::TestPki;
+use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, TlsFiles};
+use tokio::sync::broadcast::Receiver;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -119,6 +121,12 @@ async fn up_with_a_wrong_token_writes_nothing() {
     assert!(!path.exists());
 }
 
+/// True when the broker has issued no credential since `events` was subscribed.
+fn nothing_enrolled(events: &mut Receiver<BrokerEvent>) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .all(|event| !matches!(event, BrokerEvent::Enrolled { .. }))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn up_refuses_to_replace_an_existing_config() {
     let broker = start().await;
@@ -126,11 +134,88 @@ async fn up_refuses_to_replace_an_existing_config() {
     let path = dir.path().join("agent.toml");
     up(&broker, "t0ken", &path).assert().success();
     let before = std::fs::read(&path).unwrap();
+    let mut events = broker.events();
     let out = up(&broker, "t0ken", &path).assert().failure();
     let stderr = stderr(&out);
     assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(broker.agents().len(), 0);
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_creates_a_missing_config_directory_with_mode_0700() {
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("etc/gspawn/agent.toml");
+    up(&broker, "t0ken", &path).assert().success();
+    AgentConfig::load(&path).unwrap();
+    for created in ["etc", "etc/gspawn"] {
+        let mode = std::fs::metadata(dir.path().join(created))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{created}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_into_a_read_only_directory_fails_before_it_enrolls() {
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes anyway, so the test proves nothing there.
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        return;
+    }
+    let path = locked.join("agent.toml");
+    let mut events = broker.events();
+    let out = up(&broker, "t0ken", &path).assert().failure();
+    let stderr = stderr(&out);
+    assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+    // Named once, as part of the config path: the temporary file's name is not shown.
+    assert_eq!(
+        stderr.matches(locked.to_str().unwrap()).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_stores_a_relative_ca_cert_as_an_absolute_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let broker = DevBroker::start(DevBrokerOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token: "t0ken".into(),
+        tls: Some(TlsFiles {
+            cert: pki.server.cert.clone(),
+            key: pki.server.key.clone(),
+        }),
+    })
+    .await
+    .unwrap();
+    let path = dir.path().join("agent.toml");
+    gspawn()
+        .current_dir(dir.path())
+        .args([
+            "up",
+            "--broker",
+            &format!("https://localhost:{}", broker.addr().port()),
+        ])
+        .args(["--ca-cert", "ca.pem", "--token", "t0ken", "--config"])
+        .arg(&path)
+        .assert()
+        .success();
+    let stored = AgentConfig::load(&path).unwrap().ca_cert.unwrap();
+    assert!(stored.is_absolute(), "{}", stored.display());
+    assert_eq!(
+        stored.canonicalize().unwrap(),
+        pki.ca_cert.canonicalize().unwrap()
+    );
 }
 
 #[test]
@@ -149,7 +234,7 @@ fn up_refuses_plain_http_without_insecure() {
         .arg(&path)
         .assert()
         .failure();
-    assert!(stderr(&out).contains("insecure"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--insecure"), "{}", stderr(&out));
     assert!(!path.exists());
 }
 

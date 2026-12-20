@@ -11,12 +11,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 /// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
-/// WebSocket close code a side sends when the other side's protocol major is incompatible.
-pub const CLOSE_PROTOCOL_MISMATCH: u16 = 4000;
-
-/// WebSocket close code the broker sends when it rejects the agent's credential.
-pub const CLOSE_UNAUTHORIZED: u16 = 4001;
-
 /// Serialises as the string "MAJOR.MINOR".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtocolVersion {

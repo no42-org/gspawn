@@ -10,9 +10,8 @@ use futures_util::{SinkExt, StreamExt};
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_REASON_PROTOCOL_MISMATCH,
-    CLOSE_REASON_UNAUTHORIZED, CLOSE_UNAUTHORIZED, Hello, Outcome, PROTOCOL_VERSION,
-    ProtocolVersion, Reply, ReplyBody,
+    AgentMessage, BrokerMessage, CloseReason, Hello, Outcome, PROTOCOL_VERSION, ProtocolVersion,
+    Reply, ReplyBody,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -117,11 +116,16 @@ async fn next_broker_message(socket: &mut Socket) -> BrokerMessage {
     }
 }
 
-async fn close_frame(socket: &mut Socket) -> (u16, String) {
+/// Waits for the close frame and checks it carries `expected`'s code and reason.
+async fn assert_closed_with(socket: &mut Socket, expected: CloseReason) {
     loop {
         match timeout(WAIT, socket.next()).await.unwrap() {
             Some(Ok(Message::Close(Some(frame)))) => {
-                return (frame.code.into(), frame.reason.to_string());
+                assert_eq!(
+                    (u16::from(frame.code), frame.reason.as_str()),
+                    (expected.code(), expected.as_str())
+                );
+                return;
             }
             Some(Ok(_)) => {}
             other => panic!("expected a close frame, got {other:?}"),
@@ -168,15 +172,9 @@ async fn enroll_with_a_wrong_token_is_401() {
 async fn agent_without_credential_is_closed_with_4001() {
     let broker = start().await;
     let mut socket = connect(broker.addr(), None).await;
-    assert_eq!(
-        close_frame(&mut socket).await,
-        (CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED.into())
-    );
+    assert_closed_with(&mut socket, CloseReason::Unauthorized).await;
     let mut socket = connect(broker.addr(), Some("bogus")).await;
-    assert_eq!(
-        close_frame(&mut socket).await,
-        (CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED.into())
-    );
+    assert_closed_with(&mut socket, CloseReason::Unauthorized).await;
 }
 
 #[tokio::test]
@@ -186,13 +184,7 @@ async fn hello_with_major_1_is_closed_with_4000() {
     let mut socket = connect(broker.addr(), Some(&credential)).await;
     let future = ProtocolVersion { major: 1, minor: 0 };
     socket.send(hello(&id, future)).await.unwrap();
-    assert_eq!(
-        close_frame(&mut socket).await,
-        (
-            CLOSE_PROTOCOL_MISMATCH,
-            CLOSE_REASON_PROTOCOL_MISMATCH.into()
-        )
-    );
+    assert_closed_with(&mut socket, CloseReason::ProtocolMismatch).await;
 }
 
 #[tokio::test]
@@ -204,10 +196,7 @@ async fn hello_for_another_agent_id_is_closed_with_4001() {
         .send(hello("agent-99", PROTOCOL_VERSION))
         .await
         .unwrap();
-    assert_eq!(
-        close_frame(&mut socket).await,
-        (CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED.into())
-    );
+    assert_closed_with(&mut socket, CloseReason::Unauthorized).await;
 }
 
 #[tokio::test]

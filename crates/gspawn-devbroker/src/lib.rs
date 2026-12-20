@@ -26,8 +26,7 @@ use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_REASON_PROTOCOL_MISMATCH,
-    CLOSE_REASON_UNAUTHORIZED, CLOSE_UNAUTHORIZED, Hello, Outcome, PROTOCOL_VERSION, Reply,
+    AgentMessage, BrokerMessage, CloseReason, Hello, Outcome, PROTOCOL_VERSION, Reply,
 };
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -447,7 +446,7 @@ async fn run_connection(
     agent_id: Option<String>,
 ) {
     let Some(agent_id) = agent_id else {
-        close_with(&mut socket, CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED).await;
+        close_with(&mut socket, CloseReason::Unauthorized).await;
         return;
     };
     let mut conn_id = None;
@@ -470,10 +469,10 @@ async fn run_connection(
     }
 }
 
-async fn close_with(socket: &mut WebSocket, code: u16, reason: &'static str) {
+async fn close_with(socket: &mut WebSocket, reason: CloseReason) {
     let frame = CloseFrame {
-        code,
-        reason: reason.into(),
+        code: reason.code(),
+        reason: reason.as_str().into(),
     };
     let _ = socket.send(Message::Close(Some(frame))).await;
 }
@@ -535,25 +534,15 @@ async fn handshake(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
         }
     };
     let Ok(AgentMessage::Hello(hello)) = serde_json::from_str(&first) else {
-        close_with(
-            socket,
-            CLOSE_PROTOCOL_MISMATCH,
-            CLOSE_REASON_PROTOCOL_MISMATCH,
-        )
-        .await;
+        close_with(socket, CloseReason::ProtocolMismatch).await;
         return None;
     };
     if !PROTOCOL_VERSION.is_compatible_with(hello.protocol) {
-        close_with(
-            socket,
-            CLOSE_PROTOCOL_MISMATCH,
-            CLOSE_REASON_PROTOCOL_MISMATCH,
-        )
-        .await;
+        close_with(socket, CloseReason::ProtocolMismatch).await;
         return None;
     }
     if hello.agent_id != agent_id {
-        close_with(socket, CLOSE_UNAUTHORIZED, CLOSE_REASON_UNAUTHORIZED).await;
+        close_with(socket, CloseReason::Unauthorized).await;
         return None;
     }
     let welcome = serde_json::to_string(&BrokerMessage::Welcome).expect("welcome serialises");

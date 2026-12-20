@@ -21,8 +21,10 @@ The `type` member names the message.
 The agent ignores binary frames.
 
 Two number rules matter in languages with 64-bit floats, such as JavaScript.
-Request IDs and `memory_bytes` are unsigned 64-bit integers and can exceed 2^53.
-Parse them as big integers, not as doubles.
+Request IDs are unsigned 64-bit integers, and the broker picks them.
+A broker written in such a language should pick IDs below 2^53.
+`memory_bytes` is also an unsigned 64-bit integer and can exceed 2^53.
+Parse it as a big integer, not as a double.
 
 ## Enrollment
 
@@ -99,10 +101,11 @@ In milestone 1 an agent has no games and no servers, so both lists are empty.
 The version string is `MAJOR.MINOR`.
 Each part is decimal digits only and between 0 and 65535.
 `"1"`, `"1.x"`, `"+1.2"` and `"1.2.3"` are invalid.
+Schema validation checks the digits but not the range, so check the range in code.
 
 Two sides can talk when their majors are equal.
 The minor is ignored.
-The agent does not reject members it does not know.
+[Compatibility](#compatibility) says what a minor may change.
 
 ### Close codes
 
@@ -114,12 +117,17 @@ The code and the reason string are both fixed.
 | 4000 | `protocol_mismatch` | The first frame is not a valid hello, or its major differs from the broker's. |
 | 4001 | `unauthorized` | The credential is unknown, or `agent_id` in the hello is not the ID the credential belongs to. |
 
+A broker may also reject an unknown credential before the upgrade, with HTTP 401.
+The agent treats a 401 and a 4001 close the same way: it retries.
+The dev broker completes the upgrade and then closes with 4001.
+
 A broker that restarts and forgets its credentials answers 4001.
 The agent does not stop on a close code.
 It keeps reconnecting with the same credential until the operator enrolls it again.
 
 A second connection from the same agent replaces the first.
-The broker closes the old one.
+The broker ends the old one.
+It may drop the old connection without a close frame, as the dev broker does.
 
 ## Requests and replies
 
@@ -193,3 +201,18 @@ It sends a fresh hello each time.
 The wait starts at 1 second and doubles after each failed attempt, up to 60 seconds.
 The agent then scales the wait by a random factor between 0.5 and 1, so a fleet does not reconnect in step.
 A connection that reached the welcome resets the wait to 1 second.
+
+## Compatibility
+
+Within one major version, a new minor may add message types, members and enum values.
+It removes and changes nothing.
+So a receiver must accept what a newer minor sends:
+
+- It ignores members it does not know.
+- It ignores a message with an unknown `type` and no `id`.
+- It treats an enum value it does not know as unknown, not as an error.
+
+A message with an unknown `type` and an `id` is a request, and the agent answers it with `unknown_request`.
+
+While the major is 0, a new minor may also break compatibility.
+The version check does not catch such a break, because it compares majors only.

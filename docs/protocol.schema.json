@@ -115,11 +115,19 @@
       "type": "object"
     },
     "ErrorCode": {
-      "enum": [
-        "unknown_request",
-        "internal"
-      ],
-      "type": "string"
+      "description": "The kind of failure in a `ProtocolError`.",
+      "oneOf": [
+        {
+          "const": "unknown_request",
+          "description": "The request `type` is not one this agent knows. The message names it.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "The agent failed while handling a request it understood.",
+          "type": "string"
+        }
+      ]
     },
     "GameInfo": {
       "description": "One game an agent can run.",
@@ -129,7 +137,7 @@
           "type": "string"
         },
         "version": {
-          "description": "The version of the game's server software.",
+          "description": "The version of the game definition installed on the box.",
           "type": "string"
         }
       },
@@ -205,11 +213,14 @@
       "type": "object"
     },
     "ProtocolError": {
+      "description": "Why the agent could not answer a request.",
       "properties": {
         "code": {
-          "$ref": "#/$defs/ErrorCode"
+          "$ref": "#/$defs/ErrorCode",
+          "description": "What kind of failure it is, for the broker to act on."
         },
         "message": {
+          "description": "What went wrong, for people to read.",
           "type": "string"
         }
       },
@@ -252,6 +263,7 @@
       ],
       "properties": {
         "id": {
+          "description": "The `id` of the request this reply answers.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -287,23 +299,54 @@
     },
     "ServerState": {
       "description": "Lifecycle state of a game server.",
-      "enum": [
-        "fetching",
-        "starting",
-        "ready",
-        "stopping",
-        "stopped",
-        "crashed",
-        "failed",
-        "unmanaged"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "const": "fetching",
+          "description": "Pulling the image and downloading content.",
+          "type": "string"
+        },
+        {
+          "const": "starting",
+          "description": "The container runs but the server does not answer yet.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "The server answered a console command.",
+          "type": "string"
+        },
+        {
+          "const": "stopping",
+          "description": "The agent is stopping the server.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "Stopped on request or by the lifetime limit.",
+          "type": "string"
+        },
+        {
+          "const": "crashed",
+          "description": "The container exited without a stop request.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The server never reached ready.",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged",
+          "description": "A container with this agent's label that the agent cannot manage.",
+          "type": "string"
+        }
+      ]
     },
     "ServerSummary": {
       "description": "One game server as the agent reports it to the broker.",
       "properties": {
         "game": {
-          "description": "The game's name, as in `GameInfo::name`.",
+          "description": "The name of the game definition, as listed in `hello.games[].name`.",
           "type": "string"
         },
         "id": {
@@ -311,7 +354,7 @@
           "type": "string"
         },
         "label": {
-          "description": "A name for people to read.",
+          "description": "Free text chosen by the broker at spawn, such as a match ID.\nThe agent stores and returns it and never interprets it.",
           "type": "string"
         },
         "state": {

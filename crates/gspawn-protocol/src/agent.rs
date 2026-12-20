@@ -47,7 +47,7 @@ pub struct Hello {
 pub struct GameInfo {
     /// The game's name, such as "valheim".
     pub name: String,
-    /// The version of the game's server software.
+    /// The version of the game definition installed on the box.
     pub version: String,
 }
 
@@ -55,6 +55,7 @@ pub struct GameInfo {
 /// Carries either a `result` or an `error` member.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Reply {
+    /// The `id` of the request this reply answers.
     pub id: u64,
     #[serde(flatten)]
     pub outcome: Outcome,
@@ -73,16 +74,22 @@ pub enum ReplyBody {
     List { servers: Vec<ServerSummary> },
 }
 
+/// Why the agent could not answer a request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProtocolError {
+    /// What kind of failure it is, for the broker to act on.
     pub code: ErrorCode,
+    /// What went wrong, for people to read.
     pub message: String,
 }
 
+/// The kind of failure in a `ProtocolError`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    /// The request `type` is not one this agent knows. The message names it.
     UnknownRequest,
+    /// The agent failed while handling a request it understood.
     Internal,
 }
 

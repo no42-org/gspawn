@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 pub struct ServerSummary {
     /// The agent's ID for this server. Unique on one agent.
     pub id: String,
-    /// A name for people to read.
+    /// Free text chosen by the broker at spawn, such as a match ID.
+    /// The agent stores and returns it and never interprets it.
     pub label: String,
-    /// The game's name, as in `GameInfo::name`.
+    /// The name of the game definition, as listed in `hello.games[].name`.
     pub game: String,
     /// Where the server is in its life.
     pub state: ServerState,
@@ -23,12 +24,20 @@ pub struct ServerSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerState {
+    /// Pulling the image and downloading content.
     Fetching,
+    /// The container runs but the server does not answer yet.
     Starting,
+    /// The server answered a console command.
     Ready,
+    /// The agent is stopping the server.
     Stopping,
+    /// Stopped on request or by the lifetime limit.
     Stopped,
+    /// The container exited without a stop request.
     Crashed,
+    /// The server never reached ready.
     Failed,
+    /// A container with this agent's label that the agent cannot manage.
     Unmanaged,
 }

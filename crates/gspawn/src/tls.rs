@@ -7,7 +7,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -49,15 +48,11 @@ impl Trust {
         })
     }
 
-    /// An HTTP client that trusts what this `Trust` trusts. Requests time out after 10 seconds.
-    pub fn http_client(&self) -> reqwest::Client {
-        reqwest::Client::builder()
-            .use_preconfigured_tls((*self.config).clone())
-            .timeout(Duration::from_secs(10))
-            // A redirect would resend the POST body, which holds the token, to another place.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("a client with preconfigured TLS builds")
+    /// An HTTP client builder that trusts what this `Trust` trusts.
+    /// The caller adds its own timeouts and redirect policy.
+    /// Its `build` does not fail for a TLS reason.
+    pub fn http_client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder().use_preconfigured_tls((*self.config).clone())
     }
 
     /// A WebSocket connector that trusts what this `Trust` trusts.

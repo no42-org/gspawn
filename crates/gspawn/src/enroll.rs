@@ -5,12 +5,15 @@
 
 //! Trading a one-time enrollment token for a long-lived credential.
 
+use std::time::Duration;
+
 use gspawn_protocol::{EnrollRefusal, EnrollRequest, EnrollResponse};
 
 use crate::config::BrokerUrl;
 use crate::tls::Trust;
 
-/// Display for `Refused` carries the broker's message. No variant prints the token.
+/// Display for `Refused` carries the broker's message.
+/// No variant prints the token.
 #[derive(Debug, thiserror::Error)]
 pub enum EnrollError {
     #[error("broker refused enrollment: {0}")]
@@ -22,13 +25,20 @@ pub enum EnrollError {
 }
 
 /// Trades a one-time token for the agent ID and long-lived credential the broker issues.
+/// Gives up after 10 seconds. Never follows a redirect.
 pub async fn enroll(
     broker: &BrokerUrl,
     token: &str,
     trust: &Trust,
 ) -> Result<EnrollResponse, EnrollError> {
-    let response = trust
-        .http_client()
+    let client = trust
+        .http_client_builder()
+        .timeout(Duration::from_secs(10))
+        // A redirect would resend the POST body, which holds the token, to another place.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a client with preconfigured TLS builds");
+    let response = client
         .post(broker.enroll())
         .json(&EnrollRequest {
             token: token.into(),

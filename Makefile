@@ -1,7 +1,7 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
 # SPDX-License-Identifier: MIT
 
-.PHONY: build test check msrv
+.PHONY: build test check msrv schema
 
 build:
 	cargo build --workspace --all-targets
@@ -18,3 +18,7 @@ check:
 msrv:
 	rustup toolchain install 1.85 --profile minimal
 	cargo +1.85 check --workspace --all-targets
+
+# Regenerate the protocol JSON Schema from the Rust types.
+schema:
+	cargo run --quiet -p gspawn-protocol --example schema > docs/protocol.schema.json

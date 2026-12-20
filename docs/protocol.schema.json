@@ -1,0 +1,273 @@
+{
+  "$defs": {
+    "AgentMessage": {
+      "description": "A message the agent sends to the broker.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Hello",
+          "description": "First message on a connection. Describes the agent and what it runs.",
+          "properties": {
+            "type": {
+              "const": "hello",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Reply",
+          "description": "The answer to one broker request.",
+          "properties": {
+            "type": {
+              "const": "reply",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BrokerMessage": {
+      "description": "A message the broker sends to the agent.",
+      "oneOf": [
+        {
+          "description": "The broker accepted the agent's hello.",
+          "properties": {
+            "type": {
+              "const": "welcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ask for the servers the agent knows. The agent answers with a reply carrying the same `id`.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ErrorCode": {
+      "enum": [
+        "unknown_request",
+        "internal"
+      ],
+      "type": "string"
+    },
+    "GameInfo": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Hello": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "agent_version": {
+          "type": "string"
+        },
+        "arch": {
+          "description": "CPU architecture, such as \"x86_64\" or \"aarch64\".",
+          "type": "string"
+        },
+        "cores": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "games": {
+          "items": {
+            "$ref": "#/$defs/GameInfo"
+          },
+          "type": "array"
+        },
+        "max_servers": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "servers": {
+          "items": {
+            "$ref": "#/$defs/ServerSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "protocol",
+        "agent_id",
+        "agent_version",
+        "arch",
+        "cores",
+        "memory_bytes",
+        "max_servers",
+        "games",
+        "servers"
+      ],
+      "type": "object"
+    },
+    "ProtocolError": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ProtocolVersion": {
+      "description": "Protocol version as \"MAJOR.MINOR\".",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "type": "string"
+    },
+    "Reply": {
+      "description": "Answer to the request with the same `id`.\nCarries either a `result` or an `error` member.",
+      "oneOf": [
+        {
+          "properties": {
+            "result": {
+              "$ref": "#/$defs/ReplyBody"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ProtocolError"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ReplyBody": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "list",
+              "type": "string"
+            },
+            "servers": {
+              "items": {
+                "$ref": "#/$defs/ServerSummary"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "servers"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ServerState": {
+      "description": "Lifecycle state of a game server.",
+      "enum": [
+        "fetching",
+        "starting",
+        "ready",
+        "stopping",
+        "stopped",
+        "crashed",
+        "failed",
+        "unmanaged"
+      ],
+      "type": "string"
+    },
+    "ServerSummary": {
+      "description": "One game server as the agent reports it to the broker.",
+      "properties": {
+        "game": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ServerState"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "game",
+        "state"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gspawn protocol"
+}

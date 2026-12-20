@@ -24,3 +24,4 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.55.0" }
 tokio-tungstenite = { version = "0.30.0" }
+tracing = "0.1.45"

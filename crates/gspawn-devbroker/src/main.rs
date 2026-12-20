@@ -11,6 +11,7 @@ use clap::Parser;
 use gspawn_devbroker::console::{command, describe};
 use gspawn_devbroker::{DevBroker, DevBrokerOptions, TlsFiles};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast::error::RecvError;
 
 /// A broker for trying the gspawn agent by hand
@@ -75,9 +76,20 @@ async fn main() -> ExitCode {
         }
         std::future::pending::<()>().await
     };
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(sigterm) => sigterm,
+        Err(e) => {
+            eprintln!("gspawn-devbroker: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     tokio::select! {
         _ = prompt => {}
         _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
     }
-    ExitCode::SUCCESS
+    drop(broker);
+    // Stdin is read on a blocking thread that nothing can interrupt.
+    // Returning from main would wait for it, so Ctrl-C would need an Enter first.
+    std::process::exit(0)
 }

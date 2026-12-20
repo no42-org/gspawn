@@ -18,23 +18,36 @@ pub enum AgentMessage {
     Reply(Reply),
 }
 
+/// What an agent tells the broker about itself when a connection opens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Hello {
+    /// The protocol version the agent speaks.
     pub protocol: ProtocolVersion,
+    /// The ID the broker issued at enrollment.
+    /// It must match the credential, or the broker closes with `unauthorized`.
     pub agent_id: String,
+    /// The agent's release version, for example "0.1.0".
     pub agent_version: String,
     /// CPU architecture, such as "x86_64" or "aarch64".
     pub arch: String,
+    /// Logical CPU cores available to the agent.
     pub cores: u32,
+    /// Total physical memory of the host, in bytes.
     pub memory_bytes: u64,
+    /// The most game servers the agent runs at once.
     pub max_servers: u32,
+    /// The games this agent can run.
     pub games: Vec<GameInfo>,
+    /// Every game server the agent knows, whatever its state.
     pub servers: Vec<ServerSummary>,
 }
 
+/// One game an agent can run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GameInfo {
+    /// The game's name, such as "valheim".
     pub name: String,
+    /// The version of the game's server software.
     pub version: String,
 }
 

@@ -20,5 +20,7 @@ msrv:
 	cargo +1.88 check --workspace --all-targets
 
 # Regenerate the protocol JSON Schema from the Rust types.
+# Writes a temporary file first, so a failed build leaves the old schema in place.
 schema:
-	cargo run --quiet -p gspawn-protocol --example schema > docs/protocol.schema.json
+	cargo run --quiet -p gspawn-protocol --example schema > docs/protocol.schema.json.tmp
+	mv docs/protocol.schema.json.tmp docs/protocol.schema.json

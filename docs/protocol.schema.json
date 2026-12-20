@@ -78,11 +78,14 @@
       "type": "string"
     },
     "GameInfo": {
+      "description": "One game an agent can run.",
       "properties": {
         "name": {
+          "description": "The game's name, such as \"valheim\".",
           "type": "string"
         },
         "version": {
+          "description": "The version of the game's server software.",
           "type": "string"
         }
       },
@@ -93,11 +96,14 @@
       "type": "object"
     },
     "Hello": {
+      "description": "What an agent tells the broker about itself when a connection opens.",
       "properties": {
         "agent_id": {
+          "description": "The ID the broker issued at enrollment.\nIt must match the credential, or the broker closes with `unauthorized`.",
           "type": "string"
         },
         "agent_version": {
+          "description": "The agent's release version, for example \"0.1.0\".",
           "type": "string"
         },
         "arch": {
@@ -105,30 +111,36 @@
           "type": "string"
         },
         "cores": {
+          "description": "Logical CPU cores available to the agent.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
         "games": {
+          "description": "The games this agent can run.",
           "items": {
             "$ref": "#/$defs/GameInfo"
           },
           "type": "array"
         },
         "max_servers": {
+          "description": "The most game servers the agent runs at once.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         },
         "memory_bytes": {
+          "description": "Total physical memory of the host, in bytes.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "protocol": {
-          "$ref": "#/$defs/ProtocolVersion"
+          "$ref": "#/$defs/ProtocolVersion",
+          "description": "The protocol version the agent speaks."
         },
         "servers": {
+          "description": "Every game server the agent knows, whatever its state.",
           "items": {
             "$ref": "#/$defs/ServerSummary"
           },
@@ -247,16 +259,20 @@
       "description": "One game server as the agent reports it to the broker.",
       "properties": {
         "game": {
+          "description": "The game's name, as in `GameInfo::name`.",
           "type": "string"
         },
         "id": {
+          "description": "The agent's ID for this server. Unique on one agent.",
           "type": "string"
         },
         "label": {
+          "description": "A name for people to read.",
           "type": "string"
         },
         "state": {
-          "$ref": "#/$defs/ServerState"
+          "$ref": "#/$defs/ServerState",
+          "description": "Where the server is in its life."
         }
       },
       "required": [

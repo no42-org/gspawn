@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 /// One game server as the agent reports it to the broker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ServerSummary {
+    /// The agent's ID for this server. Unique on one agent.
     pub id: String,
+    /// A name for people to read.
     pub label: String,
+    /// The game's name, as in `GameInfo::name`.
     pub game: String,
+    /// Where the server is in its life.
     pub state: ServerState,
 }
 

@@ -4,3 +4,456 @@
  */
 
 //! Library behind the gspawn-devbroker binary.
+//!
+//! [`DevBroker`] plays the broker side of the gspawn protocol.
+//! It is the reference implementation of that side and the driver for agent tests.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Json, State, rejection::JsonRejection};
+use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use gspawn_protocol::{
+    AgentMessage, BrokerMessage, CLOSE_PROTOCOL_MISMATCH, CLOSE_UNAUTHORIZED, Hello, Outcome,
+    PROTOCOL_VERSION, Reply,
+};
+use rand::distr::{Alphanumeric, SampleString};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+/// How long [`DevBroker::request`] waits for a reply.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Capacity of the event channel. A receiver that falls further behind loses the oldest events.
+const EVENT_BACKLOG: usize = 1024;
+
+pub struct DevBrokerOptions {
+    /// Address to listen on. Port 0 picks a free port.
+    pub listen: SocketAddr,
+    /// The enrollment token. It stays valid for the life of the process.
+    pub token: String,
+    /// `None` serves plain HTTP.
+    pub tls: Option<TlsFiles>,
+}
+
+/// PEM files for serving HTTPS.
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// What happened at the broker, in order.
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    /// A box enrolled and received an agent ID and credential.
+    Enrolled { agent_id: String },
+    /// An agent's hello was accepted and answered with a welcome.
+    Connected { hello: Hello },
+    /// The agent's connection ended. Not emitted when a newer connection replaced it.
+    Disconnected { agent_id: String },
+    /// An agent sent a reply, whether or not a request is waiting for it.
+    Reply { agent_id: String, reply: Reply },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    #[error("agent is not connected")]
+    NotConnected,
+    #[error("agent disconnected before it replied")]
+    Disconnected,
+    #[error("no reply within 10 seconds")]
+    Timeout,
+}
+
+/// A broker for tests and manual use. Dropping it shuts it down.
+pub struct DevBroker {
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    server: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DevBroker {
+    /// Binds `options.listen` and starts serving.
+    /// Returns `Unsupported` for `tls: Some(..)`, which is not implemented yet.
+    pub async fn start(options: DevBrokerOptions) -> io::Result<DevBroker> {
+        if options.tls.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TLS is not supported yet",
+            ));
+        }
+        let listener = TcpListener::bind(options.listen).await?;
+        let addr = listener.local_addr()?;
+        let shared = Arc::new(Shared {
+            token: options.token,
+            events: broadcast::channel(EVENT_BACKLOG).0,
+            stop: watch::channel(0).0,
+            state: Mutex::default(),
+        });
+        let server = Mutex::new(Some(serve(listener, &shared)));
+        Ok(DevBroker {
+            shared,
+            addr,
+            server,
+        })
+    }
+
+    /// The address the broker listens on, with the real port when port 0 was asked for.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Broker events in order. Each call returns a fresh receiver that sees later events only.
+    pub fn events(&self) -> broadcast::Receiver<BrokerEvent> {
+        self.shared.events.subscribe()
+    }
+
+    /// The agents connected and welcomed right now.
+    pub fn agents(&self) -> Vec<String> {
+        let mut agents: Vec<_> = self.shared.state().conns.keys().cloned().collect();
+        agents.sort();
+        agents
+    }
+
+    /// Sends a request and waits for the reply with the same ID.
+    /// `make` receives the ID the broker picked.
+    /// Fails with `Disconnected` if the agent's connection ends first
+    /// and with `Timeout` after 10 seconds.
+    pub async fn request(
+        &self,
+        agent_id: &str,
+        make: impl FnOnce(u64) -> BrokerMessage,
+    ) -> Result<Outcome, RequestError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let id = {
+            let mut state = self.shared.state();
+            let conn = state
+                .conns
+                .get(agent_id)
+                .ok_or(RequestError::NotConnected)?;
+            let (conn_id, tx) = (conn.id, conn.tx.clone());
+            state.next_request += 1;
+            let id = state.next_request;
+            let text = serde_json::to_string(&make(id)).expect("broker messages serialise");
+            tx.send(Out::Text(text))
+                .map_err(|_| RequestError::NotConnected)?;
+            state.pending.insert(
+                id,
+                Pending {
+                    agent_id: agent_id.into(),
+                    conn_id,
+                    reply: reply_tx,
+                },
+            );
+            id
+        };
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, reply_rx).await;
+        match result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => Err(RequestError::Disconnected),
+            Err(_) => {
+                self.shared.state().pending.remove(&id);
+                Err(RequestError::Timeout)
+            }
+        }
+    }
+
+    /// Sends raw text to an agent, for testing how it takes bad input.
+    pub async fn send_raw(&self, agent_id: &str, text: &str) -> Result<(), RequestError> {
+        self.shared
+            .state()
+            .conns
+            .get(agent_id)
+            .and_then(|conn| conn.tx.send(Out::Text(text.into())).ok())
+            .ok_or(RequestError::NotConnected)
+    }
+
+    /// Drops the agent's connection without a close frame.
+    pub fn disconnect(&self, agent_id: &str) {
+        if let Some(conn) = self.shared.state().conns.get(agent_id) {
+            let _ = conn.tx.send(Out::Drop);
+        }
+    }
+
+    /// Stops accepting connections, drops every agent connection and frees the port.
+    /// `resume` binds the same port again.
+    pub async fn pause(&self) {
+        let server = self.server.lock().unwrap().take();
+        if let Some(server) = server {
+            server.abort();
+            let _ = server.await;
+        }
+        // Aborting the server leaves connections it already accepted running.
+        self.shared.stop.send_modify(|stops| *stops += 1);
+    }
+
+    /// Binds the address `start` reported and serves again.
+    /// Issued credentials stay valid. Does nothing when the broker is not paused.
+    pub async fn resume(&self) -> io::Result<()> {
+        if self.server.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let listener = TcpListener::bind(self.addr).await?;
+        *self.server.lock().unwrap() = Some(serve(listener, &self.shared));
+        Ok(())
+    }
+}
+
+impl Drop for DevBroker {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.get_mut().unwrap().take() {
+            server.abort();
+        }
+        self.shared.stop.send_modify(|stops| *stops += 1);
+    }
+}
+
+/// What a connection task is told to do.
+enum Out {
+    Text(String),
+    /// End the connection at once, with no close frame.
+    Drop,
+}
+
+struct Shared {
+    token: String,
+    events: broadcast::Sender<BrokerEvent>,
+    /// Counts pauses. Connection tasks end when it changes.
+    stop: watch::Sender<u64>,
+    state: Mutex<BrokerState>,
+}
+
+#[derive(Default)]
+struct BrokerState {
+    /// Credential to the agent ID it was issued for.
+    credentials: HashMap<String, String>,
+    enrolled: u64,
+    conns: HashMap<String, Conn>,
+    next_conn: u64,
+    pending: HashMap<u64, Pending>,
+    next_request: u64,
+}
+
+struct Conn {
+    /// Tells a connection from the one that replaced it.
+    id: u64,
+    tx: mpsc::UnboundedSender<Out>,
+}
+
+struct Pending {
+    agent_id: String,
+    conn_id: u64,
+    reply: oneshot::Sender<Result<Outcome, RequestError>>,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, BrokerState> {
+        self.state.lock().unwrap()
+    }
+
+    /// Emits under the state lock, so events keep the order of the state changes they report.
+    fn emit(&self, event: BrokerEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn fail_pending(state: &mut BrokerState, agent_id: &str, conn_id: u64) {
+        let ids: Vec<u64> = state
+            .pending
+            .iter()
+            .filter(|(_, p)| p.agent_id == agent_id && p.conn_id == conn_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(pending) = state.pending.remove(&id) {
+                let _ = pending.reply.send(Err(RequestError::Disconnected));
+            }
+        }
+    }
+}
+
+fn serve(listener: TcpListener, shared: &Arc<Shared>) -> JoinHandle<()> {
+    let app = Router::new()
+        .route("/enroll", post(enroll))
+        .route("/agent", get(agent))
+        .with_state(shared.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })
+}
+
+#[derive(Deserialize)]
+struct EnrollRequest {
+    token: String,
+}
+
+async fn enroll(
+    State(shared): State<Arc<Shared>>,
+    body: Result<Json<EnrollRequest>, JsonRejection>,
+) -> Response {
+    match body {
+        Ok(Json(request)) if request.token == shared.token => {
+            let credential = Alphanumeric.sample_string(&mut rand::rng(), 32);
+            let mut state = shared.state();
+            state.enrolled += 1;
+            let agent_id = format!("agent-{}", state.enrolled);
+            state
+                .credentials
+                .insert(credential.clone(), agent_id.clone());
+            shared.emit(BrokerEvent::Enrolled {
+                agent_id: agent_id.clone(),
+            });
+            Json(json!({"agent_id": agent_id, "credential": credential})).into_response()
+        }
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid token"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn agent(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let agent_id = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|credential| shared.state().credentials.get(credential).cloned());
+    upgrade.on_upgrade(move |socket| run_connection(shared, socket, agent_id))
+}
+
+/// Runs one agent connection from handshake to end, then cleans up after it.
+async fn run_connection(shared: Arc<Shared>, mut socket: WebSocket, agent_id: Option<String>) {
+    let Some(agent_id) = agent_id else {
+        close_with(&mut socket, CLOSE_UNAUTHORIZED).await;
+        return;
+    };
+    let mut stop = shared.stop.subscribe();
+    let mut conn_id = None;
+    tokio::select! {
+        _ = stop.changed() => {}
+        _ = converse(&shared, &mut socket, &agent_id, &mut conn_id) => {}
+    }
+    let Some(conn_id) = conn_id else { return };
+    let mut state = shared.state();
+    Shared::fail_pending(&mut state, &agent_id, conn_id);
+    if state
+        .conns
+        .get(&agent_id)
+        .is_some_and(|conn| conn.id == conn_id)
+    {
+        state.conns.remove(&agent_id);
+        shared.emit(BrokerEvent::Disconnected { agent_id });
+    }
+}
+
+async fn close_with(socket: &mut WebSocket, code: u16) {
+    let frame = CloseFrame {
+        code,
+        reason: "".into(),
+    };
+    let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+/// The handshake, then the message loop.
+/// Sets `conn_id` once the agent is registered, so the caller knows what to clean up.
+async fn converse(
+    shared: &Shared,
+    socket: &mut WebSocket,
+    agent_id: &str,
+    conn_id: &mut Option<u64>,
+) {
+    let Some(hello) = handshake(socket, agent_id).await else {
+        return;
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    {
+        let mut state = shared.state();
+        state.next_conn += 1;
+        let id = state.next_conn;
+        if let Some(old) = state.conns.insert(agent_id.into(), Conn { id, tx }) {
+            let _ = old.tx.send(Out::Drop);
+            Shared::fail_pending(&mut state, agent_id, old.id);
+        }
+        *conn_id = Some(id);
+        shared.emit(BrokerEvent::Connected { hello });
+    }
+    loop {
+        tokio::select! {
+            out = rx.recv() => match out {
+                Some(Out::Text(text)) => {
+                    if socket.send(Message::text(text)).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Out::Drop) | None => return,
+            },
+            message = socket.recv() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(AgentMessage::Reply(reply)) = serde_json::from_str(&text) {
+                        deliver(shared, agent_id, reply);
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+/// Reads the hello and answers it with a welcome.
+/// Closes the socket with the matching code and returns None when the agent is not acceptable.
+async fn handshake(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
+    let first = loop {
+        match socket.recv().await? {
+            Ok(Message::Text(text)) => break text,
+            Ok(Message::Ping(_) | Message::Pong(_)) => {}
+            _ => return None,
+        }
+    };
+    let Ok(AgentMessage::Hello(hello)) = serde_json::from_str(&first) else {
+        close_with(socket, CLOSE_PROTOCOL_MISMATCH).await;
+        return None;
+    };
+    if !PROTOCOL_VERSION.is_compatible_with(hello.protocol) {
+        close_with(socket, CLOSE_PROTOCOL_MISMATCH).await;
+        return None;
+    }
+    if hello.agent_id != agent_id {
+        close_with(socket, CLOSE_UNAUTHORIZED).await;
+        return None;
+    }
+    let welcome = serde_json::to_string(&BrokerMessage::Welcome).expect("welcome serialises");
+    socket.send(Message::text(welcome)).await.ok()?;
+    Some(hello)
+}
+
+fn deliver(shared: &Shared, agent_id: &str, reply: Reply) {
+    let mut state = shared.state();
+    if state
+        .pending
+        .get(&reply.id)
+        .is_some_and(|p| p.agent_id == agent_id)
+    {
+        let pending = state.pending.remove(&reply.id).expect("checked above");
+        let _ = pending.reply.send(Ok(reply.outcome.clone()));
+    }
+    shared.emit(BrokerEvent::Reply {
+        agent_id: agent_id.into(),
+        reply,
+    });
+}

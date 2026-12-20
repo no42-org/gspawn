@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command as Process;
+use std::process::{Command as Process, ExitStatus, Stdio};
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -162,19 +163,24 @@ fn max_servers_zero_is_rejected() {
         .code(2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn run_connects_and_ends_with_status_0_on_sigterm() {
-    let broker = start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agent.toml");
-    up(&broker, "t0ken", &path).assert().success();
+/// Runs `gspawn run` with `GSPAWN_LOG=<log>` until the broker sees it connect,
+/// then sends SIGTERM. Returns the exit status and everything it wrote to stderr.
+async fn run_until_connected(broker: &DevBroker, config: &Path, log: &str) -> (ExitStatus, String) {
     let mut events = broker.events();
     let mut child = Process::new(assert_cmd::cargo::cargo_bin("gspawn"))
         .args(["run", "--config"])
-        .arg(&path)
-        .stderr(std::process::Stdio::null())
+        .arg(config)
+        .env("GSPAWN_LOG", log)
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Drained on its own thread, so a chatty log never blocks the agent on a full pipe.
+    let mut pipe = child.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).unwrap();
+        text
+    });
     tokio::time::timeout(WAIT, async {
         while !matches!(events.recv().await.unwrap(), BrokerEvent::Connected { .. }) {}
     })
@@ -184,8 +190,30 @@ async fn run_connects_and_ends_with_status_0_on_sigterm() {
         .args(["-TERM", &child.id().to_string()])
         .status()
         .unwrap();
-    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+    tokio::task::spawn_blocking(move || (child.wait().unwrap(), stderr.join().unwrap()))
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_connects_and_ends_with_status_0_on_sigterm() {
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    up(&broker, "t0ken", &path).assert().success();
+    let (status, _) = run_until_connected(&broker, &path, "info").await;
     assert!(status.success(), "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trace_log_never_shows_the_credential() {
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    up(&broker, "t0ken", &path).assert().success();
+    let credential = AgentConfig::load(&path).unwrap().credential;
+    let (status, stderr) = run_until_connected(&broker, &path, "trace").await;
+    assert!(status.success(), "{status}");
+    assert!(stderr.contains("connected to the broker"), "{stderr}");
+    assert!(!stderr.contains(&credential), "{stderr}");
 }

@@ -1,0 +1,145 @@
+/*
+ * Copyright 2026 Ronny Trommer <ronny@no42.org>
+ * SPDX-License-Identifier: MIT
+ */
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use gspawn_devbroker::console::{command, describe};
+use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
+use gspawn_protocol::{AgentMessage, BrokerMessage, Hello, PROTOCOL_VERSION};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn start() -> DevBroker {
+    DevBroker::start(DevBrokerOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token: "t0ken".into(),
+        tls: None,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn help_and_unknown_commands_print_the_commands() {
+    let broker = start().await;
+    for line in ["help", "frobnicate", "list", "agents extra"] {
+        let out = command(&broker, line).await;
+        assert!(
+            out.contains("agents") && out.contains("list <agent_id>"),
+            "{line}: {out}"
+        );
+    }
+    assert_eq!(command(&broker, "   ").await, "");
+}
+
+#[tokio::test]
+async fn agents_says_when_none_are_connected() {
+    let broker = start().await;
+    assert_eq!(command(&broker, "agents").await, "no agents connected");
+}
+
+#[tokio::test]
+async fn list_for_an_unknown_agent_is_a_one_line_error() {
+    let broker = start().await;
+    let out = command(&broker, "list agent-9").await;
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.contains("agent-9") && out.contains("not connected"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn a_connected_agent_is_listed_and_answers_list() {
+    let broker = start().await;
+    let mut events = broker.events();
+    // reqwest is built without a TLS provider. Installing one twice is harmless.
+    // ring's default_provider is deprecated for lacking post-quantum groups, which plain HTTP does not need.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let issued: Value = client
+        .post(format!("http://{}/enroll", broker.addr()))
+        .json(&json!({"token": "t0ken"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut request = format!("ws://{}/agent", broker.addr())
+        .into_client_request()
+        .unwrap();
+    let bearer = format!("Bearer {}", issued["credential"].as_str().unwrap());
+    request
+        .headers_mut()
+        .insert("Authorization", HeaderValue::from_str(&bearer).unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let hello = AgentMessage::Hello(Hello {
+        protocol: PROTOCOL_VERSION,
+        agent_id: "agent-1".into(),
+        agent_version: "0.1.0".into(),
+        arch: "x86_64".into(),
+        cores: 2,
+        memory_bytes: 1 << 30,
+        max_servers: 1,
+        games: vec![],
+        servers: vec![],
+    });
+    socket
+        .send(Message::text(serde_json::to_string(&hello).unwrap()))
+        .await
+        .unwrap();
+    let mut lines = vec![];
+    while !lines.iter().any(|l: &String| l.starts_with("connected")) {
+        lines.push(describe(
+            &timeout(WAIT, events.recv()).await.unwrap().unwrap(),
+        ));
+    }
+    assert_eq!(lines[0], "enrolled agent-1");
+    assert!(
+        lines[1].contains("agent-1") && lines[1].contains("0.1"),
+        "{lines:?}"
+    );
+    assert_eq!(command(&broker, "agents").await, "agent-1");
+
+    let out = tokio::join!(command(&broker, "list agent-1"), async {
+        // Skips the welcome, then answers the list request.
+        loop {
+            let Message::Text(text) = timeout(WAIT, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            else {
+                continue;
+            };
+            if let BrokerMessage::List { id } = serde_json::from_str(&text).unwrap() {
+                let reply = json!({"type": "reply", "id": id,
+                                   "result": {"kind": "list", "servers": []}});
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+                return;
+            }
+        }
+    })
+    .0;
+    let shown: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(shown, json!({"kind": "list", "servers": []}));
+    assert!(out.lines().count() > 1, "pretty printed: {out}");
+}
+
+#[tokio::test]
+async fn describe_names_each_event_kind_on_one_line() {
+    let line = describe(&BrokerEvent::Disconnected {
+        agent_id: "agent-1".into(),
+    });
+    assert_eq!(line, "disconnected agent-1");
+}

@@ -9,6 +9,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+clap = { workspace = true, features = ["env"] }
 futures-util.workspace = true
 gspawn-protocol.workspace = true
 rand.workspace = true
@@ -19,15 +20,17 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 toml.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 url.workspace = true
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo.workspace = true
 
 [dev-dependencies]
+assert_cmd = "2.2.2"
 gspawn-devbroker = { path = "../gspawn-devbroker", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

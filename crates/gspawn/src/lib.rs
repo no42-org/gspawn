@@ -11,3 +11,4 @@ pub mod enroll;
 pub mod host;
 pub mod link;
 pub mod tls;
+pub mod up;

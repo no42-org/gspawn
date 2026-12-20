@@ -8,6 +8,7 @@
 //! [`DevBroker`] plays the broker side of the gspawn protocol.
 //! It is the reference implementation of that side and the driver for agent tests.
 
+pub mod console;
 #[cfg(feature = "testing")]
 pub mod testing;
 

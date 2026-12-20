@@ -50,6 +50,8 @@ impl Trust {
         reqwest::Client::builder()
             .use_preconfigured_tls((*self.config).clone())
             .timeout(Duration::from_secs(10))
+            // A redirect would resend the POST body, which holds the token, to another place.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("a client with preconfigured TLS builds")
     }

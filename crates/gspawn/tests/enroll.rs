@@ -86,3 +86,28 @@ fn a_private_ca_is_not_supported_yet() {
         .unwrap();
     assert!(err.to_string().contains("not supported yet"));
 }
+
+#[tokio::test]
+async fn a_redirect_is_refused_and_never_followed() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_addr = first.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = first.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf).await;
+        let answer = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{target_addr}/enroll\r\ncontent-length: 0\r\n\r\n"
+        );
+        s.write_all(answer.as_bytes()).await.unwrap();
+    });
+    let trust = Trust::new(None).unwrap();
+    let err = enroll(&http(first_addr), "t0ken", &trust)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EnrollError::Refused(_)), "{err:?}");
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_millis(300), target.accept()).await;
+    assert!(accepted.is_err(), "the redirect target was contacted");
+}

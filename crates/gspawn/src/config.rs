@@ -119,9 +119,16 @@ impl AgentConfig {
                 source,
             },
         })?;
+        // The deserializer's message can echo the offending value, which may be
+        // the credential. Report only where the problem is.
         let file: FileConfig = toml::from_str(&text).map_err(|e| ConfigError::Invalid {
             path: path.to_path_buf(),
-            reason: e.message().to_string(),
+            location: e.span().map_or_else(String::new, |s| {
+                let before = &text[..s.start];
+                let line = before.matches('\n').count() + 1;
+                let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+                format!(" at line {line}, column {column}")
+            }),
         })?;
         Ok(AgentConfig {
             broker: BrokerUrl::parse(&file.broker, file.insecure)?,
@@ -135,7 +142,7 @@ impl AgentConfig {
 
     /// Writes the file with mode 0600 through a temporary file and a rename.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let io = |source| ConfigError::Io {
+        let io = |source| ConfigError::Write {
             path: path.to_path_buf(),
             source,
         };
@@ -168,10 +175,15 @@ impl AgentConfig {
 pub enum ConfigError {
     #[error("{}: no config file, run `gspawn up`", .0.display())]
     Missing(PathBuf),
-    #[error("{}: invalid config: {reason}", path.display())]
-    Invalid { path: PathBuf, reason: String },
+    #[error("{}: invalid config{location}", path.display())]
+    Invalid { path: PathBuf, location: String },
     #[error("{}: cannot access config, run `gspawn up`: {source}", path.display())]
     Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{}: cannot write config: {source}", path.display())]
+    Write {
         path: PathBuf,
         source: std::io::Error,
     },
@@ -269,5 +281,30 @@ mod tests {
         std::fs::write(&path, "not = [toml").unwrap();
         let err = AgentConfig::load(&path).unwrap_err().to_string();
         assert!(err.contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn invalid_config_errors_never_echo_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let head = "broker = \"https://b.example\"\nagent_id = \"a\"\n";
+        for (body, secret) in [
+            ("credential = 12345678\n", "12345678"),
+            ("credential = \"abc-secret\n", "abc-secret"),
+        ] {
+            std::fs::write(&path, format!("{head}{body}")).unwrap();
+            let err = AgentConfig::load(&path).unwrap_err().to_string();
+            assert!(err.contains(path.to_str().unwrap()), "{err}");
+            assert!(err.contains("line 3"), "{err}");
+            assert!(!err.contains(secret), "{err}");
+        }
+    }
+
+    #[test]
+    fn save_failure_names_path_without_up_hint() {
+        let path = Path::new("/nonexistent-dir/agent.toml");
+        let err = sample().save(path).unwrap_err().to_string();
+        assert!(err.contains("/nonexistent-dir/agent.toml"), "{err}");
+        assert!(!err.contains("gspawn up"), "{err}");
     }
 }

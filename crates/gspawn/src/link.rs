@@ -318,4 +318,39 @@ mod tests {
         assert!(ended.welcomed, "{}", ended.reason);
         assert!(ended.reason.contains("no frame"), "{}", ended.reason);
     }
+
+    #[tokio::test]
+    async fn pings_keep_a_quiet_broker_connected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (serving_tx, serving_rx) = tokio::sync::oneshot::channel();
+        // Welcomes the agent, then sends nothing of its own.
+        // It keeps reading, so the WebSocket library answers each ping with a pong.
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await;
+            ws.send(Message::text(r#"{"type":"welcome"}"#))
+                .await
+                .unwrap();
+            ws.send(Message::Ping(Default::default())).await.unwrap();
+            // The agent's pong proves it has read the welcome and is serving.
+            while !matches!(ws.next().await, Some(Ok(Message::Pong(_)))) {}
+            serving_tx.send(()).unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let trust = Trust::new(None).unwrap();
+        let config = config_for(&url);
+        let link =
+            tokio::spawn(async move { connect_and_serve(&config, &trust, &Arc::new(Quiet)).await });
+        serving_rx.await.unwrap();
+        // Paused only now, for the reason given in `a_silent_broker_ends_the_connection`.
+        tokio::time::pause();
+        let still_serving = tokio::time::timeout(3 * LINK_SILENCE, link).await;
+        assert!(
+            still_serving.is_err(),
+            "the link ended: {}",
+            still_serving.unwrap().unwrap().reason
+        );
+    }
 }

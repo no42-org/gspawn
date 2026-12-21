@@ -140,6 +140,7 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                 label: label.first().copied().unwrap_or_default().into(),
                 game: (*game).into(),
                 config,
+                files: Vec::new(),
             };
             ask(broker, agent_id, Call::Spawn(spawn)).await
         }

@@ -105,7 +105,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    Expected output in the broker terminal:
 
    ```text
-   connected agent-1 (agent 0.1.0, protocol 0.2, x86_64, 8 cores, 16777216000 bytes of memory)
+   connected agent-1 (agent 0.1.0, protocol 0.3, x86_64, 8 cores, 16777216000 bytes of memory)
    ```
 
 6. Spawn a server.

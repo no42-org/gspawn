@@ -126,6 +126,7 @@ fn spawn_call(key: &str, config: &str) -> Call {
         label: "integration".into(),
         game: "openarena".into(),
         config: config.into(),
+        files: Vec::new(),
     })
 }
 

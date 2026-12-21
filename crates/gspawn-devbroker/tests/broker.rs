@@ -655,7 +655,9 @@ async fn the_prompt_spawns_from_a_config_file() {
         label,
         game,
         config: sent,
+        files,
     } = spawn;
+    assert!(files.is_empty());
     assert_eq!(
         (label.as_str(), game.as_str(), sent.as_str()),
         ("match-7", "openarena", config)

@@ -199,6 +199,7 @@ fn request(key: &str) -> Spawn {
         label: "match-7".into(),
         game: "arena".into(),
         config: CONFIG.into(),
+        files: Vec::new(),
     }
 }
 

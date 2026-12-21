@@ -125,6 +125,10 @@ pub enum ErrorCode {
     NoFreePort,
     /// The `request_key` of a `spawn` is bound to a server with other parameters.
     RequestKeyConflict,
+    /// The game requires a file that the spawn does not name.
+    MissingFile,
+    /// The game does not admit a file's path, or the spawn names a path twice.
+    FileNotAllowed,
     /// The agent has no server with this `server_id`.
     UnknownServer,
     /// The server is not in a state that takes this request. The message names the state.
@@ -279,6 +283,8 @@ mod tests {
             (ErrorCode::ServerLimit, "server_limit"),
             (ErrorCode::NoFreePort, "no_free_port"),
             (ErrorCode::RequestKeyConflict, "request_key_conflict"),
+            (ErrorCode::MissingFile, "missing_file"),
+            (ErrorCode::FileNotAllowed, "file_not_allowed"),
             (ErrorCode::UnknownServer, "unknown_server"),
             (ErrorCode::NotReady, "not_ready"),
             (ErrorCode::Timeout, "timeout"),
@@ -342,7 +348,7 @@ mod tests {
             msg,
             json!({
                 "type": "hello",
-                "protocol": "0.2",
+                "protocol": "0.3",
                 "agent_id": "agent-1",
                 "agent_version": "0.1.0",
                 "arch": "x86_64",

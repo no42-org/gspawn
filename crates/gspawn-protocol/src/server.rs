@@ -90,6 +90,10 @@ pub enum EndReason {
     ExitedBeforeReady,
     /// The agent restarted while the server was being set up, and cannot resume it.
     AgentRestarted,
+    /// A file the spawn named could not be downloaded.
+    FetchFailed,
+    /// A file the spawn named was downloaded and has another SHA-256.
+    ChecksumMismatch,
     /// A reason this version of the protocol does not know. Never sent.
     /// A receiver reads any value a newer peer adds as this one.
     #[serde(other)]
@@ -151,6 +155,8 @@ mod tests {
             (EndReason::StartTimeout, "start_timeout"),
             (EndReason::ExitedBeforeReady, "exited_before_ready"),
             (EndReason::AgentRestarted, "agent_restarted"),
+            (EndReason::FetchFailed, "fetch_failed"),
+            (EndReason::ChecksumMismatch, "checksum_mismatch"),
         ];
         for (reason, wire) in reasons {
             assert_eq!(serde_json::to_value(&reason).unwrap(), json!(wire));

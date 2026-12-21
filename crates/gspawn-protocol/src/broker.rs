@@ -71,6 +71,32 @@ pub struct Spawn {
     pub game: String,
     /// The text of the server config file.
     pub config: String,
+    /// The files the server needs beyond its image. The agent fetches each one, checks
+    /// its SHA-256 and mounts it read-only at `path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SpawnFile>,
+}
+
+/// One file a server needs. Debug redacts `url`.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnFile {
+    /// Where the game finds the file, relative to the game's content directory.
+    pub path: String,
+    /// Where the agent downloads it, over HTTP or HTTPS. A secret: it may carry its own
+    /// authorisation, so the agent never logs or stores it.
+    pub url: String,
+    /// The SHA-256 of the file, as 64 lowercase hexadecimal digits.
+    pub sha256: String,
+}
+
+impl fmt::Debug for SpawnFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpawnFile")
+            .field("path", &self.path)
+            .field("url", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .finish()
+    }
 }
 
 impl fmt::Debug for Spawn {
@@ -80,6 +106,7 @@ impl fmt::Debug for Spawn {
             .field("label", &self.label)
             .field("game", &self.game)
             .field("config", &"<redacted>")
+            .field("files", &self.files)
             .finish()
     }
 }
@@ -174,6 +201,30 @@ impl Call {
                 (
                     spawn.config.len() <= 65536 && !spawn.config.contains('\0'),
                     "config must be at most 65536 bytes without NUL",
+                ),
+                (spawn.files.len() <= 64, "files must name at most 64 files"),
+                (
+                    spawn
+                        .files
+                        .iter()
+                        .all(|f| (1..=255).contains(&f.path.len()) && !has_control(&f.path)),
+                    "a file path must be 1 to 255 bytes without control characters",
+                ),
+                (
+                    spawn.files.iter().all(|f| {
+                        (f.url.starts_with("http://") || f.url.starts_with("https://"))
+                            && visible_ascii(&f.url, 2048)
+                    }),
+                    "a file url must start with http:// or https:// and be at most 2048 bytes of visible ASCII",
+                ),
+                (
+                    spawn.files.iter().all(|f| {
+                        f.sha256.len() == 64
+                            && f.sha256
+                                .bytes()
+                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    }),
+                    "a file sha256 must be 64 lowercase hexadecimal digits",
                 ),
             ],
             Call::Stop { server_id } | Call::Status { server_id } => {
@@ -311,6 +362,7 @@ mod tests {
             label: "Final".into(),
             game: "openarena".into(),
             config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
+            files: Vec::new(),
         });
         assert_wire(
             request(1, call),
@@ -360,12 +412,101 @@ mod tests {
             label: "Final".into(),
             game: "openarena".into(),
             config: "set rconpassword s3cret\n".into(),
+            files: Vec::new(),
         };
         let shown = format!("{spawn:?}");
         assert!(
             shown.contains("match-7") && !shown.contains("s3cret"),
             "{shown}"
         );
+    }
+
+    const SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn file(path: &str) -> Value {
+        json!({"path": path, "url": "https://files.example/s3cret-token/pak0.pk3", "sha256": SHA})
+    }
+
+    #[test]
+    fn a_spawn_without_files_parses_as_before() {
+        let frame = spawn_with(json!({}));
+        let Ok(BrokerMessage::Request(request)) = BrokerMessage::parse(&frame.to_string()) else {
+            panic!("expected a request");
+        };
+        let Call::Spawn(spawn) = &request.call else {
+            panic!("expected a spawn");
+        };
+        assert!(spawn.files.is_empty());
+        let sent = serde_json::to_value(BrokerMessage::Request(request)).unwrap();
+        assert_eq!(sent.get("files"), None);
+    }
+
+    #[test]
+    fn a_spawn_with_files_round_trips() {
+        let frame = spawn_with(json!({"files": [file("baseq3/pak0.pk3")]}));
+        let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
+        let BrokerMessage::Request(Request {
+            call: Call::Spawn(spawn),
+            ..
+        }) = &parsed
+        else {
+            panic!("expected a spawn");
+        };
+        assert_eq!(
+            spawn.files,
+            [SpawnFile {
+                path: "baseq3/pak0.pk3".into(),
+                url: "https://files.example/s3cret-token/pak0.pk3".into(),
+                sha256: SHA.into(),
+            }]
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), frame);
+    }
+
+    #[test]
+    fn debug_of_a_spawn_never_shows_a_url() {
+        let frame = spawn_with(json!({"files": [file("baseq3/pak0.pk3")]}));
+        let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
+        let shown = format!("{parsed:?}");
+        assert!(shown.contains("baseq3/pak0.pk3"), "{shown}");
+        assert!(
+            !shown.contains("files.example") && !shown.contains("s3cret"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn parse_refuses_each_out_of_range_file_member() {
+        let with = |member: &str, value: Value| {
+            let mut entry = file("baseq3/pak0.pk3");
+            entry[member] = value;
+            spawn_with(json!({"files": [entry]}))
+        };
+        let refused = [
+            spawn_with(json!({"files": vec![file("baseq3/pak0.pk3"); 65]})),
+            with("path", json!("")),
+            with("path", json!("p".repeat(256))),
+            with("path", json!("baseq3/pak0\n.pk3")),
+            with("url", json!(format!("https://{}", "u".repeat(2041)))),
+            with("url", json!("ftp://files.example/pak0.pk3")),
+            with("url", json!("https://files.example/pak 0.pk3")),
+            with("sha256", json!(&SHA[1..])),
+            with("sha256", json!(SHA.to_uppercase())),
+        ];
+        for frame in &refused {
+            assert_answer(frame, ErrorCode::BadRequest);
+            let shown = format!("{:?}", answer(frame));
+            assert!(!shown.contains("files.example"), "{shown}");
+        }
+        let accepted = [
+            spawn_with(json!({"files": vec![file("baseq3/pak0.pk3"); 64]})),
+            with("path", json!("p".repeat(255))),
+            with("url", json!(format!("http://{}", "u".repeat(2041)))),
+        ];
+        for frame in &accepted {
+            let result = BrokerMessage::parse(&frame.to_string());
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 
     #[test]

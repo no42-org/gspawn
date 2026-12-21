@@ -136,6 +136,7 @@ mod tests {
             label: "Final".into(),
             game: "arena".into(),
             config: "map q3dm17\n".into(),
+            files: Vec::new(),
         });
         agent.handle(Request { id: 1, call }).await
     }

@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.2.
+It describes protocol version 0.3.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
 The broker sends the requests `list`, `spawn`, `stop`, `command` and `status`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.2](#changes-in-02) lists what differs from 0.1.
+[Changes in 0.3](#changes-in-03) lists what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -81,7 +81,7 @@ It states the agent's protocol version, ID, host facts, games and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.2",
+  "protocol": "0.3",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -106,7 +106,7 @@ The broker accepts the hello with a `welcome`.
 It names the protocol version the broker speaks.
 
 ```json
-{"type": "welcome", "protocol": "0.2"}
+{"type": "welcome", "protocol": "0.3"}
 ```
 
 A 0.1 broker sends `{"type": "welcome"}` without `protocol`.
@@ -245,6 +245,8 @@ After that it kills the container and the server fails with `start_timeout`.
 | `start_failed` | `failed` | The container could not be started. |
 | `start_timeout` | `failed` | The server did not answer within 60 seconds. |
 | `exited_before_ready` | `failed` | The container exited before the server was ready. |
+| `fetch_failed` | `failed` | A file the spawn named could not be downloaded. The message names its `path`. |
+| `checksum_mismatch` | `failed` | A file the spawn named was downloaded and has another SHA-256. The message names its `path`. |
 | `agent_restarted` | `failed` | The agent restarted while the server was `fetching`, or `starting` with no container yet, and cannot resume it. |
 
 An ended server stays in the list for the retention time.
@@ -352,6 +354,26 @@ A config that sets `rconpassword`, starts a map and then waits delays the agent'
 The start probe may then fail with `start_timeout`.
 Leave `rconpassword` out of the config.
 [Game definitions](game-definitions.md) has the details.
+
+`files` is optional.
+It names the files the server needs beyond its image, such as licensed game data, maps or a mod.
+
+```json
+"files": [
+  {
+    "path": "baseq3/pak0.pk3",
+    "url": "https://files.example/pak0.pk3?signature=...",
+    "sha256": "7ce8b3910620cd50a09e4f1100f426e8c6180f68895d589f80e6bd95af54bcae"
+  }
+]
+```
+
+`path` is relative to the content directory of the game definition.
+`url` is where the agent downloads the file, over HTTP or HTTPS.
+It carries its own authorisation, as a presigned or secret URL.
+The agent treats every `url` as a secret: it never logs it, never stores it and never sends it back.
+`sha256` is the SHA-256 of the file.
+A `spawn` without `files` works as it did in 0.2.
 
 The reply comes at once, with the new server's ID.
 The server starts in `fetching`.
@@ -484,6 +506,10 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `label` | At most 200 characters, no control character. May be empty. |
 | `game` | 1 to 64 characters from `a-z`, `0-9`, `-` and `_`. |
 | `config` | At most 65536 bytes, no NUL. May be empty. |
+| `files` | At most 64 entries. May be left out. |
+| `path` of a file | 1 to 255 bytes, no control character. |
+| `url` of a file | Starts with `http://` or `https://`. At most 2048 bytes of visible ASCII. |
+| `sha256` of a file | 64 lowercase hexadecimal digits. |
 | `server_id` | 1 to 64 bytes of visible ASCII. |
 | `command` | 1 to 1024 bytes, no control character. |
 
@@ -499,6 +525,8 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
 | `no_free_port` | Every port in the game's range is taken. |
 | `request_key_conflict` | The `request_key` is bound to a server spawned with other parameters. |
+| `missing_file` | The game requires a file that the `spawn` does not name. The message names its `path`. |
+| `file_not_allowed` | The game does not admit a file's `path`, or the `spawn` names a `path` twice. The message names it. |
 | `unknown_server` | The agent has no server with this `server_id`. |
 | `not_ready` | The server is not `ready`. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
@@ -681,6 +709,12 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.3
+
+- `spawn` gains the optional member `files`. A 0.2 `spawn` stays valid.
+- New end reasons: `fetch_failed` and `checksum_mismatch`.
+- New error codes: `missing_file` and `file_not_allowed`.
 
 ## Changes in 0.2
 

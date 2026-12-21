@@ -17,12 +17,14 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tempfile::NamedTempFile;
 
 /// The largest file the agent fetches.
 pub const MAX_FILE_BYTES: u64 = 4 << 30;
 /// A download that delivers nothing for this long has failed.
 pub const STALL_AFTER: Duration = Duration::from_secs(60);
+
+/// How the name of a download in progress starts. No SHA-256 starts like this.
+const TEMP_PREFIX: &str = ".fetch-";
 
 /// The agent's cache of fetched files, one per SHA-256.
 pub struct Cache {
@@ -42,7 +44,7 @@ type Download = BoxFuture<'static, Result<(), FetchFailure>>;
 
 impl Cache {
     /// Creates `dir` with mode 0700 when missing and removes the temporary files an
-    /// earlier run left there. A relative `dir` starts at the current directory. Every
+    /// earlier run left there. Anything else in `dir` is left alone. A relative `dir` starts at the current directory. Every
     /// path the cache returns is absolute, because Docker mounts no relative path.
     pub fn open(dir: &Path, source: Arc<dyn Source>) -> io::Result<Cache> {
         Cache::with_limit(dir, source, MAX_FILE_BYTES)
@@ -54,7 +56,8 @@ impl Cache {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            if !entry.file_name().to_str().is_some_and(is_sha256) {
+            let temporary = entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX);
+            if temporary && entry.file_type()?.is_file() {
                 fs::remove_file(entry.path())?;
             }
         }
@@ -88,6 +91,11 @@ impl Cache {
 
     async fn fetch_one(&self, file: &SpawnFile) -> Result<PathBuf, FetchFailure> {
         let inner = &self.inner;
+        // The checksum becomes a file name, so it is checked here and not only where
+        // the request was read.
+        if !is_sha256(&file.sha256) {
+            return Err(FetchFailure::Checksum);
+        }
         let cached = inner.dir.join(&file.sha256);
         loop {
             if cached.exists() {
@@ -139,7 +147,10 @@ impl Inner {
         let save = |e: io::Error| FetchFailure::Save(e.kind());
         let mut body = self.source.open(url).await?;
         // Beside the target, so the rename stays on one filesystem.
-        let mut file = NamedTempFile::new_in(&self.dir).map_err(save)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempfile_in(&self.dir)
+            .map_err(save)?;
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         let mut size = 0u64;
         while let Some(chunk) = body.chunk().await? {
@@ -503,7 +514,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cached = sha256_hex(BYTES);
         fs::write(dir.path().join(&cached), BYTES).unwrap();
-        fs::write(dir.path().join(".tmpAbC123"), b"half a file").unwrap();
+        fs::write(dir.path().join(".fetch-AbC123"), b"half a file").unwrap();
         let source = FakeSource::new();
         let cache = Cache::open(dir.path(), Arc::new(source.clone())).unwrap();
         let names: Vec<_> = fs::read_dir(dir.path())
@@ -517,6 +528,37 @@ mod tests {
             .await
             .unwrap();
         assert!(source.opens().is_empty());
+    }
+
+    #[test]
+    fn open_leaves_what_is_not_its_own_alone() {
+        // A volume mounted as the cache directory brings a `lost+found` directory.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("lost+found")).unwrap();
+        fs::write(dir.path().join("notes.txt"), b"the operator's").unwrap();
+        Cache::open(dir.path(), Arc::new(FakeSource::new())).unwrap();
+        assert!(dir.path().join("lost+found").is_dir());
+        assert!(dir.path().join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_checksum_that_is_no_sha256_is_refused_without_a_download() {
+        let rig = rig();
+        fs::write(rig.dir.path().join("planted"), b"x").unwrap();
+        for sha256 in [
+            "../planted",
+            "planted",
+            "",
+            &sha256_hex(BYTES).to_uppercase(),
+        ] {
+            let mut wanted = file("base/a.pk3", URL, BYTES);
+            wanted.sha256 = sha256.into();
+            assert_eq!(
+                failure(rig.cache.fetch(&[wanted]).await),
+                FetchFailure::Checksum
+            );
+        }
+        assert!(rig.source.opens().is_empty());
     }
 
     #[tokio::test]

@@ -185,6 +185,27 @@ async fn up_into_a_read_only_directory_fails_before_it_enrolls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_a_ca_path_it_cannot_store_before_it_enrolls() {
+    use std::os::unix::ffi::OsStrExt;
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let mut events = broker.events();
+    // The config file is TOML, which holds UTF-8 text only.
+    let ca = std::ffi::OsStr::from_bytes(b"ca-\xff.pem");
+    let out = up(&broker, "t0ken", &path)
+        .arg("--ca-cert")
+        .arg(ca)
+        .assert()
+        .failure()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("UTF-8"), "{stderr}");
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn up_stores_a_relative_ca_cert_as_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
     let pki = TestPki::write_to(dir.path());

@@ -216,7 +216,8 @@ impl Reservation {
             insecure: config.insecure,
             max_servers: config.max_servers,
         };
-        let text = toml::to_string(&file).expect("config serializes to TOML");
+        let text =
+            toml::to_string(&file).map_err(|_| io(io::Error::from(io::ErrorKind::InvalidData)))?;
         self.file.write_all(text.as_bytes()).map_err(io)?;
         match self.file.persist_noclobber(&path) {
             Ok(_) => Ok(()),

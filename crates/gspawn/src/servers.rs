@@ -79,8 +79,8 @@ pub struct Servers<C: Containers, K: Consoles> {
 impl<C: Containers, K: Consoles> Servers<C, K> {
     /// Loads the records the agent saved before, ended servers included, and carries on with
     /// each server from what Docker runs now. An ended server is dropped, with its files, once
-    /// it has been ended for `keep_ended` while this agent ran and its container is removed. A server that ended while the agent was away is
-    /// saved as ended. A running container with this agent's label is listed as `unmanaged`
+    /// it has been ended for `keep_ended` while this agent ran and its container is removed.
+    /// A server that ended while the agent was away is saved as ended. A running container with this agent's label is listed as `unmanaged`
     /// when no readable record of a live server claims it. A live server whose game definition
     /// is missing and whose container may run is listed as `unmanaged` under its own ID, and
     /// its record is left as it is. Publishes no events: the first `attach` carries the result.
@@ -335,7 +335,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     }
 
     /// Stops a server in any state. Returns when it has ended. An ended server is left as it is.
-    /// An `unmanaged` server is dropped from the list once its container has exited.
+    /// An `unmanaged` server is dropped from the list once its container has exited, unless
+    /// the agent has its record. Then it stays listed as ended.
     /// `timeout` when the server has not ended `STOP_TIMEOUT` after the stop was asked for,
     /// or `STOP_GRACE` plus `STOP_TIMEOUT` for a ready server. The stop goes on.
     /// `internal` when the server has not ended but nothing in the agent watches it.
@@ -419,7 +420,7 @@ struct Entry<T> {
 struct Retention {
     /// Since when the retention time counts.
     since: Instant,
-    /// False until Docker has removed the server's container, or the server has none.
+    /// False until Docker has removed the server's container, or has none for it.
     container_removed: bool,
 }
 
@@ -562,7 +563,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// Docker does not remove its container. Docker refuses that for a running container,
     /// which may still use the server's directory.
     async fn sweep(&self) {
-        let unchecked: Vec<(String, Option<String>)> = self
+        let unchecked: Vec<(String, String)> = self
             .lock()
             .iter()
             .filter(|(_, entry)| {
@@ -571,13 +572,16 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                     .as_ref()
                     .is_some_and(|r| !r.container_removed)
             })
-            .map(|(server_id, entry)| (server_id.clone(), entry.record.container_id.clone()))
+            .map(|(server_id, entry)| {
+                // Docker may have started a container that the record does not name.
+                // It answers to the name as it does to the ID.
+                let container = entry.record.container_id.clone();
+                let container = container.unwrap_or_else(|| container_name(server_id));
+                (server_id.clone(), container)
+            })
             .collect();
         for (server_id, container) in unchecked {
-            let removed = match &container {
-                Some(container) => self.containers.remove(container).await,
-                None => Ok(()),
-            };
+            let removed = self.containers.remove(&container).await;
             if let Err(e) = &removed {
                 tracing::debug!(%server_id, error = %e, "the container of an ended server stays");
             }
@@ -847,7 +851,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             .write_secret(server_id, &game.agent_config(&self.record.password), owner)
             .map_err(|e| format!("cannot write the console password file: {}", e.kind()))?;
         Ok(ContainerSpec {
-            name: format!("gspawn-{server_id}"),
+            name: container_name(server_id),
             image: game.image.clone(),
             command: game.command(port),
             user,
@@ -1102,6 +1106,11 @@ fn udp_port_free(port: u16) -> bool {
 }
 
 /// `s-` and 12 random characters from `a-z0-9`, so the ID is safe in a file name.
+/// The name of the container the agent starts for a server.
+fn container_name(server_id: &str) -> String {
+    format!("gspawn-{server_id}")
+}
+
 fn new_server_id() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut id = String::from("s-");
@@ -2256,6 +2265,28 @@ mod tests {
         tokio::time::sleep(4 * SWEEP_EVERY).await;
         assert!(!record.exists() && !dir.exists());
         assert!(rig.servers.attach().0.is_empty());
+        assert!(rig.calls(is_remove).contains(&Call::Remove(container)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_is_kept_while_a_container_with_its_name_runs() {
+        let mut rig = Rig::new().await;
+        // The task fails inside the container start, so the record names no container.
+        rig.containers.panic_on("start");
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Failed).await;
+        assert_eq!(rig.record(&server_id).container_id, None);
+        // Docker started the container all the same.
+        let container = format!("gspawn-{server_id}");
+        rig.containers.place_as(&container, Some(&server_id));
+        let (record, dir) = files(&rig, &server_id);
+        tokio::time::sleep(3 * KEEP).await;
+        assert!(record.exists() && dir.exists());
+        rig.containers.exit(&container, 0);
+        tokio::time::sleep(KEEP - 2 * SWEEP_EVERY).await;
+        assert!(record.exists() && dir.exists());
+        tokio::time::sleep(4 * SWEEP_EVERY).await;
+        assert!(!record.exists() && !dir.exists());
         assert!(rig.calls(is_remove).contains(&Call::Remove(container)));
     }
 

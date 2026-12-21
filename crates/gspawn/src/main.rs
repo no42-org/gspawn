@@ -22,7 +22,11 @@ use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
 use tokio::signal::unix::{SignalKind, signal};
+use tracing::Level;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(version, about = "The gspawn agent")]
@@ -80,10 +84,14 @@ async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_env("GSPAWN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     // The HTTP connection code logs the host and port of every URL at debug. The URL of
     // a file is a secret, so that code never logs below info, whatever GSPAWN_LOG says.
-    let filter = filter.add_directive("hyper_util=info".parse().expect("a valid directive"));
+    // A directive added to the filter cannot do this: a longer target in GSPAWN_LOG wins.
+    let no_url =
+        filter_fn(|meta| !meta.target().starts_with("hyper_util") || *meta.level() <= Level::INFO);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        .finish()
+        .with(no_url)
         .init();
     match Cli::parse().command {
         Command::Up {

@@ -1,0 +1,6 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

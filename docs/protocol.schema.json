@@ -1,0 +1,386 @@
+{
+  "$defs": {
+    "AgentMessage": {
+      "description": "A message the agent sends to the broker.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Hello",
+          "description": "First message on a connection. Describes the agent and what it runs.",
+          "properties": {
+            "type": {
+              "const": "hello",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Reply",
+          "description": "The answer to one broker request.",
+          "properties": {
+            "type": {
+              "const": "reply",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BrokerMessage": {
+      "description": "A message the broker sends to the agent.",
+      "oneOf": [
+        {
+          "description": "The broker accepted the agent's hello.",
+          "properties": {
+            "type": {
+              "const": "welcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ask for the servers the agent knows. The agent answers with a reply carrying the same `id`.",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EnrollRefusal": {
+      "description": "The broker's answer to a refused enrollment, with a status other than 200.",
+      "properties": {
+        "error": {
+          "description": "Why the broker refused, for the operator to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "type": "object"
+    },
+    "EnrollRequest": {
+      "description": "What the agent posts to enroll. Debug redacts `token`.",
+      "properties": {
+        "token": {
+          "description": "The one-time enrollment token the operator gave the agent.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "type": "object"
+    },
+    "EnrollResponse": {
+      "description": "The broker's answer to an accepted enrollment, with status 200. Debug redacts `credential`.",
+      "properties": {
+        "agent_id": {
+          "description": "The agent's ID from now on. The agent sends it in every hello.\nNot empty, and without whitespace or control characters.",
+          "type": "string"
+        },
+        "credential": {
+          "description": "The secret the agent presents as `Authorization: Bearer <credential>` on every connection.\nNot empty, and visible ASCII only.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "credential"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "The kind of failure in a `ProtocolError`.",
+      "oneOf": [
+        {
+          "const": "unknown_request",
+          "description": "The request `type` is not one this agent knows. The message names it.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "The agent failed while handling a request it understood.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A code this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
+          "type": "string"
+        }
+      ]
+    },
+    "GameInfo": {
+      "description": "One game an agent can run.",
+      "properties": {
+        "name": {
+          "description": "The game's name, such as \"valheim\".",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version of the game definition installed on the box.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Hello": {
+      "description": "What an agent tells the broker about itself when a connection opens.",
+      "properties": {
+        "agent_id": {
+          "description": "The ID the broker issued at enrollment.\nIt must match the credential, or the broker closes with `unauthorized`.",
+          "type": "string"
+        },
+        "agent_version": {
+          "description": "The agent's release version, for example \"0.1.0\".",
+          "type": "string"
+        },
+        "arch": {
+          "description": "CPU architecture, such as \"x86_64\" or \"aarch64\".",
+          "type": "string"
+        },
+        "cores": {
+          "description": "Logical CPU cores available to the agent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "games": {
+          "description": "The games this agent can run.",
+          "items": {
+            "$ref": "#/$defs/GameInfo"
+          },
+          "type": "array"
+        },
+        "max_servers": {
+          "description": "The most game servers the agent runs at once.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_bytes": {
+          "description": "Total physical memory of the host, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol": {
+          "$ref": "#/$defs/ProtocolVersion",
+          "description": "The protocol version the agent speaks."
+        },
+        "servers": {
+          "description": "Every game server the agent knows, whatever its state.",
+          "items": {
+            "$ref": "#/$defs/ServerSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "protocol",
+        "agent_id",
+        "agent_version",
+        "arch",
+        "cores",
+        "memory_bytes",
+        "max_servers",
+        "games",
+        "servers"
+      ],
+      "type": "object"
+    },
+    "ProtocolError": {
+      "description": "Why the agent could not answer a request.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "What kind of failure it is, for the broker to act on."
+        },
+        "message": {
+          "description": "What went wrong, for people to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ProtocolVersion": {
+      "description": "Protocol version as \"MAJOR.MINOR\".",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "type": "string"
+    },
+    "Reply": {
+      "description": "Answer to the request with the same `id`.\nCarries either a `result` or an `error` member.",
+      "oneOf": [
+        {
+          "properties": {
+            "result": {
+              "$ref": "#/$defs/ReplyBody"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ProtocolError"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "id": {
+          "description": "The `id` of the request this reply answers.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ReplyBody": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "list",
+              "type": "string"
+            },
+            "servers": {
+              "items": {
+                "$ref": "#/$defs/ServerSummary"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "servers"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ServerState": {
+      "description": "Lifecycle state of a game server.",
+      "oneOf": [
+        {
+          "const": "fetching",
+          "description": "Pulling the image and downloading content.",
+          "type": "string"
+        },
+        {
+          "const": "starting",
+          "description": "The container runs but the server does not answer yet.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "The server answered a console command.",
+          "type": "string"
+        },
+        {
+          "const": "stopping",
+          "description": "The agent is stopping the server.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "Stopped on request or by the lifetime limit.",
+          "type": "string"
+        },
+        {
+          "const": "crashed",
+          "description": "The container exited without a stop request.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The server never reached ready.",
+          "type": "string"
+        },
+        {
+          "const": "unmanaged",
+          "description": "A container with this agent's label that the agent cannot manage.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A state this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
+          "type": "string"
+        }
+      ]
+    },
+    "ServerSummary": {
+      "description": "One game server as the agent reports it to the broker.",
+      "properties": {
+        "game": {
+          "description": "The name of the game definition, as listed in `hello.games[].name`.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The agent's ID for this server. Unique on one agent.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Free text chosen by the broker at spawn, such as a match ID.\nThe agent stores and returns it and never interprets it.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ServerState",
+          "description": "Where the server is in its life."
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "game",
+        "state"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gspawn protocol"
+}

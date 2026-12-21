@@ -279,28 +279,28 @@ fn status(error: &DockerError) -> Option<u16> {
 }
 
 /// The exit code in Docker's first answer to a wait.
-/// An answer that carries an error is a failed wait, whatever its exit code.
+/// An answer that carries an error message is a failed wait, whatever its exit code.
+/// An error without a message is none: Docker sends it with the exit code of a container
+/// that has exited, and it would be the same answer on every later wait.
 fn wait_answer(
     answer: Option<Result<ContainerWaitResponse, DockerError>>,
 ) -> Result<i64, ContainerError> {
-    let wait_failed = |message: Option<&str>| {
-        let message = message
-            .filter(|m| !m.is_empty())
-            .unwrap_or("Docker could not wait for the container");
-        Err(ContainerError::Failed(printable(message)))
-    };
+    let wait_failed = |message: &str| Err(ContainerError::Failed(printable(message)));
     match answer {
-        Some(Ok(ContainerWaitResponse {
-            error: Some(error), ..
-        })) => wait_failed(error.message.as_deref()),
-        Some(Ok(response)) => Ok(response.status_code),
+        Some(Ok(response)) => {
+            let message = response.error.and_then(|error| error.message);
+            match message.filter(|m| !m.is_empty()) {
+                Some(message) => wait_failed(&message),
+                None => Ok(response.status_code),
+            }
+        }
         // bollard turns an answer with a code above 0 into an error. Its text is the answer's
         // error, empty when the answer had none.
         Some(Err(DockerError::DockerContainerWaitError { error, code })) => {
             if error.is_empty() {
                 Ok(code)
             } else {
-                wait_failed(Some(&error))
+                wait_failed(&error)
             }
         }
         Some(Err(e)) => Err(container_error(e)),
@@ -381,10 +381,16 @@ mod tests {
             code: 137,
         };
         assert_eq!(wait_answer(Some(Err(with_code))), Err(failed));
-        let empty = Some(Ok(ContainerWaitResponse {
-            status_code: 0,
-            error: Some(ContainerWaitExitError { message: None }),
-        }));
-        assert!(matches!(wait_answer(empty), Err(ContainerError::Failed(_))));
+    }
+
+    #[test]
+    fn a_wait_answer_with_an_empty_error_is_the_exit_code() {
+        for message in [None, Some(String::new())] {
+            let answer = ContainerWaitResponse {
+                status_code: 0,
+                error: Some(ContainerWaitExitError { message }),
+            };
+            assert_eq!(wait_answer(Some(Ok(answer))), Ok(0));
+        }
     }
 }

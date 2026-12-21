@@ -1811,34 +1811,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn every_state_is_saved_before_it_is_published() {
-        let mut rig = Rig::new().await;
-        rig.containers.hold_pull(true);
-        rig.consoles.fail_next(usize::MAX);
-        rig.servers.spawn(request("k1")).await.unwrap();
-        let fetching = rig.next().await;
-        assert_eq!(rig.record(&fetching.server_id).summary, fetching);
-
-        rig.containers.hold_pull(false);
-        let starting = rig.next().await;
-        assert_eq!(starting.state, ServerState::Starting);
-        assert_eq!(rig.record(&starting.server_id).summary, starting);
-
-        rig.consoles.fail_next(0);
-        let ready = rig.next().await;
-        assert_eq!(ready.state, ServerState::Ready);
-        let record = rig.record(&ready.server_id);
-        assert_eq!(record.summary, ready);
-        assert_eq!(record.container_id.as_deref(), Some("c1"));
-        assert_eq!(ready.container_id, None);
-
-        rig.containers.exit("c1", 139);
-        let crashed = rig.next().await;
-        assert_eq!(crashed.state, ServerState::Crashed);
-        assert_eq!(rig.record(&crashed.server_id).summary, crashed);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn the_container_id_is_saved_as_soon_as_the_container_starts() {
         let mut rig = Rig::new().await;
         rig.consoles.fail_next(usize::MAX);
@@ -1872,6 +1844,42 @@ mod tests {
         assert_eq!(failed.exit_code, Some(137));
         assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
         settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+    }
+
+    impl Rig {
+        /// Puts a file where the records directory was, which refuses every save, even for root.
+        fn break_saves(&self) {
+            let meta = self.root.path().join("meta");
+            std::fs::remove_dir_all(&meta).unwrap();
+            std::fs::write(&meta, "").unwrap();
+        }
+    }
+
+    // A state change is saved before it is published: these tests break the save of
+    // `fetching`, `ready` and `stopping` and see that the state is never published.
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_save_answers_internal_and_creates_nothing() {
+        let mut rig = Rig::new().await;
+        rig.break_saves();
+        let refused = rig.servers.spawn(request("k1")).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Internal);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(rig.quiet());
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(rig.calls(|c| !matches!(c, Call::List)).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_save_while_stopping_still_ends_stopped() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.break_saves();
+        rig.servers.stop(&server_id).await.unwrap();
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped, "no stopping event");
+        assert_eq!(stopped.reason, Some(EndReason::Requested));
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -662,6 +662,8 @@ dependencies = [
  "gspawn-protocol",
  "rand 0.10.5",
  "reqwest",
+ "ring",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

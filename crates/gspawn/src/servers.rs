@@ -1,0 +1,1692 @@
+/*
+ * Copyright 2026 Ronny Trommer <ronny@no42.org>
+ * SPDX-License-Identifier: MIT
+ */
+
+//! Every game server on this box, from spawn to its end.
+//!
+//! Each managed server has one task that owns its record and alone changes its state.
+//! A stop request, the container's exit and the start timeout meet in that task's
+//! `select!`, so they cannot interleave.
+
+use crate::console::{Console, Consoles, console_error};
+use crate::containers::{
+    ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
+};
+use crate::games::{GameDefinition, Games};
+use crate::printable::printable;
+use crate::store::{Record, Store};
+use futures_util::FutureExt;
+use gspawn_protocol::{
+    EndReason, ErrorCode, Event, GameInfo, ProtocolError, ServerState, ServerStatus, ServerSummary,
+    Spawn,
+};
+use rand::distr::{Alphanumeric, SampleString};
+use std::collections::BTreeMap;
+use std::fs;
+use std::future::{Future, pending};
+use std::io;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
+
+#[cfg(test)]
+mod fakes;
+
+/// How long a server has to answer its console once its container runs.
+pub const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a ready server has to quit after a stop before its container is killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// The most log lines kept from a container that ended.
+pub const LOG_TAIL_LINES: usize = 50;
+
+/// How often a starting server is asked whether it is ready.
+const PROBE_EVERY: Duration = Duration::from_secs(1);
+/// How long to wait before asking Docker again after a failed wait.
+const WAIT_RETRY: Duration = Duration::from_secs(5);
+/// Events a slow receiver may fall behind before it misses some.
+const EVENT_BACKLOG: usize = 256;
+
+/// What the agent needs to know to run servers.
+pub struct ServersOptions {
+    pub agent_id: String,
+    pub max_servers: u32,
+    /// The address players use. Reported in every managed server's summary.
+    pub address: String,
+}
+
+/// Every game server on this box.
+pub struct Servers<C: Containers, K: Consoles> {
+    shared: Arc<Shared<C, K>>,
+}
+
+impl<C: Containers, K: Consoles> Servers<C, K> {
+    /// Loads the records the agent saved before, ended servers included.
+    pub async fn open(
+        options: ServersOptions,
+        games: Games,
+        store: Store,
+        containers: C,
+        consoles: K,
+    ) -> Servers<C, K> {
+        Self::with_port_check(options, games, store, containers, consoles, udp_port_free).await
+    }
+
+    /// `open`, with `port_free` in place of the UDP bind that tells whether a port is free on the box.
+    pub(crate) async fn with_port_check(
+        options: ServersOptions,
+        games: Games,
+        store: Store,
+        containers: C,
+        consoles: K,
+        port_free: fn(u16) -> bool,
+    ) -> Servers<C, K> {
+        let (records, unreadable) = store.load();
+        for server_id in unreadable {
+            tracing::warn!(server_id = %printable(&server_id), "cannot read a server record");
+        }
+        // A server that has not ended is listed as stored and keeps its port and request key.
+        // Nothing watches it until the agent checks it against Docker.
+        let table = records
+            .into_iter()
+            .map(|record| {
+                let server_id = record.summary.server_id.clone();
+                let entry = Entry {
+                    record,
+                    console: None,
+                    stop: watch::channel(false).0,
+                };
+                (server_id, entry)
+            })
+            .collect();
+        Servers {
+            shared: Arc::new(Shared {
+                options,
+                games,
+                store,
+                containers,
+                consoles,
+                port_free,
+                table: Mutex::new(table),
+                events: broadcast::channel(EVENT_BACKLOG).0,
+            }),
+        }
+    }
+
+    /// Starts a server and returns its ID at once. Progress arrives as events.
+    /// The same request key with the same parameters returns the server it already made.
+    pub async fn spawn(&self, spawn: Spawn) -> Result<String, ProtocolError> {
+        let shared = &self.shared;
+        let digest = request_digest(&spawn);
+        // Checks and insert under one lock, so two spawns with one key make one server.
+        let life = {
+            let mut table = shared.lock();
+            let bound = table.values().find(|e| {
+                e.record.request_key == spawn.request_key
+                    && e.record.summary.state != ServerState::Failed
+            });
+            if let Some(entry) = bound {
+                if entry.record.request_digest == digest {
+                    return Ok(entry.record.summary.server_id.clone());
+                }
+                return Err(error(
+                    ErrorCode::RequestKeyConflict,
+                    "the request key is bound to a server with other parameters",
+                ));
+            }
+            let game = shared
+                .games
+                .get(&spawn.game)
+                .ok_or_else(|| error(ErrorCode::UnknownGame, "no such game on this agent"))?;
+            let live: Vec<&Entry<_>> = table
+                .values()
+                .filter(|e| !ended(&e.record.summary.state))
+                .collect();
+            let max_servers = shared.options.max_servers;
+            if live.len() >= max_servers as usize {
+                let message = format!("the agent runs its limit of {max_servers} servers");
+                return Err(error(ErrorCode::ServerLimit, message));
+            }
+            let held = |port: u16| live.iter().any(|e| e.record.summary.port == Some(port));
+            let port = game
+                .ports
+                .clone()
+                .find(|&port| !held(port) && (shared.port_free)(port))
+                .ok_or_else(|| {
+                    let (first, last) = (game.ports.start(), game.ports.end());
+                    let message = format!("every port from {first} to {last} is taken");
+                    error(ErrorCode::NoFreePort, message)
+                })?;
+            let server_id = loop {
+                let id = new_server_id();
+                if !table.contains_key(&id) {
+                    break id;
+                }
+            };
+            let record = Record {
+                summary: ServerSummary {
+                    server_id: server_id.clone(),
+                    label: spawn.label,
+                    game: spawn.game,
+                    state: ServerState::Fetching,
+                    address: Some(shared.options.address.clone()),
+                    port: Some(port),
+                    reason: None,
+                    message: None,
+                    exit_code: None,
+                    log_tail: None,
+                    container_id: None,
+                },
+                request_key: spawn.request_key,
+                request_digest: digest,
+                // Letters and digits only: the game's password line takes it as it is.
+                password: Alphanumeric.sample_string(&mut rand::rng(), 24),
+                container_id: None,
+                stop_requested: false,
+            };
+            shared.store.save(&record).map_err(|e| {
+                let message = format!("cannot save the server record: {}", e.kind());
+                error(ErrorCode::Internal, message)
+            })?;
+            let console = Arc::new(shared.consoles.open(game.console, port, &record.password));
+            let (stop, stop_asked) = watch::channel(false);
+            table.insert(
+                server_id,
+                Entry {
+                    record: record.clone(),
+                    console: Some(Arc::clone(&console)),
+                    stop,
+                },
+            );
+            shared.publish(&record.summary);
+            Life {
+                shared: Arc::clone(shared),
+                record,
+                config: spawn.config,
+                console,
+                stop: stop_asked,
+            }
+        };
+        let server_id = life.record.summary.server_id.clone();
+        let shared = Arc::clone(&self.shared);
+        let id = server_id.clone();
+        // Kept until the server has ended, even when its task panics, so `stop` waits for the end.
+        let watching = life.stop.clone();
+        tokio::spawn(async move {
+            if AssertUnwindSafe(life.run()).catch_unwind().await.is_err() {
+                shared.end_abandoned(&id);
+            }
+            drop(watching);
+        });
+        Ok(server_id)
+    }
+
+    /// Stops a server in any state. Returns when it has ended. An ended server is left as it is.
+    /// `internal` when the server has not ended but nothing in the agent watches it.
+    pub async fn stop(&self, server_id: &str) -> Result<(), ProtocolError> {
+        let stop = match self.shared.lock().get(server_id) {
+            Some(entry) => entry.stop.clone(),
+            None => return Err(unknown_server()),
+        };
+        stop.send_replace(true);
+        // The server's task holds the receivers and drops them once the server has ended.
+        // A server that nothing watches has none, so this returns at once.
+        stop.closed().await;
+        match self.shared.lock().get(server_id) {
+            Some(entry) if ended(&entry.record.summary.state) => Ok(()),
+            _ => Err(error(
+                ErrorCode::Internal,
+                "the server has not ended and the agent does not watch it",
+            )),
+        }
+    }
+
+    /// Runs one console command on a ready server and returns its output.
+    pub async fn command(&self, server_id: &str, command: &str) -> Result<String, ProtocolError> {
+        let console = self.shared.ready_console(server_id)?;
+        console.command(command).await.map_err(console_error)
+    }
+
+    /// Reads the status of a ready server.
+    pub async fn status(&self, server_id: &str) -> Result<ServerStatus, ProtocolError> {
+        let console = self.shared.ready_console(server_id)?;
+        console.status().await.map_err(console_error)
+    }
+
+    /// All servers now, and every state change after this moment, taken in one step.
+    pub fn attach(&self) -> (Vec<ServerSummary>, broadcast::Receiver<Event>) {
+        let table = self.shared.lock();
+        let servers = table.values().map(|e| e.record.summary.clone()).collect();
+        (servers, self.shared.events.subscribe())
+    }
+
+    /// Name and version of each installed game, sorted by name.
+    pub fn games(&self) -> Vec<GameInfo> {
+        self.shared.games.info()
+    }
+}
+
+/// What the servers' tasks and the public methods share.
+struct Shared<C: Containers, K: Consoles> {
+    options: ServersOptions,
+    games: Games,
+    store: Store,
+    containers: C,
+    consoles: K,
+    port_free: fn(u16) -> bool,
+    /// Every server by ID. A change is saved, shown here and published under this lock,
+    /// so `attach` finds each change either in its list or in its stream.
+    table: Mutex<BTreeMap<String, Entry<K::Console>>>,
+    events: broadcast::Sender<Event>,
+}
+
+/// One server as the table shows it.
+struct Entry<T> {
+    /// The record as last committed. The server's task owns the working copy.
+    record: Record,
+    /// The console of a server the agent started.
+    console: Option<Arc<T>>,
+    /// Sending true asks the server's task to stop.
+    stop: watch::Sender<bool>,
+}
+
+impl<C: Containers, K: Consoles> Shared<C, K> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Entry<K::Console>>> {
+        // A panic elsewhere leaves the table whole, because each change is one assignment.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Saves the record, then shows its summary in the table and publishes it if it changed.
+    /// A change that cannot be saved is neither shown nor published, with one exception:
+    /// an end is reported whatever the disk says, because the server has ended.
+    fn commit(&self, record: &Record) -> io::Result<()> {
+        let summary = &record.summary;
+        let mut table = self.lock();
+        let saved = self.store.save(record);
+        if let Err(e) = &saved {
+            let server_id = &summary.server_id;
+            tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
+            if !ended(&summary.state) {
+                return saved;
+            }
+        }
+        if let Some(entry) = table.get_mut(&summary.server_id) {
+            let changed = entry.record.summary != *summary;
+            entry.record = record.clone();
+            if changed {
+                self.publish(summary);
+            }
+        }
+        saved
+    }
+
+    /// Ends a server whose task panicked: `failed` with `start_failed` before it was ready,
+    /// `crashed` after. The container is left alone, because what it does is not known.
+    fn end_abandoned(&self, server_id: &str) {
+        let Some(mut record) = self.lock().get(server_id).map(|e| e.record.clone()) else {
+            return;
+        };
+        if ended(&record.summary.state) {
+            return;
+        }
+        tracing::error!(%server_id, "the server's task failed, so the server is ended");
+        let summary = &mut record.summary;
+        let before_ready = matches!(summary.state, ServerState::Fetching | ServerState::Starting);
+        summary.state = if before_ready {
+            ServerState::Failed
+        } else {
+            ServerState::Crashed
+        };
+        summary.reason = before_ready.then_some(EndReason::StartFailed);
+        summary.message = Some("the agent failed while it ran the server".into());
+        summary.exit_code = None;
+        summary.log_tail = None;
+        // `commit` logs a failed save, and an end is published all the same.
+        let _ = self.commit(&record);
+    }
+
+    fn publish(&self, summary: &ServerSummary) {
+        tracing::info!(server_id = %summary.server_id, state = ?summary.state,
+            reason = ?summary.reason, "server state");
+        // No receiver is not an error: nobody is attached.
+        let _ = self.events.send(Event::ServerState {
+            server: summary.clone(),
+        });
+    }
+
+    /// The console of a ready server.
+    fn ready_console(&self, server_id: &str) -> Result<Arc<K::Console>, ProtocolError> {
+        let table = self.lock();
+        let entry = table.get(server_id).ok_or_else(unknown_server)?;
+        match (&entry.record.summary.state, &entry.console) {
+            (ServerState::Ready, Some(console)) => Ok(Arc::clone(console)),
+            (state, _) => {
+                let message = format!("the server is {}", state_name(state));
+                Err(error(ErrorCode::NotReady, message))
+            }
+        }
+    }
+}
+
+/// One server's task. It alone changes the server's record.
+struct Life<C: Containers, K: Consoles> {
+    shared: Arc<Shared<C, K>>,
+    record: Record,
+    /// The broker's config text. Written into the server directory when the server starts.
+    config: String,
+    console: Arc<K::Console>,
+    /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
+    stop: watch::Receiver<bool>,
+}
+
+/// How a server ended.
+struct End {
+    state: ServerState,
+    reason: Option<EndReason>,
+    message: Option<String>,
+    /// `None` when no container ran, or the container was gone before it reported an exit.
+    exit: Option<Exit>,
+}
+
+/// How a container exited.
+struct Exit {
+    code: i64,
+    log_tail: Vec<String>,
+}
+
+impl End {
+    fn stopped() -> End {
+        End {
+            state: ServerState::Stopped,
+            reason: Some(EndReason::Requested),
+            message: None,
+            exit: None,
+        }
+    }
+
+    fn crashed(exit: Option<Exit>) -> End {
+        End {
+            state: ServerState::Crashed,
+            reason: None,
+            message: None,
+            exit,
+        }
+    }
+
+    fn failed(reason: EndReason, message: impl Into<String>, exit: Option<Exit>) -> End {
+        End {
+            state: ServerState::Failed,
+            reason: Some(reason),
+            message: Some(message.into()),
+            exit,
+        }
+    }
+}
+
+/// What ended the start probe.
+enum Probe {
+    Exited(Option<i64>),
+    Stop,
+    Ready,
+    TimedOut,
+}
+
+impl<C: Containers, K: Consoles> Life<C, K> {
+    /// Runs a new server from `fetching` to its end.
+    async fn run(mut self) {
+        let shared = Arc::clone(&self.shared);
+        let end = match shared.games.get(&self.record.summary.game) {
+            Some(game) => self.start(game).await,
+            None => End::failed(EndReason::StartFailed, "the game is not installed", None),
+        };
+        self.end(end).await;
+    }
+
+    /// Pulls the image, starts the container and watches it until the server ends.
+    async fn start(&mut self, game: &GameDefinition) -> End {
+        let pulled = tokio::select! {
+            biased;
+            () = asked_to_stop(&mut self.stop) => None,
+            pulled = self.shared.containers.ensure_image(&game.image) => Some(pulled),
+        };
+        match pulled {
+            // No container exists yet, so dropping the pull is the whole stop.
+            None => {
+                self.record.stop_requested = true;
+                return End::stopped();
+            }
+            Some(Err(e)) => return End::failed(EndReason::ImagePullFailed, e.to_string(), None),
+            Some(Ok(())) => {}
+        }
+        self.record.summary.state = ServerState::Starting;
+        if let Err(e) = self.shared.commit(&self.record) {
+            return End::failed(EndReason::StartFailed, unsaved(&e), None);
+        }
+        let spec = match self.prepare(game) {
+            Ok(spec) => spec,
+            Err(message) => return End::failed(EndReason::StartFailed, message, None),
+        };
+        // Not raced against a stop: a start cut short could leave a container nobody knows.
+        let container = match self.shared.containers.start(&spec).await {
+            Ok(container) => container,
+            Err(e) => return End::failed(EndReason::StartFailed, e.to_string(), None),
+        };
+        // Saved at once, so a record never misses a container that runs. Not a state change,
+        // so nothing is published.
+        self.record.container_id = Some(container.clone());
+        if let Err(e) = self.shared.commit(&self.record) {
+            let shared = Arc::clone(&self.shared);
+            let server_id = self.record.summary.server_id.clone();
+            let mut exit = pin!(exit_code(&shared.containers, &container, &server_id));
+            return self.fail_unsaved(&container, &mut exit, &e).await;
+        }
+        self.watch(game, &container, true).await
+    }
+
+    /// Writes the server directory, the broker's config and the agent's secret file,
+    /// and describes the container. The error is a message for the broker.
+    fn prepare(&mut self, game: &GameDefinition) -> Result<ContainerSpec, String> {
+        let server_id = &self.record.summary.server_id;
+        let port = self.record.summary.port.ok_or("the server has no port")?;
+        let (user, owner) = run_as(&game.user)?;
+        let store = &self.shared.store;
+        let dir = store
+            .server_dir(server_id, owner)
+            .map_err(|e| format!("cannot create the server directory: {}", e.kind()))?;
+        // The config text is a secret, so it is dropped once it is written.
+        let config = std::mem::take(&mut self.config);
+        write_config(&dir, &game.config_path, &config, owner)
+            .map_err(|e| format!("cannot write the server config: {}", e.kind()))?;
+        let secret = store
+            .write_secret(server_id, &game.agent_config(&self.record.password), owner)
+            .map_err(|e| format!("cannot write the console password file: {}", e.kind()))?;
+        Ok(ContainerSpec {
+            name: format!("gspawn-{server_id}"),
+            image: game.image.clone(),
+            command: game.command(port),
+            user,
+            labels: vec![
+                (LABEL_AGENT.into(), self.shared.options.agent_id.clone()),
+                (LABEL_SERVER.into(), server_id.clone()),
+            ],
+            mounts: vec![
+                Mount {
+                    host: dir,
+                    container: game.data_dir.clone(),
+                    read_only: false,
+                },
+                Mount {
+                    host: secret,
+                    container: game.agent_config_mount.clone(),
+                    read_only: true,
+                },
+            ],
+        })
+    }
+
+    /// Watches a server whose container runs until the server ends.
+    /// With `probing`, the server is `starting` and has `START_TIMEOUT` to answer its console.
+    async fn watch(&mut self, game: &GameDefinition, container: &str, probing: bool) -> End {
+        let shared = Arc::clone(&self.shared);
+        let server_id = self.record.summary.server_id.clone();
+        // One wait for the whole life of the container, so no exit falls between two states.
+        let mut exit = pin!(exit_code(&shared.containers, container, &server_id));
+        if probing {
+            let deadline = Instant::now() + START_TIMEOUT;
+            // An exit seen before the agent acted on a stop was not caused by the stop.
+            let probe = tokio::select! {
+                biased;
+                code = &mut exit => Probe::Exited(code),
+                () = asked_to_stop(&mut self.stop) => Probe::Stop,
+                () = probe(&*self.console, &game.ready_command) => Probe::Ready,
+                () = sleep_until(deadline) => Probe::TimedOut,
+            };
+            match probe {
+                Probe::Exited(code) => {
+                    let exit = self.exit(container, code).await;
+                    let message = "the container exited before the server was ready";
+                    return End::failed(EndReason::ExitedBeforeReady, message, exit);
+                }
+                Probe::Stop => return self.stop_container(game, container, &mut exit, false).await,
+                Probe::TimedOut => {
+                    let code = self.kill(container, &mut exit).await;
+                    let exit = self.exit(container, code).await;
+                    let message = "the server did not answer its console within 60 seconds";
+                    return End::failed(EndReason::StartTimeout, message, exit);
+                }
+                Probe::Ready => {
+                    self.record.summary.state = ServerState::Ready;
+                    if let Err(e) = shared.commit(&self.record) {
+                        return self.fail_unsaved(container, &mut exit, &e).await;
+                    }
+                }
+            }
+        }
+        let exited = tokio::select! {
+            biased;
+            code = &mut exit => Some(code),
+            () = asked_to_stop(&mut self.stop) => None,
+        };
+        match exited {
+            Some(code) => End::crashed(self.exit(container, code).await),
+            None => self.stop_container(game, container, &mut exit, true).await,
+        }
+    }
+
+    /// Stops a server whose container runs. A ready server is asked to quit and has
+    /// `STOP_GRACE` to exit. Then, or at once for a starting server, the container is killed.
+    async fn stop_container(
+        &mut self,
+        game: &GameDefinition,
+        container: &str,
+        exit: &mut (impl Future<Output = Option<i64>> + Unpin),
+        ready: bool,
+    ) -> End {
+        self.record.stop_requested = true;
+        self.record.summary.state = ServerState::Stopping;
+        // A stop goes on when the save fails. The broker asked for it and gets it.
+        let _ = self.shared.commit(&self.record);
+        if ready {
+            let quit = async {
+                // Whatever the console answers, the exit tells whether the server quit.
+                let _ = self.console.command(&game.quit_command).await;
+                pending::<()>().await;
+            };
+            let quit_in_time = tokio::select! {
+                biased;
+                _ = &mut *exit => true,
+                () = sleep(STOP_GRACE) => false,
+                () = quit => false,
+            };
+            if quit_in_time {
+                return End::stopped();
+            }
+        }
+        self.kill(container, exit).await;
+        End::stopped()
+    }
+
+    /// Ends a starting server whose record could not be saved: kills its container and
+    /// reports `failed`, `start_failed`, with the exit.
+    async fn fail_unsaved(
+        &self,
+        container: &str,
+        exit: &mut (impl Future<Output = Option<i64>> + Unpin),
+        error: &io::Error,
+    ) -> End {
+        let code = self.kill(container, exit).await;
+        let exit = self.exit(container, code).await;
+        End::failed(EndReason::StartFailed, unsaved(error), exit)
+    }
+
+    /// Kills the container and waits for its exit. The kill is sent again every `WAIT_RETRY`
+    /// until the container exits, because a failed kill leaves it running.
+    /// Returns the exit code, `None` when the container is gone.
+    async fn kill(
+        &self,
+        container: &str,
+        exit: &mut (impl Future<Output = Option<i64>> + Unpin),
+    ) -> Option<i64> {
+        loop {
+            if let Err(e) = self.shared.containers.kill(container).await {
+                let server_id = &self.record.summary.server_id;
+                tracing::warn!(%server_id, error = %e, "cannot kill the container, trying again");
+            }
+            tokio::select! {
+                biased;
+                code = &mut *exit => return code,
+                () = sleep(WAIT_RETRY) => {}
+            }
+        }
+    }
+
+    /// The exit of a container that exited with `code`, with its log tail. `None` for no code.
+    async fn exit(&self, container: &str, code: Option<i64>) -> Option<Exit> {
+        let code = code?;
+        let containers = &self.shared.containers;
+        let log_tail = match containers.log_tail(container, LOG_TAIL_LINES).await {
+            Ok(lines) => lines,
+            Err(e) => {
+                let server_id = &self.record.summary.server_id;
+                tracing::warn!(%server_id, error = %e, "cannot read the container log");
+                Vec::new()
+            }
+        };
+        Some(Exit { code, log_tail })
+    }
+
+    /// Records and publishes how the server ended, then removes its container.
+    /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
+    async fn end(mut self, end: End) {
+        let summary = &mut self.record.summary;
+        summary.state = end.state;
+        summary.reason = end.reason;
+        summary.message = end.message;
+        summary.exit_code = end.exit.as_ref().map(|e| e.code);
+        summary.log_tail = end.exit.map(|e| e.log_tail);
+        // `commit` logs a failed save, and an end is published all the same.
+        let _ = self.shared.commit(&self.record);
+        if let Some(container) = &self.record.container_id
+            && let Err(e) = self.shared.containers.remove(container).await
+        {
+            let server_id = &self.record.summary.server_id;
+            tracing::warn!(%server_id, error = %e, "cannot remove the container");
+        }
+    }
+}
+
+/// Resolves once a stop has been asked for.
+async fn asked_to_stop(stop: &mut watch::Receiver<bool>) {
+    // The table keeps the sender while the server is listed, so the channel stays open.
+    let _ = stop.wait_for(|asked| *asked).await;
+}
+
+/// Sends `command` once a second until a reply is not an error.
+async fn probe(console: &impl Console, command: &str) {
+    let mut every = tokio::time::interval(PROBE_EVERY);
+    every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        if console.command(command).await.is_ok() {
+            return;
+        }
+    }
+}
+
+/// Waits for the container to exit and returns its exit code, `None` when the container is gone.
+/// A failed wait is not an exit: it is logged and asked again after `WAIT_RETRY`.
+async fn exit_code(containers: &impl Containers, container: &str, server_id: &str) -> Option<i64> {
+    loop {
+        match containers.wait(container).await {
+            Ok(code) => return Some(code),
+            Err(ContainerError::NotFound) => return None,
+            Err(e) => {
+                tracing::warn!(%server_id, error = %e, "cannot wait for the container, asking again");
+                sleep(WAIT_RETRY).await;
+            }
+        }
+    }
+}
+
+/// The user a container runs as, and the owner of the files the agent writes for it.
+/// As root the agent hands both to the definition's `uid:gid`. Otherwise the container
+/// runs as the agent's own user, who owns the files already.
+fn run_as(user: &str) -> Result<(String, Option<(u32, u32)>), String> {
+    let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
+    if !uid.is_root() {
+        return Ok((format!("{}:{}", uid.as_raw(), gid.as_raw()), None));
+    }
+    let owner = user
+        .split_once(':')
+        .and_then(|(uid, gid)| Some((uid.parse().ok()?, gid.parse().ok()?)))
+        .ok_or("the game's user is not a numeric uid:gid")?;
+    Ok((user.to_owned(), Some(owner)))
+}
+
+/// Writes `text` to `relative` under `dir`, creating its directories.
+/// The game writes into those directories too, so they and the file go to `owner` when given.
+fn write_config(
+    dir: &Path,
+    relative: &Path,
+    text: &str,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let chown = |path: &Path| match owner {
+        Some((uid, gid)) => std::os::unix::fs::chown(path, Some(uid), Some(gid)),
+        None => Ok(()),
+    };
+    let mut at = dir.to_path_buf();
+    for part in relative.parent().into_iter().flat_map(Path::components) {
+        at.push(part);
+        match fs::create_dir(&at) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => chown(&at)?,
+        }
+    }
+    let path = dir.join(relative);
+    fs::write(&path, text)?;
+    chown(&path)
+}
+
+/// True when a UDP socket can bind `port` on every address. The socket is closed at once.
+fn udp_port_free(port: u16) -> bool {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+}
+
+/// `s-` and 12 random characters from `a-z0-9`, so the ID is safe in a file name.
+fn new_server_id() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut id = String::from("s-");
+    id.extend((0..12).map(|_| CHARS[rand::random_range(0..CHARS.len())] as char));
+    id
+}
+
+/// SHA-256 of label, game and config, as hex. Each part is prefixed with its length,
+/// so two different requests never hash the same bytes.
+fn request_digest(spawn: &Spawn) -> String {
+    let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in [&spawn.label, &spawn.game, &spawn.config] {
+        sha.update(&(part.len() as u64).to_be_bytes());
+        sha.update(part.as_bytes());
+    }
+    sha.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn ended(state: &ServerState) -> bool {
+    matches!(
+        state,
+        ServerState::Stopped | ServerState::Crashed | ServerState::Failed
+    )
+}
+
+/// The state as the protocol names it, such as `starting`.
+fn state_name(state: &ServerState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn unsaved(e: &io::Error) -> String {
+    format!("cannot save the server record: {}", e.kind())
+}
+
+fn unknown_server() -> ProtocolError {
+    error(ErrorCode::UnknownServer, "no server with this ID")
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
+    ProtocolError {
+        code,
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::{Call, FakeConsoles, FakeContainers};
+    use super::*;
+    use crate::containers::{LABEL_AGENT, LABEL_SERVER};
+    use crate::store::Record;
+    use gspawn_protocol::{EndReason, ErrorCode, Player, ServerState};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio::sync::broadcast::error::TryRecvError;
+    use tokio::time::Instant;
+
+    const GAME: &str = r#"
+name = "arena"
+version = "2"
+image = "example/arena:2"
+console = "quake3"
+ports = { first = 27960, last = 27961 }
+user = "1:1"
+data_dir = "/data"
+config_path = "cfg/server.cfg"
+agent_config_mount = "/opt/gspawn.cfg"
+ready_command = "echo ready"
+quit_command = "quit"
+password_line = "pw {password}"
+command = ["/bin/arena", "--port", "{port}"]
+"#;
+
+    const CONFIG: &str = "seta sv_hostname \"Final\"\n";
+
+    type TestServers = Servers<FakeContainers, FakeConsoles>;
+
+    /// An agent with fakes, a state directory and a receiver attached before the first spawn.
+    struct Rig {
+        servers: Arc<TestServers>,
+        containers: FakeContainers,
+        consoles: FakeConsoles,
+        events: broadcast::Receiver<Event>,
+        root: tempfile::TempDir,
+    }
+
+    impl Rig {
+        async fn new() -> Rig {
+            Rig::with(4, |_| true).await
+        }
+
+        async fn with(max_servers: u32, port_free: fn(u16) -> bool) -> Rig {
+            let root = tempfile::tempdir().unwrap();
+            let games_dir = root.path().join("games");
+            std::fs::create_dir(&games_dir).unwrap();
+            std::fs::write(games_dir.join("arena.toml"), GAME).unwrap();
+            let containers = FakeContainers::new();
+            let consoles = FakeConsoles::new();
+            let servers = open(root.path(), max_servers, port_free, &containers, &consoles).await;
+            let (_, events) = servers.attach();
+            Rig {
+                servers: Arc::new(servers),
+                containers,
+                consoles,
+                events,
+                root,
+            }
+        }
+
+        /// The next event, as the summary it carries.
+        async fn next(&mut self) -> ServerSummary {
+            let event = tokio::time::timeout(Duration::from_secs(600), self.events.recv())
+                .await
+                .expect("an event within 10 minutes")
+                .expect("the receiver keeps up");
+            let Event::ServerState { server } = event;
+            server
+        }
+
+        /// Skips events until one reaches `state`.
+        async fn until(&mut self, state: ServerState) -> ServerSummary {
+            loop {
+                let summary = self.next().await;
+                if summary.state == state {
+                    return summary;
+                }
+            }
+        }
+
+        /// Spawns with `key` and waits for `ready`.
+        async fn ready(&mut self, key: &str) -> String {
+            let server_id = self.servers.spawn(request(key)).await.unwrap();
+            assert_eq!(self.until(ServerState::Ready).await.server_id, server_id);
+            server_id
+        }
+
+        /// The stored record of `server_id`.
+        fn record(&self, server_id: &str) -> Record {
+            let (records, _) = Store::open(self.root.path()).unwrap().load();
+            records
+                .into_iter()
+                .find(|r| r.summary.server_id == server_id)
+                .expect("a stored record")
+        }
+
+        fn calls(&self, pick: fn(&Call) -> bool) -> Vec<Call> {
+            self.containers.calls().into_iter().filter(pick).collect()
+        }
+
+        /// No event is waiting.
+        fn quiet(&mut self) -> bool {
+            matches!(self.events.try_recv(), Err(TryRecvError::Empty))
+        }
+    }
+
+    async fn open(
+        root: &Path,
+        max_servers: u32,
+        port_free: fn(u16) -> bool,
+        containers: &FakeContainers,
+        consoles: &FakeConsoles,
+    ) -> TestServers {
+        let options = ServersOptions {
+            agent_id: "agent-1".into(),
+            max_servers,
+            address: "192.0.2.10".into(),
+        };
+        Servers::with_port_check(
+            options,
+            Games::load(&root.join("games")),
+            Store::open(root).unwrap(),
+            containers.clone(),
+            consoles.clone(),
+            port_free,
+        )
+        .await
+    }
+
+    fn request(key: &str) -> Spawn {
+        Spawn {
+            request_key: key.into(),
+            label: "match-7".into(),
+            game: "arena".into(),
+            config: CONFIG.into(),
+        }
+    }
+
+    fn error_code<T: std::fmt::Debug>(result: Result<T, ProtocolError>) -> ErrorCode {
+        result.expect_err("an error").code
+    }
+
+    /// Lets the other tasks run until `done` holds. Needs no timer, so a paused clock stays put.
+    async fn settle(done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the condition never held");
+    }
+
+    fn is_start(call: &Call) -> bool {
+        matches!(call, Call::Start(_))
+    }
+
+    fn is_kill(call: &Call) -> bool {
+        matches!(call, Call::Kill(_))
+    }
+
+    fn is_remove(call: &Call) -> bool {
+        matches!(call, Call::Remove(_))
+    }
+
+    fn ended(state: &ServerState) -> bool {
+        matches!(
+            state,
+            ServerState::Stopped | ServerState::Crashed | ServerState::Failed
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_walks_from_fetching_to_ready() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        assert!(
+            server_id.starts_with("s-") && server_id.len() == 14,
+            "{server_id}"
+        );
+        assert!(
+            server_id[2..]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+        for state in [
+            ServerState::Fetching,
+            ServerState::Starting,
+            ServerState::Ready,
+        ] {
+            let summary = rig.next().await;
+            assert_eq!(summary.server_id, server_id);
+            assert_eq!(summary.state, state);
+            assert_eq!(summary.label, "match-7");
+            assert_eq!(summary.address.as_deref(), Some("192.0.2.10"));
+            assert_eq!(summary.port, Some(27960));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_container_gets_the_port_the_labels_and_both_mounts_and_no_password() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let password = rig.record(&server_id).password;
+        assert_eq!(password.len(), 24);
+        assert!(password.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+        let started = rig.containers.started();
+        assert_eq!(started.len(), 1);
+        let spec = &started[0];
+        assert_eq!(spec.name, format!("gspawn-{server_id}"));
+        assert_eq!(spec.image, "example/arena:2");
+        assert_eq!(spec.command, ["/bin/arena", "--port", "27960"]);
+        assert!(
+            spec.labels
+                .contains(&(LABEL_AGENT.into(), "agent-1".into()))
+        );
+        assert!(
+            spec.labels
+                .contains(&(LABEL_SERVER.into(), server_id.clone()))
+        );
+        let root = rig.root.path();
+        let secret = root.join("secrets").join(format!("{server_id}.cfg"));
+        assert_eq!(
+            spec.mounts,
+            [
+                (root.join("servers").join(&server_id), "/data".into(), false),
+                (secret.clone(), "/opt/gspawn.cfg".into(), true),
+            ]
+        );
+        for text in spec.strings() {
+            assert!(!text.contains(&password), "{text}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(secret).unwrap(),
+            format!("pw {password}\n")
+        );
+        assert_eq!(rig.consoles.opened(), [(27960, password)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_broker_config_lands_in_the_server_directory() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let path: PathBuf = rig
+            .root
+            .path()
+            .join("servers")
+            .join(&server_id)
+            .join("cfg/server.cfg");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), CONFIG);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_servers_get_two_ports() {
+        let mut rig = Rig::new().await;
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.servers.spawn(request("k2")).await.unwrap();
+        let first = rig.until(ServerState::Fetching).await;
+        let second = rig.until(ServerState::Fetching).await;
+        assert_eq!((first.port, second.port), (Some(27960), Some(27961)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_port_taken_on_the_box_is_skipped() {
+        let mut rig = Rig::with(4, |port| port != 27960).await;
+        rig.servers.spawn(request("k1")).await.unwrap();
+        assert_eq!(rig.next().await.port, Some(27961));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_refuses_an_unknown_game() {
+        let rig = Rig::new().await;
+        let mut spawn = request("k1");
+        spawn.game = "doom".into();
+        assert_eq!(
+            error_code(rig.servers.spawn(spawn).await),
+            ErrorCode::UnknownGame
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_refuses_past_the_server_limit() {
+        let rig = Rig::with(1, |_| true).await;
+        rig.servers.spawn(request("k1")).await.unwrap();
+        assert_eq!(
+            error_code(rig.servers.spawn(request("k2")).await),
+            ErrorCode::ServerLimit
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_refuses_when_no_port_is_free() {
+        let rig = Rig::new().await;
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.servers.spawn(request("k2")).await.unwrap();
+        assert_eq!(
+            error_code(rig.servers.spawn(request("k3")).await),
+            ErrorCode::NoFreePort
+        );
+        let busy_box = Rig::with(4, |_| false).await;
+        assert_eq!(
+            error_code(busy_box.servers.spawn(request("k1")).await),
+            ErrorCode::NoFreePort
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_same_key_and_parameters_return_the_same_server() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        assert_eq!(rig.servers.spawn(request("k1")).await.unwrap(), server_id);
+        assert_eq!(rig.calls(is_start).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_same_key_with_other_parameters_is_a_conflict() {
+        let rig = Rig::new().await;
+        rig.servers.spawn(request("k1")).await.unwrap();
+        for change in [
+            |s: &mut Spawn| s.label = "match-8".into(),
+            |s: &mut Spawn| s.config = "seta other 1".into(),
+        ] {
+            let mut spawn = request("k1");
+            change(&mut spawn);
+            assert_eq!(
+                error_code(rig.servers.spawn(spawn).await),
+                ErrorCode::RequestKeyConflict
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_whose_server_failed_is_free_again() {
+        let mut rig = Rig::new().await;
+        rig.containers.fail_pull(Some("pull access denied"));
+        let failed = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Failed).await;
+        rig.containers.fail_pull(None);
+        let retried = rig.ready("k1").await;
+        assert_ne!(retried, failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_racing_spawns_with_one_key_make_one_server() {
+        let mut rig = Rig::new().await;
+        let spawn = |servers: Arc<TestServers>| {
+            tokio::spawn(async move { servers.spawn(request("k1")).await.unwrap() })
+        };
+        let (a, b) = tokio::join!(spawn(rig.servers.clone()), spawn(rig.servers.clone()));
+        assert_eq!(a.unwrap(), b.unwrap());
+        rig.until(ServerState::Ready).await;
+        assert_eq!(rig.calls(is_start).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pull_ends_in_failed() {
+        let mut rig = Rig::new().await;
+        rig.containers.fail_pull(Some("pull access denied"));
+        rig.servers.spawn(request("k1")).await.unwrap();
+        assert_eq!(rig.next().await.state, ServerState::Fetching);
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::ImagePullFailed));
+        assert!(
+            failed
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("pull access denied")),
+            "{failed:?}"
+        );
+        assert!(rig.calls(is_start).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_start_ends_in_failed() {
+        let mut rig = Rig::new().await;
+        rig.containers.fail_start(Some("port is already allocated"));
+        rig.servers.spawn(request("k1")).await.unwrap();
+        assert_eq!(rig.next().await.state, ServerState::Fetching);
+        assert_eq!(rig.next().await.state, ServerState::Starting);
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::StartFailed));
+        assert!(
+            failed
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("port is already allocated")),
+            "{failed:?}"
+        );
+        assert_eq!(failed.exit_code, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_console_answer_for_60_seconds_kills_and_fails() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let started = Instant::now();
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::StartTimeout));
+        assert_eq!(started.elapsed(), START_TIMEOUT);
+        assert_eq!(failed.exit_code, Some(137));
+        assert!(failed.log_tail.is_some());
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        settle(|| !rig.calls(is_remove).is_empty()).await;
+        // One probe a second.
+        assert!(rig.consoles.commands().len() <= 61);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_before_ready_fails_with_code_and_log() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        rig.containers.set_log(vec!["Sys_Error: no map".into()]);
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        rig.containers.exit("c1", 1);
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::ExitedBeforeReady));
+        assert_eq!(failed.exit_code, Some(1));
+        assert_eq!(failed.log_tail, Some(vec!["Sys_Error: no map".into()]));
+        assert!(failed.message.is_some());
+        assert!(rig.calls(is_kill).is_empty());
+        settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_while_ready_is_a_crash_with_code_and_log() {
+        let mut rig = Rig::new().await;
+        let lines: Vec<String> = (0..80).map(|n| format!("line {n}")).collect();
+        rig.containers.set_log(lines);
+        let server_id = rig.ready("k1").await;
+        rig.containers.exit("c1", 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.server_id, server_id);
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.reason, None);
+        assert_eq!(crashed.exit_code, Some(139));
+        let tail = crashed.log_tail.unwrap();
+        assert_eq!(tail.len(), LOG_TAIL_LINES);
+        assert_eq!(tail.last().unwrap(), "line 79");
+        settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_ready_asks_to_quit_then_waits() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let servers = rig.servers.clone();
+        let stop = tokio::spawn({
+            let server_id = server_id.clone();
+            async move { servers.stop(&server_id).await }
+        });
+        assert_eq!(rig.next().await.state, ServerState::Stopping);
+        settle(|| rig.consoles.commands().contains(&"quit".to_string())).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!stop.is_finished());
+        rig.containers.exit("c1", 0);
+        stop.await.unwrap().unwrap();
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped);
+        assert_eq!(stopped.reason, Some(EndReason::Requested));
+        assert_eq!(stopped.exit_code, None);
+        assert!(rig.calls(is_kill).is_empty());
+        assert_eq!(rig.calls(is_remove), [Call::Remove("c1".into())]);
+        assert!(rig.record(&server_id).stop_requested);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_kills_after_10_seconds() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let asked = Instant::now();
+        rig.servers.stop(&server_id).await.unwrap();
+        assert_eq!(asked.elapsed(), STOP_GRACE);
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        assert_eq!(rig.next().await.state, ServerState::Stopping);
+        assert_eq!(rig.next().await.state, ServerState::Stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_fetching_cancels_without_a_container() {
+        let mut rig = Rig::new().await;
+        rig.containers.hold_pull(true);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        assert_eq!(rig.next().await.state, ServerState::Fetching);
+        rig.servers.stop(&server_id).await.unwrap();
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped);
+        assert_eq!(stopped.reason, Some(EndReason::Requested));
+        assert!(rig.calls(is_start).is_empty());
+        let record = rig.record(&server_id);
+        assert!(record.stop_requested);
+        assert_eq!(record.summary, stopped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_starting_kills() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        rig.servers.stop(&server_id).await.unwrap();
+        assert_eq!(rig.next().await.state, ServerState::Stopping);
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped);
+        assert_eq!(stopped.reason, Some(EndReason::Requested));
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        assert_eq!(rig.calls(is_remove), [Call::Remove("c1".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_container_start_kills_the_new_container() {
+        let mut rig = Rig::new().await;
+        rig.containers.hold_start(true);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let servers = rig.servers.clone();
+        let stop = tokio::spawn(async move { servers.stop(&server_id).await });
+        settle(|| !rig.calls(is_start).is_empty()).await;
+        assert!(!stop.is_finished());
+        rig.containers.hold_start(false);
+        stop.await.unwrap().unwrap();
+        assert_eq!(rig.next().await.state, ServerState::Stopping);
+        assert_eq!(rig.next().await.state, ServerState::Stopped);
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        assert_eq!(rig.calls(is_remove), [Call::Remove("c1".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kill_that_fails_is_sent_again_when_stopping() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.containers.fail_kills(2);
+        let asked = Instant::now();
+        rig.servers.stop(&server_id).await.unwrap();
+        // The grace, then a kill every 5 seconds until one takes.
+        assert_eq!(asked.elapsed(), STOP_GRACE + 2 * WAIT_RETRY);
+        assert_eq!(rig.calls(is_kill).len(), 3);
+        assert_eq!(rig.until(ServerState::Stopped).await.server_id, server_id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kill_that_fails_is_sent_again_after_the_start_timeout() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        rig.containers.fail_kills(1);
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let started = Instant::now();
+        let failed = rig.next().await;
+        assert_eq!(failed.reason, Some(EndReason::StartTimeout));
+        assert_eq!(started.elapsed(), START_TIMEOUT + WAIT_RETRY);
+        assert_eq!(rig.calls(is_kill).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_before_ready_ends_its_server_as_failed() {
+        let mut rig = Rig::with(1, |_| true).await;
+        rig.containers.panic_on("start");
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::StartFailed));
+        let message = failed.message.clone().unwrap();
+        assert!(!message.contains("fake"), "{message}");
+        assert_eq!(rig.record(&server_id).summary, failed);
+        rig.servers.stop(&server_id).await.unwrap();
+        assert!(rig.quiet(), "one terminal event");
+        // The lock works, and the slot and the port are free again.
+        assert_eq!(rig.servers.attach().0, [failed]);
+        rig.containers.fail_start(None);
+        rig.containers.panic_on("nothing");
+        rig.servers.spawn(request("k2")).await.unwrap();
+        assert_eq!(rig.next().await.port, Some(27960));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_after_ready_ends_its_server_as_crashed() {
+        let mut rig = Rig::new().await;
+        rig.containers.panic_on("log_tail");
+        let server_id = rig.ready("k1").await;
+        rig.containers.exit("c1", 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert!(crashed.message.is_some());
+        rig.servers.stop(&server_id).await.unwrap();
+        assert!(rig.quiet(), "one terminal event");
+        // The container is left alone: its state is not known.
+        assert!(rig.calls(is_remove).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_on_a_loaded_server_that_nothing_watches_is_internal() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let again = open(rig.root.path(), 4, |_| true, &rig.containers, &rig.consoles).await;
+        assert_eq!(
+            error_code(again.stop(&server_id).await),
+            ErrorCode::Internal
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_twice_succeeds_twice() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.servers.stop(&server_id).await.unwrap();
+        rig.servers.stop(&server_id).await.unwrap();
+        assert_eq!(rig.next().await.state, ServerState::Stopping);
+        assert_eq!(rig.next().await.state, ServerState::Stopped);
+        assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_on_an_unknown_server_is_unknown_server() {
+        let rig = Rig::new().await;
+        assert_eq!(
+            error_code(rig.servers.stop("s-000000000000").await),
+            ErrorCode::UnknownServer
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_meets_a_crash_ends_in_one_final_state() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let containers = rig.containers.clone();
+        let (_, stopped) = tokio::join!(
+            async move { containers.exit("c1", 139) },
+            rig.servers.stop(&server_id)
+        );
+        stopped.unwrap();
+        let mut ends = 0;
+        while let Ok(Event::ServerState { server }) = rig.events.try_recv() {
+            if ended(&server.state) {
+                ends += 1;
+            }
+        }
+        assert_eq!(ends, 1);
+        assert_eq!(rig.calls(is_remove).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn command_returns_the_output() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.consoles
+            .script("map oa_dm2", Ok("loading oa_dm2\n".into()));
+        let output = rig.servers.command(&server_id, "map oa_dm2").await;
+        assert_eq!(output.unwrap(), "loading oa_dm2\n");
+        assert_eq!(
+            error_code(rig.servers.command("s-000000000000", "map oa_dm2").await),
+            ErrorCode::UnknownServer
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn command_on_a_starting_server_is_not_ready() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let refused = rig.servers.command(&server_id, "status").await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotReady);
+        assert!(refused.message.contains("starting"), "{}", refused.message);
+        let refused = rig.servers.status(&server_id).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotReady);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_console_timeout_is_timeout() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.consoles.script("say hi", Err(gcon::Error::Timeout));
+        assert_eq!(
+            error_code(rig.servers.command(&server_id, "say hi").await),
+            ErrorCode::Timeout
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_password_is_console_locked() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.consoles.script("say hi", Err(gcon::Error::Auth));
+        assert_eq!(
+            error_code(rig.servers.command(&server_id, "say hi").await),
+            ErrorCode::ConsoleLocked
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_returns_name_map_and_players() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let status = ServerStatus {
+            name: Some("Final".into()),
+            map: Some("oa_dm1".into()),
+            max_players: Some(12),
+            players: vec![Player {
+                name: "Alice".into(),
+                score: Some(7),
+                ping: Some(33),
+            }],
+        };
+        rig.consoles.set_status(Ok(status.clone()));
+        assert_eq!(rig.servers.status(&server_id).await.unwrap(), status);
+        assert_eq!(
+            error_code(rig.servers.status("s-000000000000").await),
+            ErrorCode::UnknownServer
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_frees_its_port_and_its_slot() {
+        let mut rig = Rig::with(1, |_| true).await;
+        let first = rig.ready("k1").await;
+        rig.containers.exit("c1", 0);
+        rig.until(ServerState::Crashed).await;
+        rig.servers.spawn(request("k2")).await.unwrap();
+        let second = rig.next().await;
+        assert_ne!(second.server_id, first);
+        assert_eq!(second.port, Some(27960));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_state_is_saved_before_it_is_published() {
+        let mut rig = Rig::new().await;
+        rig.containers.hold_pull(true);
+        rig.consoles.fail_next(usize::MAX);
+        rig.servers.spawn(request("k1")).await.unwrap();
+        let fetching = rig.next().await;
+        assert_eq!(rig.record(&fetching.server_id).summary, fetching);
+
+        rig.containers.hold_pull(false);
+        let starting = rig.next().await;
+        assert_eq!(starting.state, ServerState::Starting);
+        assert_eq!(rig.record(&starting.server_id).summary, starting);
+
+        rig.consoles.fail_next(0);
+        let ready = rig.next().await;
+        assert_eq!(ready.state, ServerState::Ready);
+        let record = rig.record(&ready.server_id);
+        assert_eq!(record.summary, ready);
+        assert_eq!(record.container_id.as_deref(), Some("c1"));
+        assert_eq!(ready.container_id, None);
+
+        rig.containers.exit("c1", 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(rig.record(&crashed.server_id).summary, crashed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_container_id_is_saved_as_soon_as_the_container_starts() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        settle(|| rig.record(&server_id).container_id.is_some()).await;
+        let record = rig.record(&server_id);
+        assert_eq!(record.container_id.as_deref(), Some("c1"));
+        assert_eq!(record.summary.state, ServerState::Starting);
+        assert_eq!(record.summary.container_id, None);
+        // Saving the ID is not a state change, so nothing is published.
+        assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_save_of_the_container_id_kills_the_container() {
+        let mut rig = Rig::new().await;
+        // A silent console keeps the server from `ready`, so only the ID's save can fail it.
+        rig.consoles.fail_next(usize::MAX);
+        rig.containers.hold_start(true);
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        settle(|| !rig.calls(is_start).is_empty()).await;
+        let meta = rig.root.path().join("meta");
+        std::fs::remove_dir_all(&meta).unwrap();
+        std::fs::write(&meta, "").unwrap();
+        rig.containers.hold_start(false);
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::StartFailed));
+        assert_eq!(failed.exit_code, Some(137));
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_save_fails_the_server() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        // A file where the records directory was refuses every save, even for root.
+        let meta = rig.root.path().join("meta");
+        std::fs::remove_dir_all(&meta).unwrap();
+        std::fs::write(&meta, "").unwrap();
+        rig.consoles.fail_next(0);
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::StartFailed));
+        assert_eq!(failed.exit_code, Some(137));
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docker_failure_leaves_the_agent_serving() {
+        let mut rig = Rig::new().await;
+        rig.containers.fail_start(Some("no space left on device"));
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Failed).await;
+        rig.containers.fail_start(None);
+        rig.ready("k2").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_wait_is_not_an_exit() {
+        let mut rig = Rig::new().await;
+        rig.containers.fail_waits(2);
+        rig.ready("k1").await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(rig.quiet());
+        let waits = rig.calls(|c| matches!(c, Call::Wait(_)));
+        assert_eq!(waits.len(), 3);
+        rig.containers.exit("c1", 139);
+        assert_eq!(rig.next().await.exit_code, Some(139));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vanished_container_is_a_crash_without_code_or_log() {
+        let mut rig = Rig::new().await;
+        rig.ready("k1").await;
+        rig.containers.vanish("c1");
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, None);
+        assert_eq!(crashed.log_tail, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attach_sees_each_change_once() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let (servers, mut events) = rig.servers.attach();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].server_id, server_id);
+        assert_eq!(servers[0].state, ServerState::Starting);
+        rig.consoles.fail_next(0);
+        let Event::ServerState { server } = events.recv().await.unwrap();
+        assert_eq!(server.state, ServerState::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_servers_are_listed_after_a_restart() {
+        let mut rig = Rig::new().await;
+        rig.containers.fail_pull(Some("pull access denied"));
+        rig.servers.spawn(request("k1")).await.unwrap();
+        let failed = rig.until(ServerState::Failed).await;
+        let again = open(rig.root.path(), 4, |_| true, &rig.containers, &rig.consoles).await;
+        assert_eq!(again.attach().0, [failed]);
+        assert_eq!(again.games()[0].name, "arena");
+    }
+}

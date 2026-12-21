@@ -14,6 +14,7 @@ pub mod games;
 pub mod host;
 pub mod link;
 mod printable;
+pub mod servers;
 pub mod store;
 pub mod tls;
 pub mod up;

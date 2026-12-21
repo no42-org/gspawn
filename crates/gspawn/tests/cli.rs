@@ -3,10 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command as Process, ExitStatus, Stdio};
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -16,16 +14,15 @@ use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, TlsFiles};
 use tokio::sync::broadcast::Receiver;
 
+mod common;
+use common::{AgentProcess, NO_DOCKER, start_broker};
+
 const WAIT: Duration = Duration::from_secs(10);
 
 fn gspawn() -> Command {
     let mut cmd = Command::cargo_bin("gspawn").unwrap();
-    cmd.env_remove("GSPAWN_TOKEN").timeout(WAIT);
+    cmd.env_remove("GSPAWN_TOKEN").envs(NO_DOCKER).timeout(WAIT);
     cmd
-}
-
-async fn start() -> DevBroker {
-    DevBroker::start(DevBrokerOptions::default()).await.unwrap()
 }
 
 fn stdout(out: &Assert) -> String {
@@ -74,7 +71,7 @@ fn run_with_a_corrupt_config_exits_2_and_names_the_path() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_writes_a_config_that_load_accepts() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     let out = up(&broker, "t0ken", &path).assert().success();
@@ -90,7 +87,7 @@ async fn up_writes_a_config_that_load_accepts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_reads_the_token_from_the_environment() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     gspawn()
@@ -105,7 +102,7 @@ async fn up_reads_the_token_from_the_environment() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_with_a_wrong_token_writes_nothing() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     let out = up(&broker, "wr0ng", &path).assert().failure();
@@ -123,7 +120,7 @@ fn nothing_enrolled(events: &mut Receiver<BrokerEvent>) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_refuses_to_replace_an_existing_config() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     up(&broker, "t0ken", &path).assert().success();
@@ -139,7 +136,7 @@ async fn up_refuses_to_replace_an_existing_config() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_creates_a_missing_config_directory_with_mode_0700() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("etc/gspawn/agent.toml");
     up(&broker, "t0ken", &path).assert().success();
@@ -155,7 +152,7 @@ async fn up_creates_a_missing_config_directory_with_mode_0700() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_into_a_read_only_directory_fails_before_it_enrolls() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
@@ -181,7 +178,7 @@ async fn up_into_a_read_only_directory_fails_before_it_enrolls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn up_refuses_a_ca_path_it_cannot_store_before_it_enrolls() {
     use std::os::unix::ffi::OsStrExt;
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     let mut events = broker.events();
@@ -201,7 +198,7 @@ async fn up_refuses_a_ca_path_it_cannot_store_before_it_enrolls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn up_writes_a_config_named_by_a_bare_file_name() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     up(&broker, "t0ken", Path::new("agent.toml"))
         .current_dir(dir.path())
@@ -212,7 +209,7 @@ async fn up_writes_a_config_named_by_a_bare_file_name() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_trace_log_of_up_shows_neither_the_token_nor_the_credential() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     let out = up(&broker, "t0ken", &path)
@@ -321,57 +318,41 @@ fn max_servers_zero_is_rejected() {
         .code(2);
 }
 
-/// Runs `gspawn run` with `GSPAWN_LOG=<log>` until the broker sees it connect,
-/// then sends SIGTERM. Returns the exit status and everything it wrote to stderr.
-async fn run_until_connected(broker: &DevBroker, config: &Path, log: &str) -> (ExitStatus, String) {
-    let mut events = broker.events();
-    let mut child = Process::new(assert_cmd::cargo::cargo_bin("gspawn"))
-        .args(["run", "--config"])
-        .arg(config)
-        .env("GSPAWN_LOG", log)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Drained on its own thread, so a chatty log never blocks the agent on a full pipe.
-    let mut pipe = child.stderr.take().unwrap();
-    let stderr = std::thread::spawn(move || {
-        let mut text = String::new();
-        pipe.read_to_string(&mut text).unwrap();
-        text
-    });
-    tokio::time::timeout(WAIT, async {
-        while !matches!(events.recv().await.unwrap(), BrokerEvent::Connected { .. }) {}
-    })
-    .await
-    .expect("the agent connects");
-    Process::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    tokio::task::spawn_blocking(move || (child.wait().unwrap(), stderr.join().unwrap()))
-        .await
-        .unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn run_connects_and_ends_with_status_0_on_sigterm() {
-    let broker = start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agent.toml");
-    up(&broker, "t0ken", &path).assert().success();
-    let (status, _) = run_until_connected(&broker, &path, "info").await;
-    assert!(status.success(), "{status}");
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    // `terminate` checks the exit status.
+    agent.terminate().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_trace_log_never_shows_the_credential() {
-    let broker = start().await;
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "trace", &NO_DOCKER).await;
+    let stderr = agent.terminate().await;
+    let credential = agent.config().credential;
+    assert!(stderr.contains("connected to the broker"), "{stderr}");
+    assert!(!stderr.contains(&credential), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_reports_a_state_directory_it_cannot_create() {
+    let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
     up(&broker, "t0ken", &path).assert().success();
-    let credential = AgentConfig::load(&path).unwrap().credential;
-    let (status, stderr) = run_until_connected(&broker, &path, "trace").await;
-    assert!(status.success(), "{status}");
-    assert!(stderr.contains("connected to the broker"), "{stderr}");
-    assert!(!stderr.contains(&credential), "{stderr}");
+    // Below a regular file, so not even root can create it.
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let state = file.join("state");
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&path)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains(state.to_str().unwrap()), "{stderr}");
 }

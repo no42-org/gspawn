@@ -14,6 +14,23 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+/// A game definition for tests, named `arena`, with ports 27960 and 27961.
+pub const GAME: &str = r#"
+name = "arena"
+version = "2"
+image = "example/arena:2"
+console = "quake3"
+ports = { first = 27960, last = 27961 }
+user = "1:1"
+data_dir = "/data"
+config_path = "cfg/server.cfg"
+agent_config_mount = "/opt/gspawn.cfg"
+ready_command = "echo ready"
+quit_command = "quit"
+password_line = "pw {password}"
+command = ["/bin/arena", "--port", "{port}"]
+"#;
+
 /// One call to `FakeContainers`, with its container ID or image.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {

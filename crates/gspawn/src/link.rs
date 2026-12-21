@@ -369,12 +369,19 @@ mod tests {
     impl Scripted {
         /// `capacity` is how many events a slow link may fall behind before it lags.
         fn new(capacity: usize) -> Arc<Scripted> {
-            let agent = crate::agent::Agent::new(
-                &config_for("http://unused"),
-                crate::host::HostFacts::detect(),
-            );
+            let hello = Hello {
+                protocol: gspawn_protocol::PROTOCOL_VERSION,
+                agent_id: config_for("http://unused").agent_id,
+                agent_version: "0.0.0".into(),
+                arch: "x86_64".into(),
+                cores: 1,
+                memory_bytes: 1 << 30,
+                max_servers: 1,
+                games: vec![],
+                servers: vec![],
+            };
             Arc::new(Scripted {
-                hello: agent.attach().0,
+                hello,
                 events: broadcast::channel(capacity).0,
                 gate: tokio::sync::Barrier::new(MAX_IN_FLIGHT + 1),
             })

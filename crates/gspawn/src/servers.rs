@@ -36,7 +36,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
 
 #[cfg(test)]
-mod fakes;
+pub(crate) mod fakes;
 mod reconcile;
 
 use reconcile::{Found, Plan};
@@ -1026,7 +1026,7 @@ fn error(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
-    use super::fakes::{Call, FakeConsoles, FakeContainers};
+    use super::fakes::{Call, FakeConsoles, FakeContainers, GAME};
     use super::*;
     use crate::containers::{LABEL_AGENT, LABEL_SERVER};
     use crate::store::Record;
@@ -1035,22 +1035,6 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::broadcast::error::TryRecvError;
     use tokio::time::Instant;
-
-    const GAME: &str = r#"
-name = "arena"
-version = "2"
-image = "example/arena:2"
-console = "quake3"
-ports = { first = 27960, last = 27961 }
-user = "1:1"
-data_dir = "/data"
-config_path = "cfg/server.cfg"
-agent_config_mount = "/opt/gspawn.cfg"
-ready_command = "echo ready"
-quit_command = "quit"
-password_line = "pw {password}"
-command = ["/bin/arena", "--port", "{port}"]
-"#;
 
     const CONFIG: &str = "seta sv_hostname \"Final\"\n";
 

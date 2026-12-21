@@ -3,17 +3,16 @@
  * SPDX-License-Identifier: MIT
  */
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use gspawn::agent::Agent;
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::enroll::{EnrollError, enroll};
-use gspawn::host::HostFacts;
-use gspawn::link;
 use gspawn::tls::Trust;
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
+
+mod common;
+use common::spawn_link;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -55,10 +54,7 @@ async fn enroll_and_link_work_over_tls_with_a_private_ca() {
         max_servers: None,
     };
     let mut events = broker.events();
-    let link = tokio::spawn(async move {
-        let agent = Arc::new(Agent::new(&config, HostFacts::detect()));
-        link::run(&config, &trust, agent).await;
-    });
+    let link = spawn_link(config);
     let hello = tokio::time::timeout(WAIT, async {
         loop {
             if let BrokerEvent::Connected { hello } = events.recv().await.unwrap() {
@@ -116,11 +112,7 @@ async fn the_link_never_connects_to_an_untrusted_certificate() {
         max_servers: None,
     };
     let mut events = broker.events();
-    let link = tokio::spawn(async move {
-        let trust = Trust::new(None).unwrap();
-        let agent = Arc::new(Agent::new(&config, HostFacts::detect()));
-        link::run(&config, &trust, agent).await;
-    });
+    let link = spawn_link(config);
     let connected = tokio::time::timeout(Duration::from_secs(2), async {
         while !matches!(events.recv().await.unwrap(), BrokerEvent::Connected { .. }) {}
     })

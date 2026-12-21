@@ -126,6 +126,30 @@ impl Store {
             owner,
         )
     }
+
+    /// Deletes the file `write_secret` wrote for a server. A missing file is not an error.
+    pub fn remove_secret(&self, server_id: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_file(
+            self.secrets.join(format!("{server_id}.cfg")),
+        ))
+    }
+
+    /// Deletes everything the store holds for a server: its directory, its secret and its
+    /// record. Missing pieces are not an error.
+    /// On an error the record is still there, so a later call can finish the work.
+    pub fn remove(&self, server_id: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_dir_all(self.servers.join(server_id)))?;
+        self.remove_secret(server_id)?;
+        // Last, because the record is what tells the agent that the server has files.
+        missing_is_ok(fs::remove_file(self.meta.join(format!("{server_id}.json"))))
+    }
+}
+
+fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Writes `bytes` to `<dir>/<name>` with `mode`, owned by `owner` when given, and returns the path.
@@ -184,6 +208,46 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn remove_deletes_the_directory_the_secret_and_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        store.save(&record("s-two")).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        std::fs::write(server_dir.join("qconsole.log"), "log").unwrap();
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        store.remove("s-one").unwrap();
+        assert!(!server_dir.exists());
+        assert!(!secret.exists());
+        assert_eq!(store.load(), (vec![record("s-two")], vec![]));
+    }
+
+    #[test]
+    fn remove_of_a_server_with_no_files_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.remove("s-none").unwrap();
+        store.remove_secret("s-none").unwrap();
+    }
+
+    #[test]
+    fn remove_secret_leaves_the_record_and_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        store.remove_secret("s-one").unwrap();
+        assert!(!secret.exists());
+        assert!(server_dir.exists());
+        assert_eq!(store.load().0, vec![record("s-one")]);
     }
 
     #[test]

@@ -2230,6 +2230,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_label_too_long_for_a_request_is_listed_under_the_container_id() {
+        let mut rig = Rig::new().await;
+        // A request carries a server ID of at most 64 bytes.
+        let longest = format!("s-{}", "a".repeat(62));
+        let too_long = format!("s-{}", "b".repeat(63));
+        let kept = rig.containers.place(Some(&longest));
+        let renamed = rig.containers.place(Some(&too_long));
+        let list = rig.reopen().await;
+        let expected = [
+            unmanaged(&longest, &kept),
+            unmanaged(&format!("s-{renamed}"), &renamed),
+        ];
+        assert_eq!(list, expected);
+        let stop = serde_json::json!({"type": "stop", "id": 1, "server_id": longest});
+        assert!(gspawn_protocol::BrokerMessage::parse(&stop.to_string()).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_container_is_matched_by_its_label_when_the_record_has_no_container_id() {
         let mut rig = Rig::new().await;
         let container = rig.containers.place(Some(STORED_ID));

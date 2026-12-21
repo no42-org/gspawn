@@ -212,11 +212,12 @@ fn restarted() -> End {
     End::failed(EndReason::AgentRestarted, message, None)
 }
 
-/// True for `s-` and 1 to 64 characters from `a-z0-9`, the form the agent gives its servers.
+/// True for `s-` and 1 to 62 characters from `a-z0-9`, the form the agent gives its servers.
+/// That is at most 64 bytes, the longest `server_id` a request may carry.
 /// A server ID from a label or a file name is checked before the agent uses it.
 fn is_server_id(id: &str) -> bool {
     id.strip_prefix("s-").is_some_and(|rest| {
-        (1..=64).contains(&rest.len())
+        (1..=62).contains(&rest.len())
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())

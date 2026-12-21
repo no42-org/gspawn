@@ -356,3 +356,22 @@ async fn run_reports_a_state_directory_it_cannot_create() {
     let stderr = stderr(&out);
     assert!(stderr.contains(state.to_str().unwrap()), "{stderr}");
 }
+
+#[test]
+fn run_refuses_a_retention_time_that_is_no_number() {
+    let out = gspawn()
+        .args(["run", "--keep-ended-hours", "soon"])
+        .assert()
+        .code(2);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("--keep-ended-hours"), "{stderr}");
+    assert!(stderr.contains("soon"), "{stderr}");
+}
+
+#[test]
+fn run_help_names_the_retention_time() {
+    let out = gspawn().args(["run", "--help"]).assert().success();
+    let stdout = stdout(&out);
+    assert!(stdout.contains("--keep-ended-hours"), "{stdout}");
+    assert!(stdout.contains("[default: 4]"), "{stdout}");
+}

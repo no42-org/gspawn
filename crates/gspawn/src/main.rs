@@ -68,6 +68,9 @@ enum Command {
         /// the route to the broker
         #[arg(long)]
         advertise_addr: Option<String>,
+        /// Hours of agent uptime an ended server stays listed and keeps its files
+        #[arg(long, default_value_t = 4)]
+        keep_ended_hours: u32,
     },
 }
 
@@ -112,12 +115,14 @@ async fn main() -> ExitCode {
             state_dir,
             games_dir,
             advertise_addr,
+            keep_ended_hours,
         } => {
             let config = match AgentConfig::load(&config) {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
-            match run(config, &state_dir, &games_dir, advertise_addr).await {
+            let keep_ended = Duration::from_secs(u64::from(keep_ended_hours) * 60 * 60);
+            match run(config, &state_dir, &games_dir, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(1, e),
             }
@@ -163,6 +168,7 @@ async fn run(
     state_dir: &Path,
     games_dir: &Path,
     advertise_addr: Option<String>,
+    keep_ended: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Installed first, so a SIGTERM that arrives while the agent starts up is kept. It ends
     // the agent with status 0 once start-up is done, and does not cut start-up short.
@@ -184,7 +190,7 @@ async fn run(
         agent_id: config.agent_id.clone(),
         max_servers: max_servers(&config, &host),
         address,
-        keep_ended: Duration::from_secs(4 * 60 * 60),
+        keep_ended,
     };
     let games = Games::load(games_dir);
     let servers = Servers::open(options, games, store, Docker::local(), Rcon).await;

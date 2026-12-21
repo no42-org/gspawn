@@ -210,6 +210,7 @@ After you stop the agent and start it again, it finds the running servers again 
 | **`--state-dir <dir>`** | `/var/lib/gspawn` | Where the agent keeps its server records and server directories. |
 | **`--games-dir <dir>`** | `/etc/gspawn/games` | The directory with one [game definition](docs/game-definitions.md) file per game. |
 | **`--advertise-addr <address>`** | The local address of the route to the broker | The address players use to reach this box. |
+| **`--keep-ended-hours <n>`** | `4` | How long an ended server stays listed and keeps its record and server directory, counted while the agent runs. `0` drops it within a minute. |
 
 `gspawn run` exits with status 2 when the config is missing or invalid.
 `gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.

@@ -11,7 +11,7 @@ test:
 
 check:
 	cargo fmt --check
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --features gspawn/integration -- -D warnings
 	cargo test --workspace
 
 # The workspace builds on its declared rust-version.
@@ -40,6 +40,9 @@ integration-tests:
 
 # Runs the same tests in a Linux container that shares the Docker daemon's network.
 # The repository has the same path inside, because the agent hands Docker host paths to mount.
+# The agent runs as root in there, as in production, so it hands the server files to the
+# game's user. On a Linux host this leaves target/linux and target/integration-state owned
+# by root. That is fine on a CI runner. Elsewhere, remove them with sudo.
 integration-linux: images
 	docker run --rm --network host \
 	  -v /var/run/docker.sock:/var/run/docker.sock \

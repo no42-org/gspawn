@@ -6,8 +6,10 @@
 //! What the agent makes of its saved records and Docker's containers when it starts.
 //!
 //! A container belongs to the record whose server ID its `LABEL_SERVER` label carries.
-//! The container ID in the record is a cross-check only, because a crash can leave a
-//! record without it while its container runs.
+//! The container ID in the record is a cross-check, because a crash can leave a
+//! record without it while its container runs. It is the fallback when no container with this
+//! agent's label carries the server's: after a new enrollment the agent ID differs, and its
+//! running containers still carry the old one.
 
 use super::{End, ended};
 use crate::containers::Labelled;
@@ -83,12 +85,11 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &G
             });
             continue;
         }
-        // `may_run`: Docker lists the container as running, or cannot list at all.
-        let (container, may_run) = match listing {
-            Some(listing) => match container_of(&record, listing) {
-                Some(c) => (Some(c.container_id.clone()), c.running),
-                None => (None, false),
-            },
+        // `may_run`: Docker lists the container as running, or the record names a container
+        // that Docker could not list for this agent. A wait on it tells whether it is gone.
+        let (container, may_run) = match listing.and_then(|listing| container_of(&record, listing))
+        {
+            Some(c) => (Some(c.container_id.clone()), c.running),
             None => (record.container_id.clone(), record.container_id.is_some()),
         };
         claimed.extend(container.clone());

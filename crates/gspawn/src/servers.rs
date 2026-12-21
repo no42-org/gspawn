@@ -2001,7 +2001,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_starting_server_without_its_container_fails_with_agent_restarted() {
         let mut rig = Rig::new().await;
-        rig.save(&stored(ServerState::Starting, Some("c9")));
+        rig.save(&stored(ServerState::Starting, None));
         let list = rig.reopen().await;
         assert_eq!(list[0].state, ServerState::Failed);
         assert_eq!(list[0].reason, Some(EndReason::AgentRestarted));
@@ -2072,7 +2072,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_ready_server_without_its_container_is_crashed() {
         let mut rig = Rig::new().await;
-        rig.save(&stored(ServerState::Ready, Some("c9")));
+        rig.save(&stored(ServerState::Ready, None));
         let list = rig.reopen().await;
         assert_eq!(list[0].state, ServerState::Crashed);
         assert_eq!(list[0].reason, None);
@@ -2102,7 +2102,7 @@ mod tests {
     async fn a_stopping_server_without_its_container_is_stopped() {
         let mut rig = Rig::new().await;
         // A stop asked for while the server was ready, before its state changed.
-        let mut record = stored(ServerState::Ready, Some("c9"));
+        let mut record = stored(ServerState::Ready, None);
         record.stop_requested = true;
         rig.save(&record);
         let list = rig.reopen().await;
@@ -2492,5 +2492,63 @@ mod tests {
         assert_eq!(rig.record(STORED_ID).summary, list[0]);
         assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
         assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_finds_its_container_by_id_after_a_new_enrollment() {
+        let mut rig = Rig::new().await;
+        // The container carries the agent ID of an earlier enrollment.
+        let container = rig.containers.place_for("agent-0", Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&container));
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list, std::slice::from_ref(&record.summary));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(rig.quiet(), "the container is watched");
+        rig.containers.exit(&container, 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, Some(139));
+        settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_server_whose_container_is_gone_crashes_once_docker_says_so() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Ready, Some("c9")));
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Ready);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, None);
+        assert_eq!(crashed.log_tail, None);
+        assert_eq!(
+            rig.calls(|c| matches!(c, Call::Wait(_))),
+            [Call::Wait("c9".into())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_starting_server_whose_container_is_gone_fails_once_docker_says_so() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Starting, Some("c9")));
+        rig.reopen().await;
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::ExitedBeforeReady));
+        assert_eq!(failed.exit_code, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_game_is_missing_and_whose_container_is_gone_is_saved_as_crashed() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Ready, Some("c9")));
+        rig.uninstall();
+        assert_eq!(rig.reopen().await, [orphaned("c9")]);
+        let mut expected = orphaned("c9");
+        expected.state = ServerState::Crashed;
+        assert_eq!(rig.next().await, expected);
+        assert!(rig.servers.attach().0.is_empty());
+        assert_eq!(rig.record(STORED_ID).summary.state, ServerState::Crashed);
     }
 }

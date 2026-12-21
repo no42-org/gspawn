@@ -7,7 +7,9 @@
 //! and the clones share one state, so a test keeps one to steer and inspect.
 
 use crate::console::{Console, Consoles};
-use crate::containers::{ContainerError, ContainerSpec, Containers, LABEL_SERVER, Labelled};
+use crate::containers::{
+    ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Labelled,
+};
 use gspawn_protocol::ServerStatus;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -98,6 +100,8 @@ struct ContainersState {
     containers: BTreeMap<String, watch::Sender<Status>>,
     /// The server label of each container, when it has one.
     labels: BTreeMap<String, Option<String>>,
+    /// The agent label of each container.
+    agents: BTreeMap<String, String>,
     /// Containers made so far, started or placed. Names the next one.
     made: usize,
     pull: Step,
@@ -124,6 +128,7 @@ impl FakeContainers {
                 started: Vec::new(),
                 containers: BTreeMap::new(),
                 labels: BTreeMap::new(),
+                agents: BTreeMap::new(),
                 made: 0,
                 pull: Step::new(),
                 start: Step::new(),
@@ -183,18 +188,23 @@ impl FakeContainers {
         self.lock().failed_lists = count;
     }
 
-    /// A running container that was there before the agent started, with this server label.
-    /// Returns its ID.
+    /// A running container of `agent-1` that was there before the agent started,
+    /// with this server label. Returns its ID.
     pub fn place(&self, server_label: Option<&str>) -> String {
+        self.place_for("agent-1", server_label)
+    }
+
+    /// `place`, with the agent label `agent_id`.
+    pub fn place_for(&self, agent_id: &str, server_label: Option<&str>) -> String {
         let mut state = self.lock();
         let id = format!("c{}", state.made + 1);
-        state.make(id, server_label.map(Into::into))
+        state.make(id, agent_id, server_label.map(Into::into))
     }
 
     /// `place`, under the container ID `container_id`.
     pub fn place_as(&self, container_id: &str, server_label: Option<&str>) {
         self.lock()
-            .make(container_id.into(), server_label.map(Into::into));
+            .make(container_id.into(), "agent-1", server_label.map(Into::into));
     }
 
     /// Every later call of the method `name`, such as `"start"`, panics.
@@ -243,12 +253,13 @@ impl FakeContainers {
 }
 
 impl ContainersState {
-    /// A new running container with the ID `id`. Returns the ID.
-    fn make(&mut self, id: String, server_label: Option<String>) -> String {
+    /// A new running container with the ID `id` and these labels. Returns the ID.
+    fn make(&mut self, id: String, agent_id: &str, server_label: Option<String>) -> String {
         self.made += 1;
         self.containers
             .insert(id.clone(), watch::channel(Status::Running).0);
         self.labels.insert(id.clone(), server_label);
+        self.agents.insert(id.clone(), agent_id.into());
         id
     }
 }
@@ -264,13 +275,15 @@ impl Containers for FakeContainers {
         self.maybe_panic("start");
         self.step(|s| &s.start).await?;
         let mut state = self.lock();
-        let label = spec
-            .labels
-            .iter()
-            .find(|(key, _)| key == LABEL_SERVER)
-            .map(|(_, value)| value.clone());
+        let label = |name: &str| {
+            spec.labels
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
         let id = format!("c{}", state.made + 1);
-        let id = state.make(id, label);
+        let agent = label(LABEL_AGENT).unwrap_or_default();
+        let id = state.make(id, &agent, label(LABEL_SERVER));
         state.started.push(Started {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -349,7 +362,7 @@ impl Containers for FakeContainers {
         Ok(())
     }
 
-    async fn list(&self, _agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
+    async fn list(&self, agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
         let mut state = self.lock();
         state.calls.push(Call::List);
         if state.failed_lists > 0 {
@@ -360,7 +373,10 @@ impl Containers for FakeContainers {
         Ok(state
             .containers
             .iter()
-            .filter(|(_, status)| *status.borrow() != Status::Gone)
+            .filter(|(id, status)| {
+                *status.borrow() != Status::Gone
+                    && state.agents.get(*id).map(String::as_str) == Some(agent_id)
+            })
             .map(|(id, status)| Labelled {
                 container_id: id.clone(),
                 server_id: state.labels.get(id).cloned().flatten(),

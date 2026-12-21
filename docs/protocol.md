@@ -226,6 +226,7 @@ A stop in `starting` or `ready` goes through `stopping`, and a `ready` server ca
 `crashed` has no `reason`.
 It carries a `message` in two cases.
 One is that the agent failed while it ran the server.
+The agent kills the server's container before it reports that end.
 The other is that the game definition is gone after an agent restart and the container no longer runs, with the message `the game is not installed`.
 `exit_code` is missing when the container was already gone, so Docker had no code to give.
 After an agent restart, a `ready` server whose container is gone is `crashed` with none of these members.

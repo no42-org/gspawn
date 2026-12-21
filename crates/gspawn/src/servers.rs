@@ -481,8 +481,9 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     }
 
     /// Ends a server whose task panicked: `failed` with `start_failed` before it was ready,
-    /// `crashed` after. The container is left alone, because what it does is not known.
-    fn end_abandoned(&self, server_id: &str) {
+    /// `crashed` after. Its container is killed first, because nothing watches it any more
+    /// and a `stop` of an ended server does nothing. Returns once the container has exited.
+    async fn end_abandoned(&self, server_id: &str) {
         let Some(mut record) = self.lock().get(server_id).map(|e| e.record.clone()) else {
             return;
         };
@@ -490,6 +491,9 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             return;
         }
         tracing::error!(%server_id, "the server's task failed, so the server is ended");
+        let container = container_of(&record);
+        let mut exit = pin!(exit_code(&self.containers, &container, server_id));
+        kill(&self.containers, &container, server_id, &mut exit).await;
         let message = "the agent failed while it ran the server";
         End::lost(&record.summary.state, message).write_into(&mut record.summary);
         self.forget_password(&mut record);
@@ -576,13 +580,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                     .as_ref()
                     .is_some_and(|r| !r.container_removed)
             })
-            .map(|(server_id, entry)| {
-                // Docker may have started a container that the record does not name.
-                // It answers to the name as it does to the ID.
-                let container = entry.record.container_id.clone();
-                let container = container.unwrap_or_else(|| container_name(server_id));
-                (server_id.clone(), container)
-            })
+            .map(|(server_id, entry)| (server_id.clone(), container_of(&entry.record)))
             .collect();
         for (server_id, container) in unchecked {
             let removed = self.containers.remove(&container).await;
@@ -731,7 +729,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         let task = task(self);
         tokio::spawn(async move {
             if AssertUnwindSafe(task).catch_unwind().await.is_err() {
-                shared.end_abandoned(&server_id);
+                shared.end_abandoned(&server_id).await;
             }
             drop(watching);
         });
@@ -1112,6 +1110,14 @@ fn udp_port_free(port: u16) -> bool {
 /// The name of the container the agent starts for a server.
 fn container_name(server_id: &str) -> String {
     format!("gspawn-{server_id}")
+}
+
+/// What Docker knows the server's container as: the ID the record names, else the name.
+/// Docker may have started a container that the record does not name yet, and it answers
+/// to the name as it does to the ID.
+fn container_of(record: &Record) -> String {
+    let named = record.container_id.clone();
+    named.unwrap_or_else(|| container_name(&record.summary.server_id))
 }
 
 /// `s-` and 12 random characters from `a-z0-9`, so the ID is safe in a file name.
@@ -1823,8 +1829,22 @@ mod tests {
         assert!(crashed.message.is_some());
         rig.servers.stop(&server_id).await.unwrap();
         assert!(rig.quiet(), "one terminal event");
-        // The container is left alone: its state is not known.
+        // The exited container is not removed here. The sweep does that.
         assert!(rig.calls(is_remove).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_while_its_container_runs_has_the_container_killed() {
+        let mut rig = Rig::new().await;
+        rig.consoles.panic_next();
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+        // A stop of the ended server has nothing left to stop.
+        rig.servers.stop(&server_id).await.unwrap();
+        assert!(rig.quiet(), "one terminal event");
     }
 
     #[tokio::test(start_paused = true)]

@@ -407,6 +407,7 @@ struct ConsolesState {
     opened: Vec<(u16, String)>,
     commands: Vec<String>,
     failures_left: usize,
+    panics_next: bool,
     scripted: HashMap<String, VecDeque<Result<String, gcon::Error>>>,
     status: Result<ServerStatus, gcon::Error>,
 }
@@ -425,6 +426,7 @@ impl FakeConsoles {
                 opened: Vec::new(),
                 commands: Vec::new(),
                 failures_left: 0,
+                panics_next: false,
                 scripted: HashMap::new(),
                 status: Err(gcon::Error::Timeout),
             })),
@@ -438,6 +440,11 @@ impl FakeConsoles {
     /// The next `count` commands, whatever they are, time out.
     pub fn fail_next(&self, count: usize) {
         self.lock().failures_left = count;
+    }
+
+    /// The next command, whatever it is, panics.
+    pub fn panic_next(&self) {
+        self.lock().panics_next = true;
     }
 
     /// The next time `command` is sent, it answers with `result`.
@@ -473,6 +480,10 @@ impl Consoles for FakeConsoles {
 
 impl Console for FakeConsoles {
     async fn command(&self, command: &str) -> Result<String, gcon::Error> {
+        // Holds no lock while it panics.
+        if std::mem::take(&mut self.lock().panics_next) {
+            panic!("the fake console panics");
+        }
         let mut state = self.lock();
         state.commands.push(command.into());
         if state.failures_left > 0 {

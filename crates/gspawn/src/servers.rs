@@ -80,6 +80,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// its record is left as it is. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
     /// evidence. Its task asks Docker again until it gets an answer.
+    /// A server that carries on is saved with the current address.
     pub async fn open(
         options: ServersOptions,
         games: Games,
@@ -143,11 +144,17 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     (record, None, watch::channel(false).0)
                 }
                 Plan::Live {
-                    record,
+                    mut record,
                     found,
                     game,
                     port,
                 } => {
+                    // `--advertise-addr` may have changed. That is no state change, so no event.
+                    let address = Some(shared.options.address.clone());
+                    if record.summary.address != address {
+                        record.summary.address = address;
+                        save(&record);
+                    }
                     let console = shared.consoles.open(game.console, port, &record.password);
                     let console = Arc::new(console);
                     let (stop, stop_asked) = watch::channel(false);
@@ -2233,6 +2240,19 @@ mod tests {
         rig.containers.exit(&container, 139);
         assert_eq!(rig.next().await.exit_code, Some(139));
         settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_found_at_start_gets_the_current_address() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let mut record = stored(ServerState::Ready, Some(&container));
+        record.summary.address = Some("198.51.100.7".into());
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list[0].address.as_deref(), Some("192.0.2.10"));
+        assert_eq!(rig.record(STORED_ID).summary, list[0]);
+        assert!(rig.quiet());
     }
 
     #[tokio::test(start_paused = true)]

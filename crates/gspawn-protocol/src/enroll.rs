@@ -21,8 +21,10 @@ pub struct EnrollRequest {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnrollResponse {
     /// The agent's ID from now on. The agent sends it in every hello.
+    /// Not empty, and without whitespace or control characters.
     pub agent_id: String,
     /// The secret the agent presents as `Authorization: Bearer <credential>` on every connection.
+    /// Not empty, and visible ASCII only.
     pub credential: String,
 }
 

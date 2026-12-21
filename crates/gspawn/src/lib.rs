@@ -10,5 +10,6 @@ pub mod config;
 pub mod enroll;
 pub mod host;
 pub mod link;
+mod printable;
 pub mod tls;
 pub mod up;

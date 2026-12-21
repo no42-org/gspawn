@@ -100,11 +100,11 @@
       "description": "The broker's answer to an accepted enrollment, with status 200. Debug redacts `credential`.",
       "properties": {
         "agent_id": {
-          "description": "The agent's ID from now on. The agent sends it in every hello.",
+          "description": "The agent's ID from now on. The agent sends it in every hello.\nNot empty, and without whitespace or control characters.",
           "type": "string"
         },
         "credential": {
-          "description": "The secret the agent presents as `Authorization: Bearer <credential>` on every connection.",
+          "description": "The secret the agent presents as `Authorization: Bearer <credential>` on every connection.\nNot empty, and visible ASCII only.",
           "type": "string"
         }
       },

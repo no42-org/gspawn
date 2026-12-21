@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 
 use crate::config::AgentConfig;
+use crate::printable::printable;
 use crate::tls::Trust;
 
 /// How often the agent pings the broker.
@@ -256,7 +257,11 @@ async fn send(socket: &mut Socket, message: &AgentMessage) -> Result<(), String>
 
 fn describe_close(frame: Option<CloseFrame>) -> String {
     match frame {
-        Some(f) => format!("closed by the broker: {} {}", u16::from(f.code), f.reason),
+        Some(f) => format!(
+            "closed by the broker: {} {}",
+            u16::from(f.code),
+            printable(&f.reason)
+        ),
         None => "closed by the broker".into(),
     }
 }
@@ -340,6 +345,16 @@ mod tests {
             .unwrap();
         assert!(ended.welcomed, "{}", ended.reason);
         assert!(ended.reason.contains("no frame"), "{}", ended.reason);
+    }
+
+    #[test]
+    fn a_close_reason_is_shown_without_control_characters() {
+        let shown = describe_close(Some(CloseFrame {
+            code: 4001.into(),
+            reason: "un\u{1b}[2Jauthorized\n".into(),
+        }));
+        assert!(shown.contains("4001 un"), "{shown}");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
     }
 
     #[tokio::test]

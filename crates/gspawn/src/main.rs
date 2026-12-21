@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use gspawn::agent::{Agent, max_servers};
-use gspawn::config::AgentConfig;
+use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
 use gspawn::games::Games;
@@ -124,6 +124,32 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The address players use to reach this box: `advertise_addr` when given, else the local
+/// address of the route to the broker.
+/// Waits until that route is known, because a box may start before its network is up.
+async fn advertise_address(advertise_addr: Option<String>, broker: &BrokerUrl) -> String {
+    if let Some(address) = advertise_addr {
+        return address;
+    }
+    let mut attempt = 0;
+    loop {
+        let url = broker.clone();
+        // The lookup resolves the broker's host with a blocking DNS query.
+        let found = tokio::task::spawn_blocking(move || url.local_address()).await;
+        match found.expect("the address lookup does not panic") {
+            Ok(address) => return address.to_string(),
+            Err(e) => {
+                let delay = link::backoff_delay(attempt, rand::random_range(0.0..=1.0));
+                tracing::error!(error = %e, ?delay,
+                    "cannot find the address to advertise, trying again. \
+                     Use --advertise-addr to set it");
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
 fn fail(status: u8, error: impl std::fmt::Display) -> ExitCode {
     eprintln!("gspawn: {error}");
     ExitCode::from(status)
@@ -139,21 +165,18 @@ async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Installed first, so a SIGTERM that arrives while the agent starts up is kept. It ends
     // the agent with status 0 once start-up is done, and does not cut start-up short.
+    // The wait for the advertise address is the exception. It may never end, so a signal
+    // ends it.
     let mut sigterm = signal(SignalKind::terminate())?;
     let trust = Trust::new(config.ca_cert.as_deref())?;
     let store = Store::open(state_dir).map_err(|e| {
         let dir = state_dir.display();
         format!("cannot create the state directory {dir}: {e}")
     })?;
-    let address = match advertise_addr {
-        Some(address) => address,
-        None => config
-            .broker
-            .local_address()
-            .map_err(|e| {
-                format!("cannot find the address to advertise, use --advertise-addr: {e}")
-            })?
-            .to_string(),
+    let address = tokio::select! {
+        address = advertise_address(advertise_addr, &config.broker) => address,
+        _ = tokio::signal::ctrl_c() => return Ok(()),
+        _ = sigterm.recv() => return Ok(()),
     };
     let host = HostFacts::detect();
     let options = ServersOptions {

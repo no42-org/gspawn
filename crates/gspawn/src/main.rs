@@ -170,11 +170,14 @@ async fn run(
     advertise_addr: Option<String>,
     keep_ended: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Installed first, so a SIGTERM that arrives while the agent starts up is kept. It ends
-    // the agent with status 0 once start-up is done, and does not cut start-up short.
+    // Installed first, so a SIGTERM or Ctrl-C that arrives while the agent starts up is kept.
+    // It ends the agent with status 0 once start-up is done, and does not cut start-up short.
     // The wait for the advertise address is the exception. It may never end, so a signal
     // ends it.
+    // Both listeners live for the whole run. A listener made later misses a signal that
+    // arrived before it, and the default action of that signal is gone by then.
     let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
     let trust = Trust::new(config.ca_cert.as_deref())?;
     let store = Store::open(state_dir).map_err(|e| {
         let dir = state_dir.display();
@@ -182,7 +185,7 @@ async fn run(
     })?;
     let address = tokio::select! {
         address = advertise_address(advertise_addr, &config.broker) => address,
-        _ = tokio::signal::ctrl_c() => return Ok(()),
+        _ = sigint.recv() => return Ok(()),
         _ = sigterm.recv() => return Ok(()),
     };
     let host = HostFacts::detect();
@@ -197,7 +200,7 @@ async fn run(
     let agent = Arc::new(Agent::new(&config, host, servers));
     tokio::select! {
         never = link::run(&config, &trust, agent) => match never {},
-        _ = tokio::signal::ctrl_c() => {}
+        _ = sigint.recv() => {}
         _ = sigterm.recv() => {}
     }
     Ok(())

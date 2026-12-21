@@ -11,10 +11,12 @@
 
 use super::{End, ended};
 use crate::containers::Labelled;
+use crate::games::{GameDefinition, Games};
 use crate::printable::printable;
 use crate::store::Record;
 use gspawn_protocol::{EndReason, ServerState, ServerSummary};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Where the task of a server found at start enters the lifecycle, with the server's container.
 pub(super) enum Found {
@@ -34,20 +36,29 @@ pub(super) enum Plan {
         changed: bool,
         remove: Option<String>,
     },
-    /// A server that carries on in a task from `found`. `None` when Docker could not list its
-    /// containers and the record names none: the task lists again, then decides.
+    /// A server of the installed `game` that carries on in a task from `found`. `None` when
+    /// Docker could not list its containers and the record names none: the task lists again,
+    /// then decides.
     Live {
         record: Record,
         found: Option<Found>,
+        game: Arc<GameDefinition>,
+        port: u16,
     },
-    /// A running container without a readable record. The record is a stand-in, never saved.
-    Unmanaged(Record),
+    /// A running container that no live server can manage. `record` is a stand-in, never saved.
+    /// `kept` is the saved record of a server whose game definition is missing. It stays on
+    /// disk as it is, so a corrected definition and a restart bring the server back.
+    Unmanaged {
+        record: Record,
+        kept: Option<Box<Record>>,
+    },
 }
 
-/// Plans every server against Docker's containers. `listing` is `None` when Docker could not
-/// list them. Then the container a record names stands in for the listing, ended servers are
-/// left as they are, and no container is listed as unmanaged.
-pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Plan> {
+/// Plans every server against Docker's containers and the installed `games`. `listing` is
+/// `None` when Docker could not list them. Then the container a record names stands in for
+/// the listing, ended servers are left as they are, and no container without a live record is
+/// listed as unmanaged.
+pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &Games) -> Vec<Plan> {
     let mut plans = Vec::new();
     let mut taken = BTreeSet::new();
     let mut claimed = BTreeSet::new();
@@ -72,39 +83,59 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             });
             continue;
         }
-        let container = match listing {
-            Some(listing) => container_of(&record, listing).map(|c| c.container_id.clone()),
-            None => record.container_id.clone(),
+        // `may_run`: Docker lists the container as running, or cannot list at all.
+        let (container, may_run) = match listing {
+            Some(listing) => match container_of(&record, listing) {
+                Some(c) => (Some(c.container_id.clone()), c.running),
+                None => (None, false),
+            },
+            None => (record.container_id.clone(), record.container_id.is_some()),
         };
         claimed.extend(container.clone());
-        // A server that may hold a match is not ended on the word of a Docker that is down.
-        let unknown = listing.is_none() && container.is_none();
-        if unknown
-            && matches!(
-                record.summary.state,
-                ServerState::Starting | ServerState::Ready
-            )
-        {
-            plans.push(Plan::Live {
-                record,
-                found: None,
+        let game = games.get(&record.summary.game);
+        // A server that may hold a match is not ended for a definition that is missing, for
+        // example after a typo in it. Nor is it managed without one.
+        if let (None, Some(container)) = (&game, container.as_deref().filter(|_| may_run)) {
+            let mut stand_in = unmanaged(server_id, container);
+            stand_in.summary.label.clone_from(&record.summary.label);
+            stand_in.summary.game.clone_from(&record.summary.game);
+            plans.push(Plan::Unmanaged {
+                record: stand_in,
+                kept: Some(Box::new(record)),
             });
             continue;
         }
-        record.container_id = container.clone().or(record.container_id);
-        plans.push(match carry_on(&record, container.as_deref()) {
-            Ok(found) => Plan::Live {
-                record,
-                found: Some(found),
-            },
-            Err(end) => {
-                end.write_into(&mut record.summary);
-                Plan::Ended {
+        // A server that may hold a match is not ended on the word of a Docker that is down.
+        let unknown = listing.is_none() && container.is_none();
+        let found = if unknown
+            && matches!(
+                record.summary.state,
+                ServerState::Starting | ServerState::Ready
+            ) {
+            Ok(None)
+        } else {
+            record.container_id = container.clone().or(record.container_id);
+            carry_on(&record, container.as_deref()).map(Some)
+        };
+        // A record always has a port.
+        let end = match (found, game.zip(record.summary.port)) {
+            (Ok(found), Some((game, port))) => {
+                plans.push(Plan::Live {
                     record,
-                    changed: true,
-                    remove: container,
-                }
+                    found,
+                    game,
+                    port,
+                });
+                continue;
             }
+            (Ok(_), None) => End::lost(&record.summary.state, "the game is not installed"),
+            (Err(end), _) => end,
+        };
+        end.write_into(&mut record.summary);
+        plans.push(Plan::Ended {
+            record,
+            changed: true,
+            remove: container,
         });
     }
     for labelled in listing.unwrap_or_default() {
@@ -132,10 +163,10 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
                 "a running container has the ID of another server and is not listed");
             continue;
         }
-        plans.push(Plan::Unmanaged(unmanaged(
-            server_id,
-            &labelled.container_id,
-        )));
+        plans.push(Plan::Unmanaged {
+            record: unmanaged(server_id, &labelled.container_id),
+            kept: None,
+        });
     }
     plans
 }

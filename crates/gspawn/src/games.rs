@@ -10,10 +10,11 @@ use gspawn_protocol::GameInfo;
 use serde::Deserialize;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// The games installed on this box.
 pub struct Games {
-    by_name: Vec<GameDefinition>,
+    by_name: Vec<Arc<GameDefinition>>,
 }
 
 impl Games {
@@ -35,7 +36,7 @@ impl Games {
         };
         files.sort();
 
-        let mut by_name: Vec<GameDefinition> = Vec::new();
+        let mut by_name: Vec<Arc<GameDefinition>> = Vec::new();
         for path in files {
             let file = printable(&path.file_name().unwrap_or_default().to_string_lossy());
             // The reasons are fixed text. A definition could one day hold a secret,
@@ -48,7 +49,7 @@ impl Games {
                 Ok(g) if by_name.iter().any(|k| k.name == g.name) => {
                     tracing::warn!(%file, "skipping game definition: the name is already taken");
                 }
-                Ok(g) => by_name.push(g),
+                Ok(g) => by_name.push(Arc::new(g)),
                 Err(reason) => tracing::warn!(%file, reason, "skipping game definition"),
             }
         }
@@ -56,8 +57,8 @@ impl Games {
         Games { by_name }
     }
 
-    pub fn get(&self, name: &str) -> Option<&GameDefinition> {
-        self.by_name.iter().find(|g| g.name == name)
+    pub fn get(&self, name: &str) -> Option<Arc<GameDefinition>> {
+        self.by_name.iter().find(|g| g.name == name).cloned()
     }
 
     /// Name and version of each game, sorted by name, for `hello`.

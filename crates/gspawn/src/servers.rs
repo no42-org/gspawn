@@ -75,7 +75,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// Loads the records the agent saved before, ended servers included, and carries on with
     /// each server from what Docker runs now. A server that ended while the agent was away is
     /// saved as ended. A running container with this agent's label is listed as `unmanaged`
-    /// when no readable record of a live server claims it. Publishes no events: the first `attach` carries the result.
+    /// when no readable record of a live server claims it. A live server whose game definition
+    /// is missing and whose container may run is listed as `unmanaged` under its own ID, and
+    /// its record is left as it is. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
     /// evidence. Its task asks Docker again until it gets an answer.
     pub async fn open(
@@ -127,7 +129,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
             }
         };
-        for plan in reconcile::plan(records, listing.as_deref()) {
+        for plan in reconcile::plan(records, listing.as_deref(), &shared.games) {
             let (record, console, stop) = match plan {
                 Plan::Ended {
                     record,
@@ -140,38 +142,31 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     removals.extend(remove.map(|c| (record.summary.server_id.clone(), c)));
                     (record, None, watch::channel(false).0)
                 }
-                Plan::Live { mut record, found } => {
-                    let summary = &record.summary;
-                    // A record always has a port. A game can be uninstalled while the agent is away.
-                    match shared.games.get(&summary.game).zip(summary.port) {
-                        None => {
-                            End::lost(&summary.state, "the game is not installed")
-                                .write_into(&mut record.summary);
-                            save(&record);
-                            (record, None, watch::channel(false).0)
-                        }
-                        Some((game, port)) => {
-                            let console =
-                                shared.consoles.open(game.console, port, &record.password);
-                            let console = Arc::new(console);
-                            let (stop, stop_asked) = watch::channel(false);
-                            let life = Life {
-                                shared: Arc::clone(&shared),
-                                record: record.clone(),
-                                config: String::new(),
-                                console: Arc::clone(&console),
-                                stop: stop_asked,
-                            };
-                            lives.push((life, found));
-                            (record, Some(console), stop)
-                        }
-                    }
+                Plan::Live {
+                    record,
+                    found,
+                    game,
+                    port,
+                } => {
+                    let console = shared.consoles.open(game.console, port, &record.password);
+                    let console = Arc::new(console);
+                    let (stop, stop_asked) = watch::channel(false);
+                    let life = Life {
+                        shared: Arc::clone(&shared),
+                        record: record.clone(),
+                        game,
+                        config: String::new(),
+                        console: Arc::clone(&console),
+                        stop: stop_asked,
+                    };
+                    lives.push((life, found));
+                    (record, Some(console), stop)
                 }
-                Plan::Unmanaged(record) => {
+                Plan::Unmanaged { record, kept } => {
                     let (stop, stop_asked) = watch::channel(false);
                     let container = record.container_id.clone().unwrap_or_default();
                     let server_id = record.summary.server_id.clone();
-                    unmanaged.push((server_id, container, stop_asked));
+                    unmanaged.push((server_id, container, stop_asked, kept.map(|r| *r)));
                     (record, None, stop)
                 }
             };
@@ -192,9 +187,13 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         for (life, found) in lives {
             life.launch(|life| life.resume(found));
         }
-        for (server_id, container, stop) in unmanaged {
+        for (server_id, container, stop, kept) in unmanaged {
             let shared = Arc::clone(&shared);
-            tokio::spawn(async move { shared.watch_unmanaged(&server_id, &container, stop).await });
+            tokio::spawn(async move {
+                shared
+                    .watch_unmanaged(&server_id, &container, stop, kept)
+                    .await;
+            });
         }
         Servers { shared }
     }
@@ -291,6 +290,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             Life {
                 shared: Arc::clone(shared),
                 record,
+                game,
                 config: spawn.config,
                 console,
                 stop: stop_asked,
@@ -452,12 +452,14 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// publishes how it ended and drops the server. A stop kills the container and ends in
     /// `stopped`. An exit of its own ends in `crashed`, with the exit code and no log tail.
     /// Leaves the container and its files alone. Dropping `stop` at the end tells every
-    /// waiting `stop`.
+    /// waiting `stop`. The `kept` record of a server whose game is missing is saved with
+    /// the end, so the next start lists the server as it was last reported.
     async fn watch_unmanaged(
         &self,
         server_id: &str,
         container: &str,
         mut stop: watch::Receiver<bool>,
+        kept: Option<Record>,
     ) {
         let mut exit = pin!(exit_code(&self.containers, container, server_id));
         let exited = tokio::select! {
@@ -475,6 +477,13 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         };
         let mut table = self.lock();
         if let Some(entry) = table.remove(server_id) {
+            if let Some(mut record) = kept {
+                end.clone().write_into(&mut record.summary);
+                record.summary.exit_code = exit_code;
+                if let Err(e) = self.store.save(&record) {
+                    tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
+                }
+            }
             let mut summary = entry.record.summary;
             end.write_into(&mut summary);
             summary.exit_code = exit_code;
@@ -487,6 +496,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 struct Life<C: Containers, K: Consoles> {
     shared: Arc<Shared<C, K>>,
     record: Record,
+    game: Arc<GameDefinition>,
     /// The broker's config text. Written into the server directory when the server starts.
     config: String,
     console: Arc<K::Console>,
@@ -495,6 +505,7 @@ struct Life<C: Containers, K: Consoles> {
 }
 
 /// How a server ended.
+#[derive(Clone)]
 struct End {
     state: ServerState,
     reason: Option<EndReason>,
@@ -504,6 +515,7 @@ struct End {
 }
 
 /// How a container exited.
+#[derive(Clone)]
 struct Exit {
     code: i64,
     log_tail: Vec<String>,
@@ -604,18 +616,15 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 reconcile::carry_on(&self.record, container.as_deref())
             }
         };
-        let shared = Arc::clone(&self.shared);
-        let end = match (found, shared.games.get(&self.record.summary.game)) {
-            (Err(end), _) => end,
-            (Ok(_), None) => End::lost(&self.record.summary.state, "the game is not installed"),
-            (Ok(Found::Starting(container)), Some(game)) => {
-                self.watch(game, &container, true).await
-            }
-            (Ok(Found::Ready(container)), Some(game)) => self.watch(game, &container, false).await,
-            (Ok(Found::Stopping(container)), Some(game)) => {
+        let (shared, game) = (Arc::clone(&self.shared), Arc::clone(&self.game));
+        let end = match found {
+            Err(end) => end,
+            Ok(Found::Starting(container)) => self.watch(&game, &container, true).await,
+            Ok(Found::Ready(container)) => self.watch(&game, &container, false).await,
+            Ok(Found::Stopping(container)) => {
                 let server_id = self.record.summary.server_id.clone();
                 let mut exit = pin!(exit_code(&shared.containers, &container, &server_id));
-                self.stop_container(game, &container, &mut exit, false)
+                self.stop_container(&game, &container, &mut exit, false)
                     .await
             }
         };
@@ -647,11 +656,8 @@ impl<C: Containers, K: Consoles> Life<C, K> {
 
     /// Runs a new server from `fetching` to its end.
     async fn run(mut self) {
-        let shared = Arc::clone(&self.shared);
-        let end = match shared.games.get(&self.record.summary.game) {
-            Some(game) => self.start(game).await,
-            None => End::failed(EndReason::StartFailed, "the game is not installed", None),
-        };
+        let game = Arc::clone(&self.game);
+        let end = self.start(&game).await;
         self.end(end).await;
     }
 
@@ -2379,5 +2385,112 @@ mod tests {
         let mut rig = Rig::new().await;
         rig.containers.place_as("", Some("../x"));
         assert!(rig.reopen().await.is_empty());
+    }
+
+    impl Rig {
+        /// Removes the game definition, as an operator with a typo in it would.
+        fn uninstall(&self) {
+            std::fs::remove_file(self.root.path().join("games").join("arena.toml")).unwrap();
+        }
+
+        fn install(&self) {
+            std::fs::write(self.root.path().join("games").join("arena.toml"), GAME).unwrap();
+        }
+    }
+
+    /// What the agent lists for the stored server while its game definition is missing.
+    fn orphaned(container_id: &str) -> ServerSummary {
+        let mut summary = unmanaged(STORED_ID, container_id);
+        summary.label = "match-7".into();
+        summary.game = "arena".into();
+        summary
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_server_whose_game_is_missing_is_listed_as_unmanaged_under_its_own_id() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&container));
+        rig.save(&record);
+        rig.uninstall();
+        let list = rig.reopen().await;
+        assert_eq!(list, [orphaned(&container)]);
+        assert!(rig.record(STORED_ID) == record, "the record is untouched");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(rig.quiet());
+        assert!(
+            rig.calls(|c| matches!(c, Call::Kill(_) | Call::Remove(_)))
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_game_definition_brings_the_server_back() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&container));
+        rig.save(&record);
+        rig.uninstall();
+        rig.reopen().await;
+        rig.install();
+        let list = rig.reopen().await;
+        assert_eq!(list, std::slice::from_ref(&record.summary));
+        rig.containers.exit(&container, 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, Some(139));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_game_is_missing_is_kept_while_docker_cannot_list() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&container));
+        rig.save(&record);
+        rig.uninstall();
+        rig.containers.fail_lists(usize::MAX);
+        let list = rig.reopen().await;
+        assert_eq!(list, [orphaned(&container)]);
+        assert!(rig.record(STORED_ID) == record, "the record is untouched");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_server_whose_game_is_missing_saves_it_as_stopped() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        rig.uninstall();
+        rig.reopen().await;
+        rig.servers.stop(STORED_ID).await.unwrap();
+        let mut expected = orphaned(&container);
+        expected.state = ServerState::Stopped;
+        expected.reason = Some(EndReason::Requested);
+        assert_eq!(rig.next().await, expected);
+        assert!(rig.servers.attach().0.is_empty());
+        let saved = rig.record(STORED_ID).summary;
+        assert_eq!(saved.state, ServerState::Stopped);
+        assert_eq!(saved.reason, Some(EndReason::Requested));
+        // The next start finds an ended server and its exited container.
+        let list = rig.reopen().await;
+        assert_eq!(list, [saved]);
+        assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_game_is_missing_and_whose_container_exited_is_crashed() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.containers.exit(&container, 1);
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        rig.uninstall();
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Crashed);
+        assert_eq!(
+            list[0].message.as_deref(),
+            Some("the game is not installed")
+        );
+        assert_eq!(rig.record(STORED_ID).summary, list[0]);
+        assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+        assert!(rig.quiet());
     }
 }

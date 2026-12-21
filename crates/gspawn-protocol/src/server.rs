@@ -40,4 +40,19 @@ pub enum ServerState {
     Failed,
     /// A container with this agent's label that the agent cannot manage.
     Unmanaged,
+    /// A state this version of the protocol does not know. Never sent.
+    /// A receiver reads any value a newer peer adds as this one.
+    #[serde(other)]
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_from_a_newer_version_reads_as_unknown() {
+        let state: ServerState = serde_json::from_str("\"hibernating\"").unwrap();
+        assert_eq!(state, ServerState::Unknown);
+    }
 }

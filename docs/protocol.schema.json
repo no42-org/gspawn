@@ -126,6 +126,11 @@
           "const": "internal",
           "description": "The agent failed while handling a request it understood.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A code this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
+          "type": "string"
         }
       ]
     },
@@ -338,6 +343,11 @@
         {
           "const": "unmanaged",
           "description": "A container with this agent's label that the agent cannot manage.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A state this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
           "type": "string"
         }
       ]

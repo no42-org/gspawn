@@ -91,6 +91,10 @@ pub enum ErrorCode {
     UnknownRequest,
     /// The agent failed while handling a request it understood.
     Internal,
+    /// A code this version of the protocol does not know. Never sent.
+    /// A receiver reads any value a newer peer adds as this one.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]
@@ -103,6 +107,25 @@ mod tests {
     fn assert_wire(msg: AgentMessage, wire: Value) {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
         assert_eq!(serde_json::from_value::<AgentMessage>(wire).unwrap(), msg);
+    }
+
+    #[test]
+    fn an_error_code_from_a_newer_version_reads_as_unknown() {
+        let msg: AgentMessage = serde_json::from_value(json!({
+            "type": "reply", "id": 7,
+            "error": {"code": "out_of_disk", "message": "no space left"}
+        }))
+        .unwrap();
+        let AgentMessage::Reply(reply) = msg else {
+            panic!("not a reply")
+        };
+        assert_eq!(
+            reply.outcome,
+            Outcome::Error(ProtocolError {
+                code: ErrorCode::Unknown,
+                message: "no space left".into()
+            })
+        );
     }
 
     #[test]

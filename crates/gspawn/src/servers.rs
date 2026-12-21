@@ -57,6 +57,8 @@ const PROBE_EVERY: Duration = Duration::from_secs(1);
 const WAIT_RETRY: Duration = Duration::from_secs(5);
 /// Events a slow receiver may fall behind before it misses some.
 const EVENT_BACKLOG: usize = 256;
+/// How often the agent looks for ended servers to drop.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// What the agent needs to know to run servers.
 pub struct ServersOptions {
@@ -64,6 +66,9 @@ pub struct ServersOptions {
     pub max_servers: u32,
     /// The address players use. Reported in every managed server's summary.
     pub address: String,
+    /// How long an ended server stays listed and keeps its files, counted while the
+    /// agent runs.
+    pub keep_ended: Duration,
 }
 
 /// Every game server on this box.
@@ -73,7 +78,8 @@ pub struct Servers<C: Containers, K: Consoles> {
 
 impl<C: Containers, K: Consoles> Servers<C, K> {
     /// Loads the records the agent saved before, ended servers included, and carries on with
-    /// each server from what Docker runs now. A server that ended while the agent was away is
+    /// each server from what Docker runs now. An ended server is dropped, with its files, once
+    /// it has been ended for `keep_ended` while this agent ran and its container is removed. A server that ended while the agent was away is
     /// saved as ended. A running container with this agent's label is listed as `unmanaged`
     /// when no readable record of a live server claims it. A live server whose game definition
     /// is missing and whose container may run is listed as `unmanaged` under its own ID, and
@@ -184,6 +190,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 }
             };
             let entry = Entry {
+                // Not saved, so a restart starts the retention time over.
+                retention: ended(&record.summary.state).then(Retention::start),
                 record,
                 console,
                 stop,
@@ -208,6 +216,17 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     .await;
             });
         }
+        let sweeper = Arc::downgrade(&shared);
+        tokio::spawn(async move {
+            loop {
+                sleep(SWEEP_EVERY).await;
+                // The agent is gone once nothing else holds the servers.
+                let Some(shared) = sweeper.upgrade() else {
+                    return;
+                };
+                shared.sweep().await;
+            }
+        });
         Servers { shared }
     }
 
@@ -297,6 +316,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     record: record.clone(),
                     console: Some(Arc::clone(&console)),
                     stop,
+                    retention: None,
                 },
             );
             shared.publish(&record.summary);
@@ -391,6 +411,25 @@ struct Entry<T> {
     console: Option<Arc<T>>,
     /// Sending true asks the server's task to stop.
     stop: watch::Sender<bool>,
+    /// `None` while the server has not ended.
+    retention: Option<Retention>,
+}
+
+/// How far an ended server is from being dropped.
+struct Retention {
+    /// Since when the retention time counts.
+    since: Instant,
+    /// False until Docker has removed the server's container, or the server has none.
+    container_removed: bool,
+}
+
+impl Retention {
+    fn start() -> Retention {
+        Retention {
+            since: Instant::now(),
+            container_removed: false,
+        }
+    }
 }
 
 impl<C: Containers, K: Consoles> Shared<C, K> {
@@ -416,6 +455,9 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         if let Some(entry) = table.get_mut(&summary.server_id) {
             let changed = entry.record.summary != *summary;
             entry.record = record.clone();
+            if ended(&summary.state) {
+                entry.retention.get_or_insert_with(Retention::start);
+            }
             if changed {
                 self.publish(summary);
             }
@@ -477,8 +519,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// publishes how it ended and drops the server. A stop kills the container and ends in
     /// `stopped`. An exit of its own ends in `crashed`, with the exit code and no log tail.
     /// Leaves the container and its files alone. Dropping `stop` at the end tells every
-    /// waiting `stop`. The `kept` record of a server whose game is missing is saved with
-    /// the end, so the next start lists the server as it was last reported.
+    /// waiting `stop`. A server whose game is missing has a `kept` record. It is not
+    /// dropped: it ends as the server that record describes, and stays listed as ended.
     async fn watch_unmanaged(
         &self,
         server_id: &str,
@@ -500,20 +542,79 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 (End::stopped(), None)
             }
         };
-        let mut table = self.lock();
-        if let Some(entry) = table.remove(server_id) {
-            if let Some(mut record) = kept {
-                end.clone().write_into(&mut record.summary);
-                record.summary.exit_code = exit_code;
-                self.forget_password(&mut record);
-                if let Err(e) = self.store.save(&record) {
-                    tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
-                }
-            }
+        if let Some(mut record) = kept {
+            end.write_into(&mut record.summary);
+            record.summary.exit_code = exit_code;
+            self.forget_password(&mut record);
+            // `commit` logs a failed save, and an end is published all the same.
+            let _ = self.commit(&record);
+        } else if let Some(entry) = self.lock().remove(server_id) {
             let mut summary = entry.record.summary;
             end.write_into(&mut summary);
             summary.exit_code = exit_code;
             self.publish(&summary);
+        }
+    }
+
+    /// Drops every ended server whose retention time has passed: its files and its place
+    /// in the table. Sends no event.
+    /// The retention time of a server counts from its end, and starts over as long as
+    /// Docker does not remove its container. Docker refuses that for a running container,
+    /// which may still use the server's directory.
+    async fn sweep(&self) {
+        let unchecked: Vec<(String, Option<String>)> = self
+            .lock()
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .retention
+                    .as_ref()
+                    .is_some_and(|r| !r.container_removed)
+            })
+            .map(|(server_id, entry)| (server_id.clone(), entry.record.container_id.clone()))
+            .collect();
+        for (server_id, container) in unchecked {
+            let removed = match &container {
+                Some(container) => self.containers.remove(container).await,
+                None => Ok(()),
+            };
+            if let Err(e) = &removed {
+                tracing::debug!(%server_id, error = %e, "the container of an ended server stays");
+            }
+            if let Some(retention) = self
+                .lock()
+                .get_mut(&server_id)
+                .and_then(|e| e.retention.as_mut())
+            {
+                match removed {
+                    Ok(()) => retention.container_removed = true,
+                    Err(_) => retention.since = Instant::now(),
+                }
+            }
+        }
+        let keep = self.options.keep_ended;
+        let due: Vec<String> = self
+            .lock()
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .retention
+                    .as_ref()
+                    .is_some_and(|r| r.container_removed && r.since.elapsed() >= keep)
+            })
+            .map(|(server_id, _)| server_id.clone())
+            .collect();
+        for server_id in due {
+            // The entry goes last. Files that cannot be removed are tried again next time.
+            match self.store.remove(&server_id) {
+                Ok(()) => {
+                    self.lock().remove(&server_id);
+                    tracing::info!(%server_id, "dropped an ended server");
+                }
+                Err(e) => {
+                    tracing::warn!(%server_id, error = %e.kind(), "cannot remove the files of an ended server");
+                }
+            }
         }
     }
 }
@@ -1065,6 +1166,9 @@ mod tests {
     use tokio::sync::broadcast::error::TryRecvError;
     use tokio::time::Instant;
 
+    const KEEP: Duration = Duration::from_secs(4 * 60 * 60);
+    /// Long enough after an end for the sweep to have dropped the server.
+    const PAST_KEEP: Duration = Duration::from_secs(4 * 60 * 60 + 2 * 60);
     const CONFIG: &str = "seta sv_hostname \"Final\"\n";
 
     type TestServers = Servers<FakeContainers, FakeConsoles>;
@@ -1184,6 +1288,7 @@ mod tests {
             agent_id: "agent-1".into(),
             max_servers,
             address: "192.0.2.10".into(),
+            keep_ended: KEEP,
         };
         Servers::with_port_check(
             options,
@@ -2064,6 +2169,129 @@ mod tests {
         assert_eq!(rig.record(STORED_ID).password, STORED_PASSWORD);
     }
 
+    /// The record and the directory of `server_id` in the state directory.
+    fn files(rig: &Rig, server_id: &str) -> (PathBuf, PathBuf) {
+        (
+            rig.root.path().join(format!("meta/{server_id}.json")),
+            rig.root.path().join(format!("servers/{server_id}")),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_is_dropped_after_the_retention_time() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.servers.stop(&server_id).await.unwrap();
+        let (record, dir) = files(&rig, &server_id);
+        tokio::time::sleep(KEEP - SWEEP_EVERY).await;
+        assert_eq!(rig.servers.attach().0.len(), 1);
+        assert!(record.exists() && dir.exists());
+        tokio::time::sleep(3 * SWEEP_EVERY).await;
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(!record.exists() && !dir.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_server_is_unknown_and_its_key_is_free() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.servers.stop(&server_id).await.unwrap();
+        tokio::time::sleep(PAST_KEEP).await;
+        let stop = rig.servers.stop(&server_id).await;
+        assert_eq!(error_code(stop), ErrorCode::UnknownServer);
+        let again = rig.servers.spawn(request("k1")).await.unwrap();
+        assert_ne!(again, server_id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_server_sends_no_event() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.servers.stop(&server_id).await.unwrap();
+        rig.until(ServerState::Stopped).await;
+        tokio::time::sleep(PAST_KEEP).await;
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_server_is_never_dropped() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        tokio::time::sleep(3 * KEEP).await;
+        assert_eq!(rig.servers.attach().0[0].state, ServerState::Ready);
+        assert!(files(&rig, &server_id).1.exists());
+        let secret = rig.root.path().join(format!("secrets/{server_id}.cfg"));
+        assert!(secret.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_starts_the_retention_time_over() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.servers.stop(&server_id).await.unwrap();
+        tokio::time::sleep(KEEP - SWEEP_EVERY).await;
+        assert_eq!(rig.reopen().await.len(), 1);
+        tokio::time::sleep(KEEP - SWEEP_EVERY).await;
+        assert_eq!(rig.servers.attach().0.len(), 1);
+        tokio::time::sleep(3 * SWEEP_EVERY).await;
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(!files(&rig, &server_id).0.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_is_kept_while_its_container_runs_and_for_the_full_time_after() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Crashed, Some(&container)));
+        let (record, dir) = files(&rig, STORED_ID);
+        std::fs::create_dir(&dir).unwrap();
+        // The ended server and its running container, listed as unmanaged.
+        assert_eq!(rig.reopen().await.len(), 2);
+        tokio::time::sleep(3 * KEEP).await;
+        assert!(record.exists() && dir.exists());
+        rig.containers.exit(&container, 0);
+        tokio::time::sleep(KEEP - 2 * SWEEP_EVERY).await;
+        assert!(record.exists() && dir.exists());
+        tokio::time::sleep(4 * SWEEP_EVERY).await;
+        assert!(!record.exists() && !dir.exists());
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(rig.calls(is_remove).contains(&Call::Remove(container)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_is_kept_while_docker_cannot_remove_its_container() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.containers.fail_removes(usize::MAX);
+        rig.servers.stop(&server_id).await.unwrap();
+        let (record, dir) = files(&rig, &server_id);
+        tokio::time::sleep(3 * KEEP).await;
+        assert!(record.exists() && dir.exists());
+        rig.containers.fail_removes(0);
+        tokio::time::sleep(KEEP - 2 * SWEEP_EVERY).await;
+        assert!(record.exists() && dir.exists());
+        tokio::time::sleep(4 * SWEEP_EVERY).await;
+        assert!(!record.exists() && !dir.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_game_is_missing_stays_listed_when_it_ends_and_is_dropped_later() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        rig.uninstall();
+        rig.reopen().await;
+        rig.servers.stop(STORED_ID).await.unwrap();
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped);
+        assert_eq!(rig.servers.attach().0, [stopped]);
+        tokio::time::sleep(PAST_KEEP).await;
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(!files(&rig, STORED_ID).0.exists());
+        assert!(rig.calls(is_remove).contains(&Call::Remove(container)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ended_servers_are_listed_after_a_restart() {
         let mut rig = Rig::new().await;
@@ -2616,14 +2844,12 @@ mod tests {
         rig.uninstall();
         rig.reopen().await;
         rig.servers.stop(STORED_ID).await.unwrap();
-        let mut expected = orphaned(&container);
-        expected.state = ServerState::Stopped;
-        expected.reason = Some(EndReason::Requested);
-        assert_eq!(rig.next().await, expected);
-        assert!(rig.servers.attach().0.is_empty());
         let saved = rig.record(STORED_ID).summary;
         assert_eq!(saved.state, ServerState::Stopped);
         assert_eq!(saved.reason, Some(EndReason::Requested));
+        assert_eq!(saved.port, Some(27960), "the server as it was spawned");
+        assert_eq!(rig.next().await, saved);
+        assert_eq!(rig.servers.attach().0, std::slice::from_ref(&saved));
         // The next start finds an ended server and its exited container.
         let list = rig.reopen().await;
         assert_eq!(list, [saved]);
@@ -2699,10 +2925,9 @@ mod tests {
         rig.save(&stored(ServerState::Ready, Some("c9")));
         rig.uninstall();
         assert_eq!(rig.reopen().await, [orphaned("c9")]);
-        let mut expected = orphaned("c9");
-        expected.state = ServerState::Crashed;
-        assert_eq!(rig.next().await, expected);
-        assert!(rig.servers.attach().0.is_empty());
-        assert_eq!(rig.record(STORED_ID).summary.state, ServerState::Crashed);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(rig.record(STORED_ID).summary, crashed);
+        assert_eq!(rig.servers.attach().0, [crashed]);
     }
 }

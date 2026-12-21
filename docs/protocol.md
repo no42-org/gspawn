@@ -246,10 +246,21 @@ After that it kills the container and the server fails with `start_timeout`.
 | `exited_before_ready` | `failed` | The container exited before the server was ready. |
 | `agent_restarted` | `failed` | The agent restarted while the server was `fetching`, or `starting` with no container yet, and cannot resume it. |
 
-An ended server stays in the list until the operator clears the agent's state directory.
+An ended server stays in the list for the retention time.
+The retention time is 4 hours by default, and `--keep-ended-hours` on `gspawn run` sets it.
+Then the agent drops the server: it removes the record and the server directory, and the server leaves the list.
+The agent sends no event for that.
+A broker that is away for longer than the retention time does not learn how the server ended.
 
-To clear the state directory, stop every live server first, then stop the agent, remove the directory and start the agent again.
-A record holds the console password and the request key of its server.
+The retention time counts while the agent runs.
+It starts when the server ends, and it starts over for every ended server when the agent restarts.
+The agent asks Docker once a minute to remove the exited container of an ended server.
+While Docker does not remove it, because it still runs or Docker is down, the retention time keeps starting over.
+The server directory therefore stays while a container may use it.
+
+To clear the state directory by hand, stop every live server first, then stop the agent, remove the directory and start the agent again.
+A record holds the request key of its server, and the console password until the server ends.
+The agent deletes the password when the server ends.
 A server whose record is gone while its container runs shows up as `unmanaged`, and the agent can only stop it.
 
 ### Unmanaged servers
@@ -271,8 +282,9 @@ It may hold a running match, so the agent leaves it running.
 A server whose game definition is missing keeps its own `server_id`, `label` and `game`.
 The agent leaves its record as it is.
 Put the definition back and restart the agent, and the server is managed again.
-When such a server is stopped or its container exits, the agent also saves that end in the record.
-The next start then lists the server as it was last reported.
+When such a server is stopped or its container exits, the agent does not drop it.
+It ends as the server it was spawned as: the event and the list carry its `address` and `port` again, and no `container_id`.
+The agent saves that end in the record, and the server stays in the list like any other ended server.
 
 Any other unmanaged server has no label and no game.
 Its `server_id` is the one on the container's label when that is a valid ID that no other server uses.
@@ -280,7 +292,7 @@ Otherwise it is `s-` and the first 12 lowercase letters and digits of the contai
 A container whose derived ID is already another server's is not listed.
 A running container whose label names a server that has already ended is not that server's.
 It shows up as `unmanaged` under the derived ID, so the broker can see and stop it.
-The agent removes only the exited container of an ended server.
+The agent removes only the exited container of an ended server, and keeps that server until the container is removed.
 
 ## Requests and replies
 
@@ -361,6 +373,7 @@ The broker chooses it.
 - The same key with a different `label`, `game` or `config` is refused with `request_key_conflict`.
 - The key stays bound after an agent restart, because the agent saves it with the server.
 - A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
+- A key is free once the agent has dropped its server after the retention time. A `spawn` with it then creates a new server.
 - Two `spawn` requests with one key that arrive at the same moment create one server. Both replies name it.
 
 ### stop
@@ -390,9 +403,10 @@ A broker that waits for a `stop` reply must wait longer than these 40 seconds.
 
 `stop` on a server that has already ended succeeds and changes nothing.
 A retry after a lost reply is therefore safe.
-The exception is an `unmanaged` server.
-The agent drops it once it has stopped, so a retry answers `unknown_server`.
-Read that answer as success.
+There are two exceptions, and both answer `unknown_server`.
+An `unmanaged` server is dropped once it has stopped, unless its game definition is missing.
+Any other ended server is dropped after the retention time.
+Read `unknown_server` as success for a server that the broker has asked to stop.
 
 A `stop` that arrives when the container has just exited by itself can answer success while the event says `crashed`.
 The reply says the server has ended.
@@ -562,6 +576,7 @@ The agent keeps a record of each server on disk.
 When it restarts, it leaves the containers running, matches them to the records by the container label, and carries on.
 When no container with the agent's label carries a live record's server ID, the agent uses the container ID in the record.
 It sends no event for what it finds, so the broker learns it from the `hello` of its first connection.
+An ended server is listed again, and its retention time starts over.
 
 | Record before the restart | Docker has | The server is |
 | --- | --- | --- |
@@ -608,7 +623,8 @@ The agent asks Docker again every 5 seconds before it decides.
 A server whose stop had begun finishes that stop on the container it knows.
 It is not reported `stopped` before the container is gone.
 Ended servers stay as they are.
-No container without a live record is listed as `unmanaged`, and no exited container of an ended server is removed, until the next agent restart.
+No container without a live record is listed as `unmanaged` until the next agent restart.
+The exited container of an ended server is removed once Docker answers again.
 A live server whose game definition is missing is listed as `unmanaged` when its record names a container.
 
 ## Broker duties

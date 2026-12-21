@@ -93,6 +93,7 @@ pub async fn agent(config: &AgentConfig) -> (Agent<NoDocker, Rcon>, TempDir) {
         agent_id: config.agent_id.clone(),
         max_servers: 1,
         address: "127.0.0.1".into(),
+        keep_ended: Duration::from_secs(4 * 60 * 60),
     };
     let servers = Servers::open(
         options,

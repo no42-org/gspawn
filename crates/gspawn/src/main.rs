@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use gspawn::agent::{Agent, max_servers};
@@ -183,6 +184,7 @@ async fn run(
         agent_id: config.agent_id.clone(),
         max_servers: max_servers(&config, &host),
         address,
+        keep_ended: Duration::from_secs(4 * 60 * 60),
     };
     let games = Games::load(games_dir);
     let servers = Servers::open(options, games, store, Docker::local(), Rcon).await;

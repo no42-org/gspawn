@@ -108,6 +108,7 @@ struct ContainersState {
     start: Step,
     failed_waits: usize,
     failed_kills: usize,
+    failed_removes: usize,
     failed_lists: usize,
     /// The call, by method name, that panics.
     panics_on: Option<&'static str>,
@@ -134,6 +135,7 @@ impl FakeContainers {
                 start: Step::new(),
                 failed_waits: 0,
                 failed_kills: 0,
+                failed_removes: 0,
                 failed_lists: 0,
                 panics_on: None,
                 log: vec!["log line".into()],
@@ -181,6 +183,11 @@ impl FakeContainers {
     /// The next `count` calls of `kill` fail and leave the container running.
     pub fn fail_kills(&self, count: usize) {
         self.lock().failed_kills = count;
+    }
+
+    /// The next `count` calls of `remove` fail and leave the container in place.
+    pub fn fail_removes(&self, count: usize) {
+        self.lock().failed_removes = count;
     }
 
     /// The next `count` calls of `list` fail as if the daemon were down.
@@ -356,6 +363,15 @@ impl Containers for FakeContainers {
     async fn remove(&self, container_id: &str) -> Result<(), ContainerError> {
         let mut state = self.lock();
         state.calls.push(Call::Remove(container_id.into()));
+        if state.failed_removes > 0 {
+            state.failed_removes -= 1;
+            return Err(ContainerError::Failed("the daemon answered 500".into()));
+        }
+        let running = |c: &watch::Sender<Status>| *c.borrow() == Status::Running;
+        if state.containers.get(container_id).is_some_and(running) {
+            let message = "cannot remove a running container";
+            return Err(ContainerError::Failed(message.into()));
+        }
         if let Some(container) = state.containers.remove(container_id) {
             container.send_replace(Status::Gone);
         }

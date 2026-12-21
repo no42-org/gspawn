@@ -116,6 +116,7 @@ mod tests {
             agent_id: config.agent_id.clone(),
             max_servers: max_servers(&config, &host),
             address: "192.0.2.10".into(),
+            keep_ended: std::time::Duration::from_secs(4 * 60 * 60),
         };
         let servers = Servers::with_port_check(
             options,

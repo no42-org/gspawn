@@ -9,6 +9,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bollard.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures-util.workspace = true
 gcon.workspace = true

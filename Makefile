@@ -1,7 +1,7 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
 # SPDX-License-Identifier: MIT
 
-.PHONY: build test check msrv schema
+.PHONY: build test check msrv schema images integration integration-tests integration-linux
 
 build:
 	cargo build --workspace --all-targets
@@ -24,3 +24,26 @@ msrv:
 schema:
 	cargo run --quiet -p gspawn-protocol --example schema > docs/protocol.schema.json.tmp
 	mv docs/protocol.schema.json.tmp docs/protocol.schema.json
+
+IMAGE_OPENARENA := ghcr.io/no42-org/gspawn-openarena:1
+
+images:
+	docker build -t $(IMAGE_OPENARENA) images/openarena
+
+# Needs Docker with host networking, so Linux. See integration-linux for other hosts.
+integration: images
+	$(MAKE) integration-tests
+
+# The tests only. The images must be built.
+integration-tests:
+	cargo test -p gspawn --features integration --test integration -- --test-threads=1
+
+# Runs the same tests in a Linux container that shares the Docker daemon's network.
+# The repository has the same path inside, because the agent hands Docker host paths to mount.
+integration-linux: images
+	docker run --rm --network host \
+	  -v /var/run/docker.sock:/var/run/docker.sock \
+	  -v "$(CURDIR)":"$(CURDIR)" -w "$(CURDIR)" \
+	  -e CARGO_TARGET_DIR="$(CURDIR)/target/linux" \
+	  -e GSPAWN_TEST_STATE_ROOT="$(CURDIR)/target/integration-state" \
+	  rust:1.99.1 make integration-tests

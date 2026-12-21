@@ -19,12 +19,11 @@ const WAIT: Duration = Duration::from_secs(5);
 
 async fn tls_broker(pki: &TestPki) -> (DevBroker, BrokerUrl) {
     let broker = DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
         tls: Some(gspawn_devbroker::TlsFiles {
             cert: pki.server.cert.clone(),
             key: pki.server.key.clone(),
         }),
+        ..Default::default()
     })
     .await
     .unwrap();

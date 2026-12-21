@@ -11,13 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 async fn start() -> DevBroker {
-    DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
-        tls: None,
-    })
-    .await
-    .unwrap()
+    DevBroker::start(DevBrokerOptions::default()).await.unwrap()
 }
 
 fn http(addr: std::net::SocketAddr) -> BrokerUrl {

@@ -13,30 +13,14 @@ use gspawn::host::HostFacts;
 use gspawn::link::{self, LinkPeer};
 use gspawn::tls::Trust;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
-use gspawn_protocol::{
-    BrokerMessage, Call, ErrorCode, Outcome, PROTOCOL_VERSION, ReplyBody, Request,
-};
+use gspawn_protocol::{Call, ErrorCode, Outcome, PROTOCOL_VERSION, ReplyBody, Request};
 use tokio::sync::broadcast::Receiver;
 use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-/// A `list` request with the ID the broker picked.
-fn list(id: u64) -> BrokerMessage {
-    BrokerMessage::Request(Request {
-        id,
-        call: Call::List,
-    })
-}
-
 async fn start() -> DevBroker {
-    DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
-        tls: None,
-    })
-    .await
-    .unwrap()
+    DevBroker::start(DevBrokerOptions::default()).await.unwrap()
 }
 
 async fn enrolled(broker: &DevBroker) -> AgentConfig {
@@ -105,7 +89,7 @@ async fn list_returns_an_empty_server_list() {
     let mut events = broker.events();
     let link = spawn_link(config);
     connected(&mut events).await;
-    let outcome = broker.request("agent-1", list).await.unwrap();
+    let outcome = broker.request("agent-1", Call::List).await.unwrap();
     assert_eq!(
         outcome,
         Outcome::Result(ReplyBody::List { servers: vec![] })
@@ -150,7 +134,7 @@ async fn garbage_does_not_break_the_link() {
         .send_raw("agent-1", r#"{"type":"mystery"}"#)
         .await
         .unwrap();
-    let outcome = broker.request("agent-1", list).await.unwrap();
+    let outcome = broker.request("agent-1", Call::List).await.unwrap();
     assert_eq!(
         outcome,
         Outcome::Result(ReplyBody::List { servers: vec![] })

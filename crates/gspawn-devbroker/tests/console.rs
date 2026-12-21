@@ -8,7 +8,10 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use gspawn_devbroker::console::{command, describe};
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
-use gspawn_protocol::{AgentMessage, BrokerMessage, Call, Hello, PROTOCOL_VERSION, Request};
+use gspawn_protocol::{
+    AgentMessage, BrokerMessage, Call, EndReason, Event, Hello, PROTOCOL_VERSION, Request,
+    ServerState, ServerSummary,
+};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -18,13 +21,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 const WAIT: Duration = Duration::from_secs(5);
 
 async fn start() -> DevBroker {
-    DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
-        tls: None,
-    })
-    .await
-    .unwrap()
+    DevBroker::start(DevBrokerOptions::default()).await.unwrap()
 }
 
 #[tokio::test]
@@ -146,4 +143,30 @@ async fn describe_names_each_event_kind_on_one_line() {
         agent_id: "agent-1".into(),
     });
     assert_eq!(line, "disconnected agent-1");
+}
+
+#[test]
+fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
+    let event = BrokerEvent::Agent {
+        agent_id: "agent-1".into(),
+        event: Event::ServerState {
+            server: ServerSummary {
+                server_id: "srv-1".into(),
+                label: "m".into(),
+                game: "openarena".into(),
+                state: ServerState::Failed,
+                address: None,
+                port: None,
+                reason: Some(EndReason::StartTimeout),
+                message: Some("late".into()),
+                exit_code: Some(1),
+                log_tail: Some(vec!["one".into(), "\u{1b}[2Jtwo\nthree".into()]),
+                container_id: None,
+            },
+        },
+    };
+    assert_eq!(
+        describe(&event),
+        "agent-1: srv-1 is failed\n  reason: start_timeout\n  message: late\n  exit_code: 1\n  log: one\n  log: \\u{1b}[2Jtwo\\nthree"
+    );
 }

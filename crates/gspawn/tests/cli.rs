@@ -25,13 +25,7 @@ fn gspawn() -> Command {
 }
 
 async fn start() -> DevBroker {
-    DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
-        tls: None,
-    })
-    .await
-    .unwrap()
+    DevBroker::start(DevBrokerOptions::default()).await.unwrap()
 }
 
 fn stdout(out: &Assert) -> String {
@@ -237,12 +231,11 @@ async fn insecure_still_verifies_the_certificate_of_an_https_broker() {
     let dir = tempfile::tempdir().unwrap();
     let pki = TestPki::write_to(dir.path());
     let broker = DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
         tls: Some(TlsFiles {
             cert: pki.server.cert.clone(),
             key: pki.server.key.clone(),
         }),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -270,12 +263,11 @@ async fn up_stores_a_relative_ca_cert_as_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
     let pki = TestPki::write_to(dir.path());
     let broker = DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
         tls: Some(TlsFiles {
             cert: pki.server.cert.clone(),
             key: pki.server.key.clone(),
         }),
+        ..Default::default()
     })
     .await
     .unwrap();

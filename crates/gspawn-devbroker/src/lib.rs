@@ -19,8 +19,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use gspawn_protocol::{BrokerMessage, Hello, Outcome, Reply};
+use gspawn_protocol::{Call, Event, Hello, Outcome, Reply};
 use tokio::sync::{broadcast, watch};
 
 use accept::Acceptor;
@@ -38,6 +39,20 @@ pub struct DevBrokerOptions {
     pub token: String,
     /// `None` serves plain HTTP.
     pub tls: Option<TlsFiles>,
+    /// How long [`DevBroker::request`] waits for a reply.
+    pub request_timeout: Duration,
+}
+
+impl Default for DevBrokerOptions {
+    /// Listens on a free port of 127.0.0.1 with token `t0ken`, no TLS and a 30 second timeout.
+    fn default() -> Self {
+        DevBrokerOptions {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            token: "t0ken".into(),
+            tls: None,
+            request_timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 /// PEM files for serving HTTPS and WSS.
@@ -58,6 +73,13 @@ pub enum BrokerEvent {
     Disconnected { agent_id: String },
     /// An agent sent a reply, whether or not a request is waiting for it.
     Reply { agent_id: String, reply: Reply },
+    /// An agent sent an event.
+    Agent { agent_id: String, event: Event },
+    /// A connection was refused before or at the hello.
+    /// `why` is a `CloseReason` string or an HTTP status.
+    Rejected { why: String },
+    /// A frame from an agent could not be used. `why` never repeats the frame.
+    Dropped { agent_id: String, why: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -66,7 +88,7 @@ pub enum RequestError {
     NotConnected,
     #[error("agent disconnected before it replied")]
     Disconnected,
-    #[error("no reply within 10 seconds")]
+    #[error("no reply in time")]
     Timeout,
 }
 
@@ -99,7 +121,7 @@ impl DevBroker {
         let events = broadcast::channel(EVENT_BACKLOG).0;
         let shared = Arc::new(Shared {
             enrollment: Enrollment::new(options.token, events.clone()),
-            sessions: Sessions::new(events.clone()),
+            sessions: Sessions::new(events.clone(), options.request_timeout),
             events,
         });
         let acceptor =
@@ -122,16 +144,11 @@ impl DevBroker {
         self.shared.sessions.agents()
     }
 
-    /// Sends a request and waits for the reply with the same ID.
-    /// `make` receives the ID the broker picked.
+    /// Sends one request and waits for its reply.
     /// Fails with `Disconnected` if the agent's connection ends first
-    /// and with `Timeout` after 10 seconds.
-    pub async fn request(
-        &self,
-        agent_id: &str,
-        make: impl FnOnce(u64) -> BrokerMessage,
-    ) -> Result<Outcome, RequestError> {
-        self.shared.sessions.request(agent_id, make).await
+    /// and with `Timeout` after `DevBrokerOptions::request_timeout`.
+    pub async fn request(&self, agent_id: &str, call: Call) -> Result<Outcome, RequestError> {
+        self.shared.sessions.request(agent_id, call).await
     }
 
     /// Sends raw text to an agent, for testing how it takes bad input.

@@ -14,14 +14,12 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use axum::response::Response;
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CloseReason, Hello, Outcome, PROTOCOL_VERSION, Reply, Welcome,
+    AgentMessage, BrokerMessage, Call, CloseReason, Hello, Outcome, PROTOCOL_VERSION, Reply,
+    Request, Welcome,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{App, BrokerEvent, RequestError, Shared};
-
-/// How long [`Sessions::request`] waits for a reply.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a connection task is told to do.
 enum Out {
@@ -33,6 +31,7 @@ enum Out {
 /// The connected agents and the requests waiting on them.
 pub(crate) struct Sessions {
     events: broadcast::Sender<BrokerEvent>,
+    request_timeout: Duration,
     state: Mutex<Book>,
 }
 
@@ -57,9 +56,13 @@ struct Pending {
 }
 
 impl Sessions {
-    pub(crate) fn new(events: broadcast::Sender<BrokerEvent>) -> Sessions {
+    pub(crate) fn new(
+        events: broadcast::Sender<BrokerEvent>,
+        request_timeout: Duration,
+    ) -> Sessions {
         Sessions {
             events,
+            request_timeout,
             state: Mutex::default(),
         }
     }
@@ -68,8 +71,10 @@ impl Sessions {
         self.state.lock().unwrap()
     }
 
-    /// Emits under the state lock, so events keep the order of the state changes they report.
-    fn emit(&self, event: BrokerEvent) {
+    /// Publishes `event`. A caller that reports a change of the state calls it under the state
+    /// lock, so those events keep the order of the changes. Frames from an agent are published
+    /// as they are read.
+    pub(crate) fn emit(&self, event: BrokerEvent) {
         let _ = self.events.send(event);
     }
 
@@ -85,13 +90,12 @@ impl Sessions {
     }
 
     /// Sends a request and waits for the reply with the same ID.
-    /// `make` receives the ID the broker picked.
     /// Fails with `Disconnected` if the agent's connection ends first
-    /// and with `Timeout` after 10 seconds.
+    /// and with `Timeout` after the request timeout.
     pub(crate) async fn request(
         &self,
         agent_id: &str,
-        make: impl FnOnce(u64) -> BrokerMessage,
+        call: Call,
     ) -> Result<Outcome, RequestError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let id = {
@@ -103,7 +107,8 @@ impl Sessions {
             let (conn_id, tx) = (conn.id, conn.tx.clone());
             state.next_request += 1;
             let id = state.next_request;
-            let text = serde_json::to_string(&make(id)).expect("broker messages serialise");
+            let text = serde_json::to_string(&BrokerMessage::Request(Request { id, call }))
+                .expect("broker messages serialise");
             tx.send(Out::Text(text))
                 .map_err(|_| RequestError::NotConnected)?;
             state.pending.insert(
@@ -116,7 +121,7 @@ impl Sessions {
             );
             id
         };
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, reply_rx).await;
+        let result = tokio::time::timeout(self.request_timeout, reply_rx).await;
         match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Err(RequestError::Disconnected),
@@ -154,6 +159,27 @@ impl Sessions {
             if let Some(pending) = state.pending.remove(&id) {
                 let _ = pending.reply.send(Err(RequestError::Disconnected));
             }
+        }
+    }
+
+    /// Handles one text frame from a connected agent.
+    /// A frame that is not a usable message is published as `Dropped` without its text,
+    /// so nothing an agent sends can reach a log or the prompt through the reason.
+    fn take_frame(&self, agent_id: &str, text: &str) {
+        let dropped = |why: &str| {
+            self.emit(BrokerEvent::Dropped {
+                agent_id: agent_id.into(),
+                why: why.into(),
+            });
+        };
+        match serde_json::from_str::<AgentMessage>(text) {
+            Ok(AgentMessage::Reply(reply)) => self.deliver(agent_id, reply),
+            Ok(AgentMessage::Event(event)) => self.emit(BrokerEvent::Agent {
+                agent_id: agent_id.into(),
+                event,
+            }),
+            Ok(AgentMessage::Hello(_)) => dropped("a hello after the handshake"),
+            Err(_) => dropped("a frame that is not a known message"),
         }
     }
 
@@ -197,7 +223,7 @@ async fn run_connection(
     agent_id: Option<String>,
 ) {
     let Some(agent_id) = agent_id else {
-        close_with(&mut socket, CloseReason::Unauthorized).await;
+        reject(&shared.sessions, &mut socket, CloseReason::Unauthorized).await;
         return;
     };
     let sessions = &shared.sessions;
@@ -221,7 +247,11 @@ async fn run_connection(
     }
 }
 
-async fn close_with(socket: &mut WebSocket, reason: CloseReason) {
+/// Closes the socket with `reason` and publishes `Rejected`.
+async fn reject(sessions: &Sessions, socket: &mut WebSocket, reason: CloseReason) {
+    sessions.emit(BrokerEvent::Rejected {
+        why: reason.as_str().into(),
+    });
     let frame = CloseFrame {
         code: reason.code(),
         reason: reason.as_str().into(),
@@ -239,7 +269,7 @@ async fn converse(
     agent_id: &str,
     conn_id: &mut Option<u64>,
 ) {
-    let Some(hello) = accept_hello(socket, agent_id).await else {
+    let Some(hello) = accept_hello(sessions, socket, agent_id).await else {
         return;
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -273,9 +303,7 @@ async fn converse(
             },
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
-                    if let Ok(AgentMessage::Reply(reply)) = serde_json::from_str(&text) {
-                        sessions.deliver(agent_id, reply);
-                    }
+                    sessions.take_frame(agent_id, &text);
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                 Some(Ok(_)) => {}
@@ -286,7 +314,11 @@ async fn converse(
 
 /// Reads and checks the hello.
 /// Closes the socket with the matching code and returns None when the agent is not acceptable.
-async fn accept_hello(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
+async fn accept_hello(
+    sessions: &Sessions,
+    socket: &mut WebSocket,
+    agent_id: &str,
+) -> Option<Hello> {
     let first = loop {
         match socket.recv().await? {
             Ok(Message::Text(text)) => break text,
@@ -295,15 +327,15 @@ async fn accept_hello(socket: &mut WebSocket, agent_id: &str) -> Option<Hello> {
         }
     };
     let Ok(AgentMessage::Hello(hello)) = serde_json::from_str(&first) else {
-        close_with(socket, CloseReason::ProtocolMismatch).await;
+        reject(sessions, socket, CloseReason::ProtocolMismatch).await;
         return None;
     };
     if !PROTOCOL_VERSION.is_compatible_with(hello.protocol) {
-        close_with(socket, CloseReason::ProtocolMismatch).await;
+        reject(sessions, socket, CloseReason::ProtocolMismatch).await;
         return None;
     }
     if hello.agent_id != agent_id {
-        close_with(socket, CloseReason::Unauthorized).await;
+        reject(sessions, socket, CloseReason::Unauthorized).await;
         return None;
     }
     Some(hello)

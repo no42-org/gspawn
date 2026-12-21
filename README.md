@@ -73,6 +73,10 @@ Type commands at the broker's prompt:
 | --- | --- |
 | `agents` | List the connected agents. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
+| `spawn <agent_id> <game> <config-file> [label]` | Start a server. The config file's text is sent as the config. |
+| `stop <agent_id> <server_id>` | Stop a server. |
+| `cmd <agent_id> <server_id> <command...>` | Run a console command on a ready server. |
+| `status <agent_id> <server_id>` | Ask a ready server what it reports about itself. |
 | `help` | Show the commands. |
 
 For example, `list agent-1` prints an empty server list.

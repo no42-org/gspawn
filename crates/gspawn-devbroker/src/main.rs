@@ -43,6 +43,7 @@ async fn main() -> ExitCode {
         listen: cli.listen,
         token: cli.token,
         tls,
+        ..Default::default()
     })
     .await
     {

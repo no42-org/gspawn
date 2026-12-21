@@ -78,12 +78,18 @@ pub(crate) async fn enroll(
         Ok(Json(request)) if request.token == enrollment.token => {
             Json(enrollment.issue()).into_response()
         }
-        _ => (
-            StatusCode::UNAUTHORIZED,
-            Json(EnrollRefusal {
-                error: "invalid token".into(),
-            }),
-        )
-            .into_response(),
+        _ => {
+            let status = StatusCode::UNAUTHORIZED;
+            let _ = enrollment.events.send(BrokerEvent::Rejected {
+                why: status.as_str().into(),
+            });
+            (
+                status,
+                Json(EnrollRefusal {
+                    error: "invalid token".into(),
+                }),
+            )
+                .into_response()
+        }
     }
 }

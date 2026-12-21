@@ -384,6 +384,8 @@ The server then ends as `failed` with `fetch_failed`.
 A file with another SHA-256 ends it with `checksum_mismatch`.
 The message is `cannot fetch <path>: <why>`.
 The agent follows redirects.
+It checks an HTTPS server against the system root certificates only.
+The CA from `--ca-cert` is for the broker and does not apply to downloads.
 
 The game definition decides which paths a `spawn` may name.
 A path it does not admit, or a path named twice, is refused with `file_not_allowed`.

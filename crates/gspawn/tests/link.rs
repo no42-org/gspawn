@@ -19,7 +19,10 @@ use tokio::sync::broadcast::Receiver;
 mod common;
 use common::{NoDocker, agent, spawn_link, start_broker};
 
-const WAIT: Duration = Duration::from_secs(5);
+/// How long a test waits for the broker to see an event.
+/// A link test needs about 3 seconds when the suite runs in parallel, and
+/// a loaded machine has taken more than 5.
+const WAIT: Duration = Duration::from_secs(30);
 
 async fn enrolled(broker: &DevBroker) -> AgentConfig {
     let url = BrokerUrl::parse(&format!("http://{}", broker.addr()), true).unwrap();
@@ -46,7 +49,7 @@ async fn next<T>(events: &mut Receiver<BrokerEvent>, pick: impl Fn(BrokerEvent) 
         }
     })
     .await
-    .expect("event within 5 s")
+    .expect("event within 30 s")
 }
 
 async fn connected(events: &mut Receiver<BrokerEvent>) -> gspawn_protocol::Hello {

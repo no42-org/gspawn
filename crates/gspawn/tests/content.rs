@@ -13,7 +13,8 @@ use tokio::sync::oneshot;
 
 /// Serves one request with `answer`, the raw bytes of an HTTP response, then keeps the
 /// connection open. Returns the URL and the request the server read.
-async fn serve_once(answer: &'static [u8]) -> (String, oneshot::Receiver<String>) {
+async fn serve_once(answer: impl Into<Vec<u8>>) -> (String, oneshot::Receiver<String>) {
+    let answer = answer.into();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/s3cret/a.pk3", listener.local_addr().unwrap());
     let (seen, request) = oneshot::channel();
@@ -26,7 +27,7 @@ async fn serve_once(answer: &'static [u8]) -> (String, oneshot::Receiver<String>
             read.extend_from_slice(&buffer[..n]);
         }
         let _ = seen.send(String::from_utf8_lossy(&read).into_owned());
-        socket.write_all(answer).await.unwrap();
+        socket.write_all(&answer).await.unwrap();
         socket.flush().await.unwrap();
         // Held open, so a short body reads as a stall and not as an end.
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -70,6 +71,17 @@ async fn http_sends_no_credential() {
         !request.contains("authorization") && !request.contains("cookie"),
         "{request}"
     );
+}
+
+#[tokio::test]
+async fn http_does_not_tell_a_redirect_target_the_url() {
+    let (target, request) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+    let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n");
+    let (url, _) = serve_once(redirect).await;
+    let http = Http::new().unwrap();
+    read_all(&http, &url).await.unwrap();
+    let request = request.await.unwrap().to_lowercase();
+    assert!(!request.contains("referer"), "{request}");
 }
 
 #[tokio::test]

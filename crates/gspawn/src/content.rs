@@ -238,6 +238,7 @@ pub trait Body: Send {
 
 /// HTTP and HTTPS with the system root certificates. Follows redirects.
 /// Sends no credential: a URL carries its own authorisation.
+/// Sends no `Referer`, so the target of a redirect does not learn the URL.
 pub struct Http {
     client: reqwest::Client,
     stall_after: Duration,
@@ -254,6 +255,8 @@ impl Http {
         let client = Trust::new(None)
             .map_err(io::Error::other)?
             .http_client_builder()
+            // reqwest would name the whole URL, a secret, to the host it is redirected to.
+            .referer(false)
             .build()
             .map_err(io::Error::other)?;
         Ok(Http {

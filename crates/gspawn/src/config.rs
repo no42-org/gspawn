@@ -24,6 +24,12 @@ impl BrokerUrl {
     /// An error repeats the input only once it is known to hold none of them.
     pub fn parse(input: &str, insecure: bool) -> Result<BrokerUrl, ConfigError> {
         let url = Url::parse(input).map_err(|e| ConfigError::Url(e.to_string()))?;
+        // Checked first and named alone: input without a scheme, such as `user:password@host`,
+        // parses as a scheme and a path, so the checks below would not see the password.
+        let scheme = url.scheme();
+        if scheme != "https" && scheme != "http" {
+            return Err(ConfigError::Url(format!("unsupported scheme {scheme}")));
+        }
         if !url.username().is_empty() || url.password().is_some() {
             return Err(ConfigError::Url(
                 "a user name or password is not allowed".into(),
@@ -34,19 +40,10 @@ impl BrokerUrl {
                 "a query or fragment is not allowed".into(),
             ));
         }
-        match url.scheme() {
-            "https" => {}
-            "http" if insecure => {}
-            "http" => {
-                return Err(ConfigError::Url(format!(
-                    "{url}: plain http needs --insecure"
-                )));
-            }
-            other => {
-                return Err(ConfigError::Url(format!(
-                    "{url}: unsupported scheme {other}"
-                )));
-            }
+        if scheme == "http" && !insecure {
+            return Err(ConfigError::Url(format!(
+                "{url}: plain http needs --insecure"
+            )));
         }
         Ok(BrokerUrl(url))
     }
@@ -303,7 +300,11 @@ mod tests {
     fn urls_with_userinfo_a_query_or_a_fragment_are_refused() {
         for input in [
             "https://admin:hunter2@b.example",
+            "https://:hunter2@b.example",
             "https://admin@b.example",
+            // No scheme: the URL parser reads `admin` as the scheme and the rest as a path.
+            "admin:hunter2@b.example",
+            "http://admin:hunter2@b.example",
             "https://b.example/?hunter2",
             "https://b.example/#hunter2",
         ] {

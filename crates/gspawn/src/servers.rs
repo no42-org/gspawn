@@ -80,8 +80,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// Loads the records the agent saved before, ended servers included, and carries on with
     /// each server from what Docker runs now. An ended server is dropped, with its files, once
     /// it has been ended for `keep_ended` while this agent ran and its container is removed.
-    /// A server that ended while the agent was away is saved as ended. A running container with this agent's label is listed as `unmanaged`
-    /// when no readable record of a live server claims it. A live server whose game definition
+    /// A server that ended while the agent was away is saved as ended. A running container
+    /// with this agent's label is listed as `unmanaged` when no readable record of a live
+    /// server claims it. A live server whose game definition
     /// is missing and whose container may run is listed as `unmanaged` under its own ID, and
     /// its record is left as it is. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
@@ -1105,12 +1106,12 @@ fn udp_port_free(port: u16) -> bool {
     UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
 }
 
-/// `s-` and 12 random characters from `a-z0-9`, so the ID is safe in a file name.
 /// The name of the container the agent starts for a server.
 fn container_name(server_id: &str) -> String {
     format!("gspawn-{server_id}")
 }
 
+/// `s-` and 12 random characters from `a-z0-9`, so the ID is safe in a file name.
 fn new_server_id() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut id = String::from("s-");

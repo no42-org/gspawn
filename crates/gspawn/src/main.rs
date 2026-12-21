@@ -78,6 +78,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_env("GSPAWN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    // The HTTP connection code logs the host and port of every URL at debug. The URL of
+    // a file is a secret, so that code never logs below info, whatever GSPAWN_LOG says.
+    let filter = filter.add_directive("hyper_util=info".parse().expect("a valid directive"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

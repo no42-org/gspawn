@@ -522,6 +522,17 @@ async fn a_spawn_fetches_a_file_and_mounts_it_read_only() {
     );
     let stderr = agent.terminate().await;
     assert!(!stderr.contains("s3cret"), "the URL is in the log");
+    let authority = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let port = authority.rsplit(':').next().unwrap();
+    assert!(
+        !stderr.contains(authority) && !stderr.contains(&format!("port={port}")),
+        "the host of the URL is in the log"
+    );
     assert!(!record(&agent, &server_id).to_string().contains("s3cret"));
 }
 

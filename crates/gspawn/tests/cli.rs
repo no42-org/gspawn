@@ -206,6 +206,66 @@ async fn up_refuses_a_ca_path_it_cannot_store_before_it_enrolls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn up_writes_a_config_named_by_a_bare_file_name() {
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    up(&broker, "t0ken", Path::new("agent.toml"))
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    AgentConfig::load(&dir.path().join("agent.toml")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trace_log_of_up_shows_neither_the_token_nor_the_credential() {
+    let broker = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let out = up(&broker, "t0ken", &path)
+        .env("GSPAWN_LOG", "trace")
+        .assert()
+        .success();
+    let credential = AgentConfig::load(&path).unwrap().credential;
+    let shown = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(shown.contains("enrolled as"), "{shown}");
+    assert!(!shown.contains("t0ken"), "{shown}");
+    assert!(!shown.contains(&credential), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn insecure_still_verifies_the_certificate_of_an_https_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let broker = DevBroker::start(DevBrokerOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token: "t0ken".into(),
+        tls: Some(TlsFiles {
+            cert: pki.server.cert.clone(),
+            key: pki.server.key.clone(),
+        }),
+    })
+    .await
+    .unwrap();
+    let mut events = broker.events();
+    let path = dir.path().join("agent.toml");
+    let out = gspawn()
+        .args([
+            "up",
+            "--broker",
+            &format!("https://localhost:{}", broker.addr().port()),
+        ])
+        .args(["--insecure", "--token", "t0ken", "--config"])
+        .arg(&path)
+        .assert()
+        .failure()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("UnknownIssuer"), "{stderr}");
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn up_stores_a_relative_ca_cert_as_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
     let pki = TestPki::write_to(dir.path());

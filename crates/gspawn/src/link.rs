@@ -347,6 +347,25 @@ mod tests {
         assert!(ended.reason.contains("no frame"), "{}", ended.reason);
     }
 
+    #[tokio::test]
+    async fn an_answer_to_the_hello_that_is_no_welcome_ends_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await;
+            ws.send(Message::text(r#"{"type":"list","id":1}"#))
+                .await
+                .unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let trust = Trust::new(None).unwrap();
+        let ended = connect_and_serve(&config_for(&url), &trust, &Arc::new(Quiet), FAST).await;
+        assert!(!ended.welcomed);
+        assert!(ended.reason.contains("something else"), "{}", ended.reason);
+    }
+
     #[test]
     fn a_close_reason_is_shown_without_control_characters() {
         let shown = describe_close(Some(CloseFrame {

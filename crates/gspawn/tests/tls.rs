@@ -89,6 +89,17 @@ async fn an_untrusted_certificate_is_rejected() {
 }
 
 #[tokio::test]
+async fn a_trusted_certificate_for_another_host_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::for_names(dir.path(), &["other.example"]);
+    let (_broker, url) = tls_broker(&pki).await;
+    let trust = Trust::new(Some(&pki.ca_cert)).unwrap();
+    let err = enroll(&url, "t0ken", &trust).await.unwrap_err();
+    assert!(matches!(err, EnrollError::Unreachable(_)), "{err:?}");
+    assert!(err.to_string().contains("not valid for name"), "{err}");
+}
+
+#[tokio::test]
 async fn the_link_never_connects_to_an_untrusted_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let pki = TestPki::write_to(dir.path());

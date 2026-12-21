@@ -15,14 +15,21 @@ use crate::TlsFiles;
 pub struct TestPki {
     /// The CA certificate. An agent trusts the server through this file.
     pub ca_cert: PathBuf,
-    /// The server certificate and key, valid for `localhost` and `127.0.0.1`.
+    /// The server certificate and key.
     pub server: TlsFiles,
 }
 
 impl TestPki {
-    /// Generates a fresh CA and server certificate and writes them into `dir`.
+    /// Generates a fresh CA and a server certificate for `localhost` and `127.0.0.1`,
+    /// and writes them into `dir`.
     /// Panics on failure, as it is meant for tests.
     pub fn write_to(dir: &Path) -> TestPki {
+        TestPki::for_names(dir, &["localhost", "127.0.0.1"])
+    }
+
+    /// Like `write_to`, with a server certificate valid for `names` only.
+    /// A name is a DNS name or an IP address.
+    pub fn for_names(dir: &Path, names: &[&str]) -> TestPki {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(vec![]).unwrap();
         ca_params
@@ -34,8 +41,8 @@ impl TestPki {
         let issuer = Issuer::new(ca_params, ca_key);
 
         let server_key = KeyPair::generate().unwrap();
-        let server_params =
-            CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let server_params = CertificateParams::new(names).unwrap();
         let server = server_params.signed_by(&server_key, &issuer).unwrap();
 
         let write = |name: &str, pem: String| {

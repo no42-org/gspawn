@@ -49,7 +49,10 @@ pub struct Store {
 
 impl Store {
     /// Creates `<root>/meta`, `<root>/secrets` and `<root>/servers` with mode 0700 when missing.
+    /// A relative `root` starts at the current directory. Every path the store returns is
+    /// absolute, because Docker mounts no relative path.
     pub fn open(root: &Path) -> io::Result<Store> {
+        let root = std::path::absolute(root)?;
         let store = Store {
             meta: root.join("meta"),
             secrets: root.join("secrets"),
@@ -190,6 +193,22 @@ mod tests {
         store.save(&record("s-one")).unwrap();
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.load(), (vec![record("s-one")], vec![]));
+    }
+
+    #[test]
+    fn a_relative_root_gives_absolute_paths() {
+        // Below the current directory, so the root can be named relative to it.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let here = std::env::current_dir().unwrap();
+        let relative = dir.path().strip_prefix(&here).unwrap();
+        assert!(relative.is_relative());
+        let store = Store::open(relative).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        assert_eq!(server_dir, dir.path().join("servers/s-one"));
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        assert_eq!(secret, dir.path().join("secrets/s-one.cfg"));
     }
 
     #[test]

@@ -17,8 +17,9 @@ The agent does this today:
 - starts, stops and watches game servers from TOML game definitions, and reports each state change as an event
 - runs console commands and reads the status of a ready server
 - finds its servers again after an agent restart
+- fetches the files a `spawn` names, checks their SHA-256, caches them and mounts them read-only
 
-Later milestones add content downloads, game settings and files.
+Later milestones add startup settings and Quake 3.
 
 ## Crates
 
@@ -105,7 +106,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    Expected output in the broker terminal:
 
    ```text
-   connected agent-1 (agent 0.1.0, protocol 0.2, x86_64, 8 cores, 16777216000 bytes of memory)
+   connected agent-1 (agent 0.1.0, protocol 0.3, x86_64, 8 cores, 16777216000 bytes of memory)
    ```
 
 6. Spawn a server.
@@ -186,6 +187,8 @@ After you restart it, the agent reconnects and the broker closes it with `unauth
 Enroll again with a new config path.
 
 The agent keeps one record per server in `--state-dir`, and the game servers' files.
+Fetched files are cached in `<state-dir>/cache`, one per SHA-256.
+The cache is never emptied by the agent.
 After you stop the agent and start it again, it finds the running servers again and the broker sees them in the next `hello`.
 
 ### Broker prompt
@@ -194,7 +197,7 @@ After you stop the agent and start it again, it finds the running servers again 
 | --- | --- |
 | `agents` | List the connected agents. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
-| `spawn <agent_id> <game> <config-file> [label]` | Start a server. The config file's text is sent as the config. |
+| `spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]...` | Start a server. The config file's text is sent as the config. Each `--file` names a file for the agent to fetch from `url` and mount at `path`. |
 | `stop <agent_id> <server_id>` | Stop a server. |
 | `cmd <agent_id> <server_id> <command...>` | Run a console command on a ready server. |
 | `status <agent_id> <server_id>` | Ask a ready server what it reports about itself. |
@@ -207,7 +210,7 @@ After you stop the agent and start it again, it finds the running servers again 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | **`--config <path>`** | `/etc/gspawn/agent.toml` | The config file written by `gspawn up`. |
-| **`--state-dir <dir>`** | `/var/lib/gspawn` | Where the agent keeps its server records and server directories. |
+| **`--state-dir <dir>`** | `/var/lib/gspawn` | Where the agent keeps its server records, server directories and the cache of fetched files. |
 | **`--games-dir <dir>`** | `/etc/gspawn/games` | The directory with one [game definition](docs/game-definitions.md) file per game. |
 | **`--advertise-addr <address>`** | The local address of the route to the broker | The address players use to reach this box. |
 | **`--keep-ended-hours <n>`** | `4` | How long an ended server stays listed and keeps its record and server directory, counted while the agent runs. `0` drops it within a minute. |

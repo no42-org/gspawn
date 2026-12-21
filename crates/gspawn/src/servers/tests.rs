@@ -3,11 +3,15 @@
  * SPDX-License-Identifier: MIT
  */
 
-use super::fakes::{Call, FakeConsoles, FakeContainers, GAME};
+use super::fakes::{
+    Call, FakeConsoles, FakeContainers, FakeSource, GAME, GAME_WITH_A_REQUIRED_FILE, sha256_hex,
+};
 use super::retention::SWEEP_EVERY;
 use super::*;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
+use crate::content::{Cache, FetchFailure};
 use crate::store::Record;
+use gspawn_protocol::SpawnFile;
 use gspawn_protocol::{EndReason, ErrorCode, Player, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +30,7 @@ struct Rig {
     servers: Arc<TestServers>,
     containers: FakeContainers,
     consoles: FakeConsoles,
+    source: FakeSource,
     events: broadcast::Receiver<Event>,
     root: tempfile::TempDir,
     max_servers: u32,
@@ -42,14 +47,18 @@ impl Rig {
         let games_dir = root.path().join("games");
         std::fs::create_dir(&games_dir).unwrap();
         std::fs::write(games_dir.join("arena.toml"), GAME).unwrap();
+        std::fs::write(games_dir.join("quake.toml"), GAME_WITH_A_REQUIRED_FILE).unwrap();
         let containers = FakeContainers::new();
         let consoles = FakeConsoles::new();
-        let servers = open(root.path(), max_servers, port_free, &containers, &consoles).await;
+        let source = FakeSource::new();
+        let fakes = (&containers, &consoles, &source);
+        let servers = open(root.path(), max_servers, port_free, fakes).await;
         let (_, events) = servers.attach();
         Rig {
             servers: Arc::new(servers),
             containers,
             consoles,
+            source,
             events,
             root,
             max_servers,
@@ -64,8 +73,7 @@ impl Rig {
             self.root.path(),
             self.max_servers,
             self.port_free,
-            &self.containers,
-            &self.consoles,
+            (&self.containers, &self.consoles, &self.source),
         )
         .await;
         let (list, events) = servers.attach();
@@ -129,8 +137,7 @@ async fn open(
     root: &Path,
     max_servers: u32,
     port_free: fn(u16) -> bool,
-    containers: &FakeContainers,
-    consoles: &FakeConsoles,
+    (containers, consoles, source): (&FakeContainers, &FakeConsoles, &FakeSource),
 ) -> TestServers {
     let options = ServersOptions {
         agent_id: "agent-1".into(),
@@ -142,6 +149,7 @@ async fn open(
         options,
         Games::load(&root.join("games")),
         Store::open(root).unwrap(),
+        Cache::open(&root.join("cache"), Arc::new(source.clone())).unwrap(),
         containers.clone(),
         consoles.clone(),
         port_free,
@@ -199,6 +207,7 @@ fn request(key: &str) -> Spawn {
         label: "match-7".into(),
         game: "arena".into(),
         config: CONFIG.into(),
+        files: Vec::new(),
     }
 }
 
@@ -1182,7 +1191,8 @@ async fn ended_servers_are_listed_after_a_restart() {
     rig.containers.fail_pull(Some("pull access denied"));
     rig.servers.spawn(request("k1")).await.unwrap();
     let failed = rig.until(ServerState::Failed).await;
-    let again = open(rig.root.path(), 4, |_| true, &rig.containers, &rig.consoles).await;
+    let fakes = (&rig.containers, &rig.consoles, &rig.source);
+    let again = open(rig.root.path(), 4, |_| true, fakes).await;
     assert_eq!(again.attach().0, [failed]);
     assert_eq!(again.games()[0].name, "arena");
 }
@@ -1813,4 +1823,215 @@ async fn a_server_whose_game_is_missing_and_whose_container_is_gone_is_saved_as_
     assert_eq!(crashed.state, ServerState::Crashed);
     assert_eq!(rig.record(STORED_ID).summary, crashed);
     assert_eq!(rig.servers.attach().0, [crashed]);
+}
+
+const FILE_URL: &str = "https://files.example/s3cret/a.pk3";
+const OTHER_FILE_URL: &str = "https://mirror.example/s3cret/a.pk3";
+const FILE_BYTES: &[u8] = b"a small pk3";
+
+/// `request(key)` with the one file `path`, which has the checksum of `bytes`.
+fn request_with_file(key: &str, path: &str, url: &str, bytes: &[u8]) -> Spawn {
+    let mut spawn = request(key);
+    spawn.files = vec![SpawnFile {
+        path: path.into(),
+        url: url.into(),
+        sha256: sha256_hex(bytes),
+    }];
+    spawn
+}
+
+fn with_file(key: &str) -> Spawn {
+    request_with_file(key, "base/a.pk3", FILE_URL, FILE_BYTES)
+}
+
+/// The text of every record on disk.
+fn records_text(rig: &Rig) -> String {
+    std::fs::read_dir(rig.root.path().join("meta"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_spawn_without_files_has_the_digest_it_had_before() {
+    // What a 0.2 agent saved for this request. A saved key must still find its server.
+    assert_eq!(
+        request_digest(&request("k1")),
+        "3ce08491a58da8a9943f1201f9081c398e58d97a0d17de2836b4a0e48190d236"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_with_another_url_returns_the_same_server() {
+    let rig = Rig::new().await;
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    let first = rig.servers.spawn(with_file("k1")).await.unwrap();
+    let retry = request_with_file("k1", "base/a.pk3", OTHER_FILE_URL, FILE_BYTES);
+    assert_eq!(rig.servers.spawn(retry).await.unwrap(), first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_with_another_checksum_or_path_is_a_conflict() {
+    let rig = Rig::new().await;
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    rig.servers.spawn(with_file("k1")).await.unwrap();
+    for other in [
+        request_with_file("k1", "base/a.pk3", FILE_URL, b"other bytes"),
+        request_with_file("k1", "base/b.pk3", FILE_URL, FILE_BYTES),
+        request("k1"),
+    ] {
+        assert_eq!(
+            error_code(rig.servers.spawn(other).await),
+            ErrorCode::RequestKeyConflict
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_required_file_that_is_missing_refuses_the_spawn() {
+    let mut rig = Rig::new().await;
+    let mut spawn = request("k1");
+    spawn.game = "quake".into();
+    let refused = rig.servers.spawn(spawn).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::MissingFile);
+    assert_eq!(refused.message, "the game requires the file base/pak0.pk3");
+    assert!(rig.quiet() && rig.servers.attach().0.is_empty());
+    assert!(records_text(&rig).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_path_the_game_does_not_admit_refuses_the_spawn() {
+    let mut rig = Rig::new().await;
+    for (path, message) in [
+        (
+            "base/lib.so",
+            "the game does not admit the file base/lib.so",
+        ),
+        ("../a.pk3", "the game does not admit the file ../a.pk3"),
+    ] {
+        let spawn = request_with_file("k1", path, FILE_URL, FILE_BYTES);
+        let refused = rig.servers.spawn(spawn).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::FileNotAllowed);
+        assert_eq!(refused.message, message);
+    }
+    let mut twice = with_file("k1");
+    twice.files.push(twice.files[0].clone());
+    let refused = rig.servers.spawn(twice).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::FileNotAllowed);
+    assert_eq!(refused.message, "the file base/a.pk3 is named twice");
+    assert!(rig.quiet() && rig.servers.attach().0.is_empty());
+    // No port was taken.
+    rig.servers.spawn(request("k2")).await.unwrap();
+    assert_eq!(rig.next().await.port, Some(27960));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetched_file_is_mounted_read_only_at_its_path() {
+    let mut rig = Rig::new().await;
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    rig.servers.spawn(with_file("k1")).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    let cached = rig.root.path().join("cache").join(sha256_hex(FILE_BYTES));
+    assert_eq!(std::fs::read(&cached).unwrap(), FILE_BYTES);
+    let started = rig.containers.started();
+    assert_eq!(
+        started[0].mounts.last(),
+        Some(&(cached, "/content/base/a.pk3".into(), true))
+    );
+    assert_eq!(started[0].mounts.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_download_fails_the_server() {
+    let mut rig = Rig::new().await;
+    rig.source.fail(FILE_URL, FetchFailure::Status(404));
+    let server_id = rig.servers.spawn(with_file("k1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.reason, Some(EndReason::FetchFailed));
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("cannot fetch base/a.pk3: the server answered 404")
+    );
+    assert!(rig.calls(is_start).is_empty());
+    assert_eq!(rig.record(&server_id).summary, failed);
+    // The key is free again, as after every failed spawn.
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    rig.servers.spawn(with_file("k1")).await.unwrap();
+    rig.until(ServerState::Ready).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_checksum_fails_the_server() {
+    let mut rig = Rig::new().await;
+    rig.source.serve(FILE_URL, b"other bytes");
+    rig.servers.spawn(with_file("k1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.reason, Some(EndReason::ChecksumMismatch));
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("cannot fetch base/a.pk3: the checksum does not match")
+    );
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_download_ends_stopped_and_starts_no_container() {
+    let mut rig = Rig::new().await;
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    rig.source.hold(true);
+    let server_id = rig.servers.spawn(with_file("k1")).await.unwrap();
+    settle(|| !rig.source.opens().is_empty()).await;
+    rig.servers.stop(&server_id).await.unwrap();
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.reason, Some(EndReason::Requested));
+    rig.source.hold(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(rig.calls(is_start).is_empty());
+    assert!(
+        !rig.root
+            .path()
+            .join("cache")
+            .join(sha256_hex(FILE_BYTES))
+            .exists()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_arrives_as_the_fetch_ends_starts_no_container() {
+    let mut rig = Rig::new().await;
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    rig.source.hold(true);
+    let server_id = rig.servers.spawn(with_file("k1")).await.unwrap();
+    settle(|| !rig.source.opens().is_empty()).await;
+    // Both happen before the server's task runs again.
+    rig.source.hold(false);
+    rig.servers.stop(&server_id).await.unwrap();
+    assert_eq!(
+        rig.until(ServerState::Stopped).await.reason,
+        Some(EndReason::Requested)
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_url_reaches_a_record_or_an_event() {
+    let mut rig = Rig::new().await;
+    rig.source.serve(FILE_URL, FILE_BYTES);
+    rig.servers.spawn(with_file("k1")).await.unwrap();
+    let mut shown = String::new();
+    loop {
+        let summary = rig.next().await;
+        shown.push_str(&format!("{summary:?}"));
+        // The record as it is in each state, `fetching` included.
+        shown.push_str(&records_text(&rig));
+        if summary.state == ServerState::Ready {
+            break;
+        }
+    }
+    assert!(!shown.is_empty());
+    assert!(
+        !shown.contains("files.example") && !shown.contains("s3cret"),
+        "{shown}"
+    );
 }

@@ -87,10 +87,12 @@ mod tests {
 
     use super::*;
     use crate::config::BrokerUrl;
+    use crate::content::Cache;
     use crate::games::Games;
-    use crate::servers::fakes::{FakeConsoles, FakeContainers, GAME};
+    use crate::servers::fakes::{FakeConsoles, FakeContainers, FakeSource, GAME};
     use crate::servers::{Servers, ServersOptions};
     use crate::store::Store;
+    use std::sync::Arc;
 
     type TestAgent = Agent<FakeContainers, FakeConsoles>;
 
@@ -122,6 +124,7 @@ mod tests {
             options,
             Games::load(&games),
             Store::open(&root.join("state")).unwrap(),
+            Cache::open(&root.join("cache"), Arc::new(FakeSource::new())).unwrap(),
             FakeContainers::new(),
             FakeConsoles::new(),
             |_| true,
@@ -136,6 +139,7 @@ mod tests {
             label: "Final".into(),
             game: "arena".into(),
             config: "map q3dm17\n".into(),
+            files: Vec::new(),
         });
         agent.handle(Request { id: 1, call }).await
     }

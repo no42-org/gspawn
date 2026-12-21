@@ -11,12 +11,13 @@ Restart the agent to pick up a change.
 
 Definitions live on the box, and the operator owns them.
 The broker names a definition in `spawn`.
-It cannot send an image, a command line, a path or a mount.
-Everything that reaches the host comes from a file the operator put there.
+It cannot send an image, a command line or a mount.
+It can name files to fetch, and the definition decides which paths it admits.
+The shipped definitions admit `.pk3` files only, so a broker can add maps and mods but no native library.
 
 ## Keys
 
-Every key is required.
+Every key in the first table is required.
 The agent refuses a file with an unknown key.
 It skips a file that is not valid and logs its file name and a fixed reason.
 For a TOML error the reason gives the line and column.
@@ -37,6 +38,24 @@ It never logs what the file says.
 | **`quit_command`** | string | A console command, not empty. A stop of a `ready` server sends it and waits 10 seconds before it kills the container. A server that is still `starting` is killed at once. |
 | **`password_line`** | string | One line for the per-server password file, with exactly one `{password}`. |
 | **`command`** | array of strings | The container's command. At least one entry. `{port}` is the only placeholder. Any other `{` or `}` is refused. |
+
+These keys are optional.
+They say which files a `spawn` may name in `files`.
+A definition without them takes no files.
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| **`content_dir`** | string | Absolute path in the container. The `path` of a file is relative to it. Each fetched file is mounted there read-only. Required when one of the next two keys is set. |
+| **`required_files`** | array of tables | `[{ path = "baseq3/pak0.pk3", description = "Quake 3 game data" }]`. Every `spawn` must name each `path`. The `description` is for the reader of the file. |
+| **`allowed_files`** | array of strings | Patterns for the other paths a `spawn` may name, such as `*/*.pk3`. A `*` matches any run of characters inside one path component. There is no other wildcard. |
+
+A path or pattern is a plain relative path: no leading `/`, and no empty, `.` or `..` component.
+The agent refuses a `spawn` whose file path is not plain, matches no rule or appears twice, with `file_not_allowed`.
+It refuses a `spawn` that leaves out a required file with `missing_file`.
+
+A mod often ships loose files next to its `.pk3` files, such as config directories.
+With `.pk3` patterns only, those do not reach the box.
+Pack them into a `.pk3` of your own and name that.
 
 ## What the agent adds
 
@@ -96,8 +115,8 @@ The start probe may then fail with `start_timeout`.
 
 ## Not in this version
 
-A definition has no `settings`, no `files` and no CPU or memory limits.
-The broker cannot send files or change anything but the config text.
+A definition has no `settings` and no CPU or memory limits.
+The broker cannot change anything but the config text and the files a definition admits.
 The agent does not reload definitions while it runs.
 Do not remove a definition while its servers run.
 A typo that makes the file invalid has the same effect.

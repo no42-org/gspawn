@@ -5,7 +5,7 @@
 
 //! The text a person sees at the dev broker: event lines and command answers.
 
-use gspawn_protocol::{Call, Event, Outcome, ServerSummary, Spawn};
+use gspawn_protocol::{Call, Event, Outcome, ServerSummary, Spawn, SpawnFile};
 use rand::distr::{Alphanumeric, SampleString};
 
 use crate::{BrokerEvent, DevBroker};
@@ -13,8 +13,9 @@ use crate::{BrokerEvent, DevBroker};
 const HELP: &str = "commands:
   agents             list the connected agents
   list <agent_id>    ask an agent for its servers
-  spawn <agent_id> <game> <config-file> [label]
-                     start a server with the text of the config file
+  spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]...
+                     start a server with the text of the config file,
+                     and with each file fetched from its URL
   stop <agent_id> <server_id>
   cmd <agent_id> <server_id> <command...>
                      run a console command on a ready server
@@ -130,7 +131,15 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
             agents => agents.join("\n"),
         },
         ["list", agent_id] => ask(broker, agent_id, Call::List).await,
-        ["spawn", agent_id, game, path, label @ ..] if label.len() <= 1 => {
+        ["spawn", agent_id, game, path, rest @ ..] => {
+            let label_len = rest
+                .iter()
+                .position(|a| *a == "--file")
+                .unwrap_or(rest.len());
+            let (label, files) = rest.split_at(label_len);
+            let Some(files) = spawn_files(files).filter(|_| label.len() <= 1) else {
+                return HELP.into();
+            };
             let config = match std::fs::read_to_string(path) {
                 Ok(config) => config,
                 Err(e) => return format!("{path}: {e}"),
@@ -140,6 +149,7 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                 label: label.first().copied().unwrap_or_default().into(),
                 game: (*game).into(),
                 config,
+                files,
             };
             ask(broker, agent_id, Call::Spawn(spawn)).await
         }
@@ -177,4 +187,19 @@ async fn ask(broker: &DevBroker, agent_id: &str, call: Call) -> String {
 
 fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).expect("protocol values serialise")
+}
+
+/// The files named by `--file <path> <sha256> <url>` groups. `None` when a group is
+/// incomplete or something else stands between them.
+fn spawn_files(args: &[&str]) -> Option<Vec<SpawnFile>> {
+    args.chunks(4)
+        .map(|group| match group {
+            ["--file", path, sha256, url] => Some(SpawnFile {
+                path: (*path).into(),
+                url: (*url).into(),
+                sha256: (*sha256).into(),
+            }),
+            _ => None,
+        })
+        .collect()
 }

@@ -94,6 +94,16 @@
           "type": "string"
         },
         {
+          "const": "fetch_failed",
+          "description": "A file the spawn named could not be downloaded.",
+          "type": "string"
+        },
+        {
+          "const": "checksum_mismatch",
+          "description": "A file the spawn named was downloaded and has another SHA-256.",
+          "type": "string"
+        },
+        {
           "const": "unknown",
           "description": "A reason this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
           "type": "string"
@@ -185,6 +195,16 @@
         {
           "const": "request_key_conflict",
           "description": "The `request_key` of a `spawn` is bound to a server with other parameters.",
+          "type": "string"
+        },
+        {
+          "const": "missing_file",
+          "description": "The game requires a file that the spawn does not name.",
+          "type": "string"
+        },
+        {
+          "const": "file_not_allowed",
+          "description": "The game does not admit a file's path, or the spawn names a path twice.",
           "type": "string"
         },
         {
@@ -779,6 +799,13 @@
           "description": "The text of the server config file.",
           "type": "string"
         },
+        "files": {
+          "description": "The files the server needs beyond its image. The agent fetches each one, checks\nits SHA-256 and mounts it read-only at `path`.",
+          "items": {
+            "$ref": "#/$defs/SpawnFile"
+          },
+          "type": "array"
+        },
         "game": {
           "description": "The name of an installed game definition.",
           "type": "string"
@@ -797,6 +824,29 @@
         "label",
         "game",
         "config"
+      ],
+      "type": "object"
+    },
+    "SpawnFile": {
+      "description": "One file a server needs. Debug redacts `url`.",
+      "properties": {
+        "path": {
+          "description": "Where the game finds the file, relative to the game's content directory.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The SHA-256 of the file, as 64 lowercase hexadecimal digits.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Where the agent downloads it, over HTTP or HTTPS. A secret: it may carry its own\nauthorisation, so the agent never logs or stores it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "url",
+        "sha256"
       ],
       "type": "object"
     },
@@ -820,5 +870,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.2"
+  "x-protocol-version": "0.3"
 }

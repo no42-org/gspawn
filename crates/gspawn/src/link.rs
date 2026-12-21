@@ -525,8 +525,8 @@ mod tests {
         assert_eq!(other_version(&welcome(Some(PROTOCOL_VERSION))), None);
         assert_eq!(other_version(&welcome(None)), Some(version(0, 1)));
         assert_eq!(
-            other_version(&welcome(Some(version(0, 3)))),
-            Some(version(0, 3))
+            other_version(&welcome(Some(version(0, 4)))),
+            Some(version(0, 4))
         );
     }
 

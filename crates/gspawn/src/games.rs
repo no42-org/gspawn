@@ -8,6 +8,7 @@
 use crate::printable::printable;
 use gspawn_protocol::GameInfo;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -90,11 +91,57 @@ pub struct GameDefinition {
     pub agent_config_mount: String,
     pub ready_command: String,
     pub quit_command: String,
+    /// Absolute path in the container that the `path` of a spawn's file is relative to.
+    /// `None`: the game takes no files.
+    pub content_dir: Option<String>,
     command: Vec<String>,
     password_line: String,
+    /// Paths every spawn must name.
+    required_files: Vec<String>,
+    /// Patterns for the other paths a spawn may name.
+    allowed_files: Vec<String>,
+}
+
+/// Why a game does not take the files of a spawn. Each holds the path in question.
+#[derive(Debug, PartialEq)]
+pub enum FileRefusal {
+    /// A required file the spawn does not name.
+    Missing(String),
+    /// A path that is not a plain relative path, or that no rule of the game admits.
+    NotAllowed(String),
+    /// A path the spawn names twice.
+    Twice(String),
 }
 
 impl GameDefinition {
+    /// Checks the paths of a spawn's files against this definition: each is a plain
+    /// relative path that is required or matches an allowed pattern, none appears twice,
+    /// and every required file is among them.
+    pub fn check_files<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), FileRefusal> {
+        let mut named = BTreeSet::new();
+        for path in paths {
+            let admitted = self.required_files.iter().any(|r| r == path)
+                || self.allowed_files.iter().any(|p| matches(p, path));
+            if !plain_relative(path) || !admitted {
+                return Err(FileRefusal::NotAllowed(path.into()));
+            }
+            if !named.insert(path) {
+                return Err(FileRefusal::Twice(path.into()));
+            }
+        }
+        match self
+            .required_files
+            .iter()
+            .find(|r| !named.contains(r.as_str()))
+        {
+            Some(missing) => Err(FileRefusal::Missing(missing.clone())),
+            None => Ok(()),
+        }
+    }
+
     /// The container's argument list for a server on `port`.
     pub fn command(&self, port: u16) -> Vec<String> {
         let port = port.to_string();
@@ -127,6 +174,20 @@ struct Raw {
     quit_command: String,
     password_line: String,
     command: Vec<String>,
+    content_dir: Option<String>,
+    #[serde(default)]
+    required_files: Vec<RawRequired>,
+    #[serde(default)]
+    allowed_files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequired {
+    path: String,
+    /// For the operator who reads the file. The agent does not use it.
+    #[serde(rename = "description")]
+    _description: String,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +275,23 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
     if raw.password_line.matches("{password}").count() != 1 {
         return Err("needs exactly one {password} in password_line".into());
     }
+    let required_files: Vec<String> = raw.required_files.into_iter().map(|r| r.path).collect();
+    match &raw.content_dir {
+        Some(dir) if !dir.starts_with('/') => {
+            return Err("has a content_dir that is not absolute".into());
+        }
+        None if !required_files.is_empty() || !raw.allowed_files.is_empty() => {
+            return Err("names files but has no content_dir".into());
+        }
+        _ => {}
+    }
+    if !required_files
+        .iter()
+        .chain(&raw.allowed_files)
+        .all(|path| plain_relative(path))
+    {
+        return Err("has a file path or pattern that is not a plain relative path".into());
+    }
     Ok(GameDefinition {
         name: raw.name,
         version: raw.version,
@@ -226,9 +304,45 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
         agent_config_mount: raw.agent_config_mount,
         ready_command: raw.ready_command,
         quit_command: raw.quit_command,
+        content_dir: raw.content_dir,
         command: raw.command,
         password_line: raw.password_line,
+        required_files,
+        allowed_files: raw.allowed_files,
     })
+}
+
+/// True for a relative path whose components are all names: none is empty, `.` or `..`.
+/// So the path stays below the directory it is joined to, and has one spelling.
+fn plain_relative(path: &str) -> bool {
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// True when `path` matches `pattern`, component by component.
+/// A `*` in the pattern matches any run of characters inside one component.
+fn matches(pattern: &str, path: &str) -> bool {
+    let (mut patterns, mut parts) = (pattern.split('/'), path.split('/'));
+    loop {
+        match (patterns.next(), parts.next()) {
+            (Some(pattern), Some(part)) if matches_component(pattern, part) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn matches_component(pattern: &str, part: &str) -> bool {
+    let Some((before, after)) = pattern.split_once('*') else {
+        return pattern == part;
+    };
+    let Some(rest) = part.strip_prefix(before) else {
+        return false;
+    };
+    // The star takes any run, so try every place the rest of the pattern could start.
+    (0..=rest.len())
+        .filter(|&at| rest.is_char_boundary(at))
+        .any(|at| matches_component(after, &rest[at..]))
 }
 
 #[cfg(test)]
@@ -407,5 +521,137 @@ command = ["/bin/arena", "--port", "{port}"]
         let games = load(&[("1.toml", &b), ("2.toml", &a)]);
         let names: Vec<_> = games.info().into_iter().map(|g| g.name).collect();
         assert_eq!(names, ["a-game", "b-game"]);
+    }
+
+    const CONTENT: &str = r#"
+content_dir = "/content"
+required_files = [{ path = "baseq3/pak0.pk3", description = "the game data" }]
+allowed_files = ["*/*.pk3"]
+"#;
+
+    fn with_content() -> GameDefinition {
+        parse(&format!("{VALID}{CONTENT}")).unwrap()
+    }
+
+    #[test]
+    fn a_definition_without_content_keys_loads_and_takes_no_files() {
+        let game = parse(VALID).unwrap();
+        assert_eq!(game.content_dir, None);
+        assert_eq!(game.check_files([]), Ok(()));
+        assert_eq!(
+            game.check_files(["baseoa/a.pk3"]),
+            Err(FileRefusal::NotAllowed("baseoa/a.pk3".into()))
+        );
+    }
+
+    #[test]
+    fn a_definition_with_files_needs_a_content_dir() {
+        for keys in [
+            "allowed_files = [\"*/*.pk3\"]\n",
+            "required_files = [{ path = \"a/b.pk3\", description = \"d\" }]\n",
+        ] {
+            let reason = parse(&format!("{VALID}{keys}")).err().expect("a refusal");
+            assert_eq!(reason, "names files but has no content_dir");
+        }
+    }
+
+    #[test]
+    fn a_content_dir_must_be_absolute() {
+        let reason = parse(&format!("{VALID}content_dir = \"content\"\n")).err();
+        assert_eq!(reason.unwrap(), "has a content_dir that is not absolute");
+    }
+
+    #[test]
+    fn a_required_path_or_a_pattern_that_leaves_the_directory_is_refused() {
+        let content = "content_dir = \"/content\"\n";
+        for keys in [
+            "required_files = [{ path = \"../pak0.pk3\", description = \"d\" }]\n",
+            "required_files = [{ path = \"/pak0.pk3\", description = \"d\" }]\n",
+            "required_files = [{ path = \"\", description = \"d\" }]\n",
+            "allowed_files = [\"../*.pk3\"]\n",
+            "allowed_files = [\"/*/*.pk3\"]\n",
+            "allowed_files = [\"a//*.pk3\"]\n",
+            "allowed_files = [\"./*.pk3\"]\n",
+        ] {
+            let reason = parse(&format!("{VALID}{content}{keys}")).err();
+            assert_eq!(
+                reason.as_deref(),
+                Some("has a file path or pattern that is not a plain relative path"),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_and_allowed_files_pass() {
+        let game = with_content();
+        assert_eq!(game.content_dir.as_deref(), Some("/content"));
+        assert_eq!(
+            game.check_files(["baseq3/pak0.pk3", "cpma/z-cpma.pk3"]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_missing_required_file_is_named() {
+        assert_eq!(
+            with_content().check_files(["cpma/z-cpma.pk3"]),
+            Err(FileRefusal::Missing("baseq3/pak0.pk3".into()))
+        );
+    }
+
+    #[test]
+    fn a_path_that_no_rule_admits_is_refused() {
+        let game = with_content();
+        for path in [
+            "/etc/passwd",
+            "../x.pk3",
+            "baseq3/../x.pk3",
+            "baseq3//pak0.pk3",
+            "./baseq3/pak0.pk3",
+            "baseq3/lib.so",
+            "a/b/c.pk3",
+            "pak0.pk3",
+            "baseq3/pak0.pk3/",
+            "",
+        ] {
+            assert_eq!(
+                game.check_files(["baseq3/pak0.pk3", path]),
+                Err(FileRefusal::NotAllowed(path.into())),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_named_twice_is_refused() {
+        assert_eq!(
+            with_content().check_files(["baseq3/pak0.pk3", "baseq3/pak0.pk3"]),
+            Err(FileRefusal::Twice("baseq3/pak0.pk3".into()))
+        );
+    }
+
+    #[test]
+    fn a_star_matches_inside_one_component_only() {
+        let game = parse(&format!(
+            "{VALID}content_dir = \"/c\"\nallowed_files = [\"base/map-*.pk3\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            game.check_files(["base/map-dm1.pk3", "base/map-.pk3"]),
+            Ok(())
+        );
+        for path in [
+            "base/dm1.pk3",
+            "base/map-a/b.pk3",
+            "other/map-a.pk3",
+            "base/map-a.pk3x",
+        ] {
+            assert_eq!(
+                game.check_files([path]),
+                Err(FileRefusal::NotAllowed(path.into())),
+                "{path}"
+            );
+        }
     }
 }

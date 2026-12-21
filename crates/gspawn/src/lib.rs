@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod console;
 pub mod containers;
 pub mod enroll;
 pub mod games;

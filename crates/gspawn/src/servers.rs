@@ -708,7 +708,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     fn prepare(&mut self, game: &GameDefinition) -> Result<ContainerSpec, String> {
         let server_id = &self.record.summary.server_id;
         let port = self.record.summary.port.ok_or("the server has no port")?;
-        let (user, owner) = run_as(&game.user)?;
+        let (user, owner) = run_as(game.user);
         let store = &self.shared.store;
         let dir = store
             .server_dir(server_id, owner)
@@ -933,19 +933,15 @@ async fn exit_code(containers: &impl Containers, container: &str, server_id: &st
     }
 }
 
-/// The user a container runs as, and the owner of the files the agent writes for it.
-/// As root the agent hands both to the definition's `uid:gid`. Otherwise the container
+/// The user a container runs as, as `uid:gid`, and the owner of the files the agent writes
+/// for it. As root the agent hands both to the definition's `user`. Otherwise the container
 /// runs as the agent's own user, who owns the files already.
-fn run_as(user: &str) -> Result<(String, Option<(u32, u32)>), String> {
+fn run_as(user: (u32, u32)) -> (String, Option<(u32, u32)>) {
     let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
     if !uid.is_root() {
-        return Ok((format!("{}:{}", uid.as_raw(), gid.as_raw()), None));
+        return (format!("{}:{}", uid.as_raw(), gid.as_raw()), None);
     }
-    let owner = user
-        .split_once(':')
-        .and_then(|(uid, gid)| Some((uid.parse().ok()?, gid.parse().ok()?)))
-        .ok_or("the game's user is not a numeric uid:gid")?;
-    Ok((user.to_owned(), Some(owner)))
+    (format!("{}:{}", user.0, user.1), Some(user))
 }
 
 /// Writes `text` to `relative` under `dir`, creating its directories.

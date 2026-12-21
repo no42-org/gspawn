@@ -80,8 +80,8 @@ pub struct GameDefinition {
     pub image: String,
     pub console: gcon::Game,
     pub ports: RangeInclusive<u16>,
-    /// `uid:gid` the container runs as when the agent is root.
-    pub user: String,
+    /// The uid and gid the container runs as when the agent is root. The uid is not 0.
+    pub user: (u32, u32),
     /// Where the server directory is mounted in the container.
     pub data_dir: String,
     /// Where the broker's config text is written, relative to the server directory.
@@ -182,6 +182,27 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
     {
         return Err("has a config_path that is absolute or leaves the server directory".into());
     }
+    if raw.config_path.file_name().is_none() {
+        return Err("has a config_path that names no file".into());
+    }
+    // Digits only: u32::from_str would also accept a leading "+".
+    let id = |part: &str| {
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let user = match raw.user.split_once(':') {
+        Some((uid, gid)) => id(uid).zip(id(gid)),
+        None => None,
+    };
+    let Some(user) = user.filter(|(uid, _)| *uid != 0) else {
+        return Err("has a user that is not a numeric uid:gid with a uid other than 0".into());
+    };
+    if raw.ready_command.is_empty() || raw.quit_command.is_empty() {
+        return Err("has an empty ready_command or quit_command".into());
+    }
     if !raw.data_dir.starts_with('/') || !raw.agent_config_mount.starts_with('/') {
         return Err("has a data_dir or agent_config_mount that is not absolute".into());
     }
@@ -199,7 +220,7 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
         image: raw.image,
         console,
         ports: raw.ports.first..=raw.ports.last,
-        user: raw.user,
+        user,
         data_dir: raw.data_dir,
         config_path: raw.config_path,
         agent_config_mount: raw.agent_config_mount,
@@ -311,6 +332,23 @@ command = ["/bin/arena", "--port", "{port}"]
             (
                 "relative mount",
                 with("agent_config_mount", "agent_config_mount = \"x.cfg\""),
+            ),
+            (
+                "empty config_path",
+                with("config_path", "config_path = \"\""),
+            ),
+            ("user without a gid", with("user", "user = \"10001\"")),
+            ("user by name", with("user", "user = \"games:games\"")),
+            ("user with three parts", with("user", "user = \"1:1:1\"")),
+            ("user with a sign", with("user", "user = \"+1:1\"")),
+            ("user root", with("user", "user = \"0:1\"")),
+            (
+                "empty ready_command",
+                with("ready_command", "ready_command = \"\""),
+            ),
+            (
+                "empty quit_command",
+                with("quit_command", "quit_command = \"\""),
             ),
             ("empty command", with("command", "command = []")),
             (

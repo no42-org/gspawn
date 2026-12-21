@@ -216,6 +216,8 @@ impl Reservation {
         let text =
             toml::to_string(&file).map_err(|_| io(io::Error::from(io::ErrorKind::InvalidData)))?;
         self.file.write_all(text.as_bytes()).map_err(io)?;
+        // On disk before the name appears, so a crash never leaves an empty config behind.
+        self.file.as_file().sync_all().map_err(io)?;
         match self.file.persist_noclobber(&path) {
             Ok(_) => Ok(()),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {

@@ -561,8 +561,8 @@ struct Life<C: Containers, K: Consoles> {
     game: Arc<GameDefinition>,
     /// The broker's config text. Written into the server directory when the server starts.
     config: String,
-    /// The files the broker named, with their URLs. Dropped once they are fetched,
-    /// and never saved.
+    /// The files the broker named, with their URLs. Taken by `start`, which drops them
+    /// once they are fetched. Never saved.
     files: Vec<SpawnFile>,
     console: Arc<K::Console>,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
@@ -729,36 +729,39 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// Pulls the image, fetches the files, starts the container and watches it until the
     /// server ends.
     async fn start(&mut self, game: &GameDefinition) -> End {
-        // The URLs are secrets, so the files are dropped once this function is over.
-        let files = std::mem::take(&mut self.files);
         let shared = Arc::clone(&self.shared);
-        let fetch = async {
-            let pulled = shared.containers.ensure_image(&game.image).await;
-            pulled.map_err(|e| End::failed(EndReason::ImagePullFailed, e.to_string(), None))?;
-            shared.cache.fetch(&files).await.map_err(fetch_failed)
-        };
-        let fetched = tokio::select! {
-            biased;
-            () = asked_to_stop(&mut self.stop) => None,
-            fetched = fetch => Some(fetched),
+        // The URLs are secrets. They live in this block only, and what leaves it is each
+        // file's path in the content directory and its place on the box.
+        let fetched = {
+            let files = std::mem::take(&mut self.files);
+            let fetch = async {
+                let pulled = shared.containers.ensure_image(&game.image).await;
+                pulled.map_err(|e| End::failed(EndReason::ImagePullFailed, e.to_string(), None))?;
+                let on_box = shared.cache.fetch(&files).await.map_err(fetch_failed)?;
+                let paths = files.iter().map(|file| file.path.clone());
+                Ok::<Vec<(String, PathBuf)>, End>(paths.zip(on_box).collect())
+            };
+            tokio::select! {
+                biased;
+                () = asked_to_stop(&mut self.stop) => None,
+                fetched = fetch => Some(fetched),
+            }
         };
         let content = match fetched {
             Some(Ok(content)) => content,
             Some(Err(end)) => return end,
             // No container exists yet, so dropping the pull and the downloads is the whole stop.
-            None => Vec::new(),
+            None => return self.stopped_before_start(),
         };
-        // Asked again: a stop may have arrived while the fetch finished, and the start
-        // below is not raced against one.
+        // A stop may have arrived while the fetch finished, and the start below is not
+        // raced against one.
         if *self.stop.borrow() {
-            self.record.stop_requested = true;
-            return End::stopped();
+            return self.stopped_before_start();
         }
         self.record.summary.state = ServerState::Starting;
         if let Err(e) = self.shared.commit(&self.record) {
             return End::failed(EndReason::StartFailed, unsaved(&e), None);
         }
-        let content = files.iter().map(|file| file.path.as_str()).zip(content);
         let spec = match self.prepare(game, content) {
             Ok(spec) => spec,
             Err(message) => return End::failed(EndReason::StartFailed, message, None),
@@ -780,13 +783,19 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         self.watch(game, &container, true).await
     }
 
+    /// The end of a server that was asked to stop before it had a container.
+    fn stopped_before_start(&mut self) -> End {
+        self.record.stop_requested = true;
+        End::stopped()
+    }
+
     /// Writes the server directory, the broker's config and the agent's secret file,
     /// and describes the container. `content` is each fetched file: its path in the game's
     /// content directory and where it is on the box. The error is a message for the broker.
-    fn prepare<'a>(
+    fn prepare(
         &mut self,
         game: &GameDefinition,
-        content: impl Iterator<Item = (&'a str, PathBuf)>,
+        content: Vec<(String, PathBuf)>,
     ) -> Result<ContainerSpec, String> {
         let server_id = &self.record.summary.server_id;
         let port = self.record.summary.port.ok_or("the server has no port")?;
@@ -804,7 +813,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             .map_err(|e| format!("cannot write the console password file: {}", e.kind()))?;
         // A game that takes files has a content directory. `spawn` checked the paths.
         let content_dir = game.content_dir.as_deref().unwrap_or_default();
-        let content = content.map(|(path, host)| Mount {
+        let content = content.into_iter().map(|(path, host)| Mount {
             host,
             container: format!("{content_dir}/{path}"),
             read_only: true,

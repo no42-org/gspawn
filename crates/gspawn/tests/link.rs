@@ -211,8 +211,13 @@ struct Slow {
 }
 
 impl LinkPeer for Slow {
-    fn hello(&self) -> gspawn_protocol::Hello {
-        self.agent.hello()
+    fn attach(
+        &self,
+    ) -> (
+        gspawn_protocol::Hello,
+        tokio::sync::broadcast::Receiver<gspawn_protocol::Event>,
+    ) {
+        self.agent.attach()
     }
 
     async fn handle(&self, _: Request) -> Outcome {

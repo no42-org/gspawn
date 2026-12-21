@@ -423,6 +423,10 @@ After a reconnect, the same number can mean a different request.
 The agent handles requests concurrently, so replies can arrive in any order.
 Match each reply to its request by `id`.
 
+The agent handles at most 64 requests at once on one connection.
+A request counts until its reply is sent.
+The agent refuses one more with `busy` at once.
+
 ### When the link drops
 
 The agent runs a request to completion even if the connection drops while it works.
@@ -458,11 +462,16 @@ An event has no `id` and gets no answer.
 Events are not sent again after a reconnect.
 The `hello` on the new connection carries every server's current state and detail, so the broker loses nothing.
 
+The agent reconnects when it cannot keep up with its own events.
+This happens when the broker reads too slowly.
+The `hello` on the new connection carries what the dropped events would have said.
+
 ## Keeping the link alive
 
 The agent sends a WebSocket ping every 20 seconds.
 Any frame from the broker counts as proof that the broker is alive, a pong included.
 After 60 seconds without a frame the agent drops the connection and reconnects.
+It does the same when sending one frame takes longer than 60 seconds, because the broker stopped reading.
 A broker that has nothing to say must still answer pings, as WebSocket libraries do by default.
 
 ## Reconnecting
@@ -472,7 +481,8 @@ It sends a fresh hello each time.
 
 The wait starts at 1 second and doubles after each failed attempt, up to 60 seconds.
 The agent then scales the wait by a random factor between 0.5 and 1, so a fleet does not reconnect in step.
-A connection that reached the welcome resets the wait to 1 second.
+A connection that stayed up for at least 30 seconds after the welcome resets the wait to 1 second.
+A shorter one does not, so a broker that drops agents right after the welcome is not flooded with reconnects.
 
 ## Compatibility
 

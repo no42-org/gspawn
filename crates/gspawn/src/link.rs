@@ -9,18 +9,23 @@
 //! so [`run`] reconnects for ever and never takes the process down.
 
 use std::convert::Infallible;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use gspawn_protocol::{AgentMessage, BrokerMessage, Hello, Outcome, Reply, Request, Unreadable};
-use tokio::sync::mpsc;
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use gspawn_protocol::{
+    AgentMessage, BrokerMessage, ErrorCode, Event, Hello, Outcome, PROTOCOL_VERSION, ProtocolError,
+    ProtocolVersion, Reply, Request, Unreadable, Welcome,
+};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 
 use crate::config::AgentConfig;
@@ -35,6 +40,13 @@ pub const LINK_SILENCE: Duration = Duration::from_secs(60);
 pub const BACKOFF_START: Duration = Duration::from_secs(1);
 /// The longest wait between reconnects, before jitter.
 pub const BACKOFF_CAP: Duration = Duration::from_secs(60);
+/// A welcomed link that lasted this long resets the backoff.
+pub const STABLE_LINK: Duration = Duration::from_secs(30);
+/// The most requests handled at once per connection. One more is refused with `busy`.
+pub const MAX_IN_FLIGHT: usize = 64;
+/// The largest message or frame the broker may send, in bytes. A spawn with the largest
+/// config fits several times over.
+pub const MAX_BROKER_FRAME: usize = 1 << 20;
 
 /// Limit for opening the connection and for the broker's welcome.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,12 +55,12 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// What the link needs from the rest of the agent.
 pub trait LinkPeer: Send + Sync + 'static {
-    /// The state sent as `hello` on every connect.
-    fn hello(&self) -> Hello;
-    /// Answers one broker request.
-    /// The request runs to completion even if the link drops meanwhile,
-    /// so a handler is never cut in half by a reconnect.
+    /// The hello for a new connection and every event after it, taken in one step.
+    /// No state change falls between the two, and none is in both.
+    fn attach(&self) -> (Hello, broadcast::Receiver<Event>);
+    /// Answers one request. Runs to completion even if the link drops meanwhile.
     /// The reply is discarded when the connection the request arrived on is gone.
+    /// A panic becomes an `internal` reply and leaves the link up.
     fn handle(&self, request: Request) -> impl Future<Output = Outcome> + Send;
 }
 
@@ -60,7 +72,7 @@ pub async fn run(config: &AgentConfig, trust: &Trust, peer: Arc<impl LinkPeer>) 
     loop {
         let ended = connect_and_serve(config, trust, &peer, KEEPALIVE).await;
         tracing::error!(reason = %ended.reason, "link to the broker ended");
-        if ended.welcomed {
+        if resets_backoff(ended.welcomed_for) {
             attempt = 0;
         }
         let delay = backoff_delay(attempt, rand::random_range(0.0..=1.0));
@@ -80,17 +92,22 @@ pub fn backoff_delay(attempt: u32, jitter: f64) -> Duration {
     base.mul_f64(0.5 + 0.5 * jitter)
 }
 
+/// Whether a link that stayed welcomed this long starts the backoff over.
+fn resets_backoff(welcomed_for: Duration) -> bool {
+    welcomed_for >= STABLE_LINK
+}
+
 /// Why one connection ended.
 struct Ended {
-    /// The broker accepted the hello before the connection ended.
-    welcomed: bool,
+    /// How long the connection lasted after the broker's welcome. Zero without a welcome.
+    welcomed_for: Duration,
     reason: String,
 }
 
 impl Ended {
     fn before_welcome(reason: impl Into<String>) -> Ended {
         Ended {
-            welcomed: false,
+            welcomed_for: Duration::ZERO,
             reason: reason.into(),
         }
     }
@@ -121,15 +138,19 @@ async fn connect_and_serve(
         Ok(Err(reason)) => return Ended::before_welcome(reason),
         Err(_) => return Ended::before_welcome("connecting timed out"),
     };
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, greet(&mut socket, peer.hello())).await {
+    // Attached only now, so events cannot pile up while the socket opens.
+    let (hello, events) = peer.attach();
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, greet(&mut socket, hello)).await {
         Ok(Ok(())) => {}
         Ok(Err(reason)) => return Ended::before_welcome(reason),
         Err(_) => return Ended::before_welcome("no welcome in time"),
     }
     tracing::info!("connected to the broker");
+    let welcomed_at = Instant::now();
+    let reason = serve(socket, peer, events, keepalive).await;
     Ended {
-        welcomed: true,
-        reason: serve(socket, peer, keepalive).await,
+        welcomed_for: welcomed_at.elapsed(),
+        reason,
     }
 }
 
@@ -145,21 +166,30 @@ async fn open(config: &AgentConfig, trust: &Trust) -> Result<Socket, String> {
     // Keeps the value out of any debug print of the request.
     auth.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, auth);
-    let (socket, _) =
-        connect_async_tls_with_config(request, None, false, Some(trust.websocket_connector()))
-            .await
-            .map_err(|e| e.to_string())?;
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_BROKER_FRAME))
+        .max_frame_size(Some(MAX_BROKER_FRAME));
+    let connector = Some(trust.websocket_connector());
+    let (socket, _) = connect_async_tls_with_config(request, Some(limits), false, connector)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(socket)
 }
 
 /// Sends the hello and waits for the broker's welcome.
 async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
-    send(socket, &AgentMessage::Hello(hello)).await?;
+    send(socket, text(&AgentMessage::Hello(hello)), HANDSHAKE_TIMEOUT).await?;
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => {
                 return match BrokerMessage::parse(&text) {
-                    Ok(BrokerMessage::Welcome(_)) => Ok(()),
+                    Ok(BrokerMessage::Welcome(welcome)) => {
+                        if let Some(broker) = other_version(&welcome) {
+                            tracing::warn!(%broker, agent = %PROTOCOL_VERSION,
+                                "the broker speaks another protocol version");
+                        }
+                        Ok(())
+                    }
                     _ => Err("the broker answered the hello with something else".into()),
                 };
             }
@@ -171,9 +201,15 @@ async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
     }
 }
 
-/// Serves requests until the connection ends. Returns why it ended.
-async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>, keepalive: Keepalive) -> String {
-    let (replies_tx, mut replies) = mpsc::unbounded_channel::<Reply>();
+/// Serves requests and sends events until the connection ends. Returns why it ended.
+/// Every send is bounded by the silence limit, so a broker that stops reading ends the connection.
+async fn serve(
+    mut socket: Socket,
+    peer: &Arc<impl LinkPeer>,
+    mut events: broadcast::Receiver<Event>,
+    keepalive: Keepalive,
+) -> String {
+    let (replies_tx, mut replies) = mpsc::channel::<Reply>(MAX_IN_FLIGHT);
     let mut ping = tokio::time::interval_at(
         Instant::now() + keepalive.ping_interval,
         keepalive.ping_interval,
@@ -181,62 +217,114 @@ async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>, keepalive: Keepali
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut silence_deadline = Instant::now() + keepalive.silence;
     loop {
-        let result = tokio::select! {
+        let frame = tokio::select! {
             frame = socket.next() => match frame {
                 Some(Ok(frame)) => {
                     // Any frame, a pong included, proves the broker is alive.
                     silence_deadline = Instant::now() + keepalive.silence;
                     match frame {
-                        Message::Text(text) => {
-                            on_text(&text, peer, &replies_tx);
-                            Ok(())
-                        }
+                        Message::Text(message) => match on_text(&message, peer, &replies_tx) {
+                            Some(answer) => text(&AgentMessage::Reply(answer)),
+                            None => continue,
+                        },
                         Message::Close(frame) => return describe_close(frame),
-                        _ => Ok(()),
+                        _ => continue,
                     }
                 }
                 Some(Err(e)) => return e.to_string(),
                 None => return "connection closed".into(),
             },
-            Some(reply) = replies.recv() => send(&mut socket, &AgentMessage::Reply(reply)).await,
-            _ = ping.tick() => socket.send(Message::Ping(Default::default())).await.map_err(|e| e.to_string()),
+            Some(reply) = replies.recv() => text(&AgentMessage::Reply(reply)),
+            event = events.recv() => match event {
+                Ok(event) => text(&AgentMessage::Event(event)),
+                // The next hello carries the current state, so a reconnect loses nothing.
+                Err(RecvError::Lagged(missed)) => {
+                    return format!("the link fell {missed} events behind");
+                }
+                Err(RecvError::Closed) => return "the agent sends no more events".into(),
+            },
+            _ = ping.tick() => Message::Ping(Default::default()),
             _ = tokio::time::sleep_until(silence_deadline) => {
                 return format!("no frame from the broker for {:?}", keepalive.silence);
             }
         };
-        if let Err(reason) = result {
+        if let Err(reason) = send(&mut socket, frame, keepalive.silence).await {
             return reason;
         }
     }
 }
 
-/// Handles one text frame from the broker.
+/// Handles one text frame from the broker. Returns the answer to send at once, if any.
 /// Each request runs in its own detached task, so a slow one blocks neither pings nor other requests.
-fn on_text(text: &str, peer: &Arc<impl LinkPeer>, replies: &mpsc::UnboundedSender<Reply>) {
-    // A send error below means the connection is gone and the reply has nowhere to go.
+/// A request holds a slot in `replies` from its arrival, so at most `MAX_IN_FLIGHT` are handled
+/// or waiting to be sent. The one past that is answered with `busy`.
+fn on_text(text: &str, peer: &Arc<impl LinkPeer>, replies: &mpsc::Sender<Reply>) -> Option<Reply> {
     match BrokerMessage::parse(text) {
-        Ok(BrokerMessage::Welcome(_)) => tracing::warn!("ignoring a welcome after the handshake"),
+        Ok(BrokerMessage::Welcome(_)) => {
+            tracing::warn!("ignoring a welcome after the handshake");
+            None
+        }
         Ok(BrokerMessage::Request(request)) => {
-            let (peer, replies) = (peer.clone(), replies.clone());
+            let id = request.id;
+            let Ok(slot) = replies.clone().try_reserve_owned() else {
+                return Some(error(
+                    id,
+                    ErrorCode::Busy,
+                    format!("the agent already handles {MAX_IN_FLIGHT} requests"),
+                ));
+            };
+            let peer = peer.clone();
             tokio::spawn(async move {
-                let id = request.id;
-                let outcome = peer.handle(request).await;
-                let _ = replies.send(Reply { id, outcome });
+                let reply = match AssertUnwindSafe(peer.handle(request)).catch_unwind().await {
+                    Ok(outcome) => Reply { id, outcome },
+                    Err(_) => {
+                        tracing::error!(id, "a request handler panicked");
+                        error(
+                            id,
+                            ErrorCode::Internal,
+                            "the agent failed while handling the request".into(),
+                        )
+                    }
+                };
+                // Dropped when the connection the request arrived on is gone.
+                slot.send(reply);
             });
+            None
         }
-        Err(Unreadable::Answer(reply)) => {
-            let _ = replies.send(reply);
+        Err(Unreadable::Answer(reply)) => Some(reply),
+        Err(Unreadable::Drop(reason)) => {
+            tracing::warn!("dropping {reason} from the broker");
+            None
         }
-        Err(Unreadable::Drop(reason)) => tracing::warn!("dropping {reason} from the broker"),
     }
 }
 
-async fn send(socket: &mut Socket, message: &AgentMessage) -> Result<(), String> {
-    let text = serde_json::to_string(message).expect("agent messages serialise");
-    socket
-        .send(Message::text(text))
-        .await
-        .map_err(|e| e.to_string())
+/// The broker's protocol version when it is not the agent's. A broker that names none
+/// speaks 0.1.
+fn other_version(welcome: &Welcome) -> Option<ProtocolVersion> {
+    let broker = welcome
+        .protocol
+        .unwrap_or(ProtocolVersion { major: 0, minor: 1 });
+    (broker != PROTOCOL_VERSION).then_some(broker)
+}
+
+fn error(id: u64, code: ErrorCode, message: String) -> Reply {
+    Reply {
+        id,
+        outcome: Outcome::Error(ProtocolError { code, message }),
+    }
+}
+
+fn text(message: &AgentMessage) -> Message {
+    Message::text(serde_json::to_string(message).expect("agent messages serialise"))
+}
+
+/// Sends one frame. Fails when the socket fails or the send takes longer than `limit`.
+async fn send(socket: &mut Socket, frame: Message, limit: Duration) -> Result<(), String> {
+    match tokio::time::timeout(limit, socket.send(frame)).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("a send to the broker took longer than {limit:?}")),
+    }
 }
 
 fn describe_close(frame: Option<CloseFrame>) -> String {
@@ -252,6 +340,10 @@ fn describe_close(frame: Option<CloseFrame>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gspawn_protocol::{Call, ErrorCode, ProtocolError, ReplyBody, ServerState, ServerSummary};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
     use super::*;
 
     #[test]
@@ -265,18 +357,43 @@ mod tests {
         assert_eq!(backoff_delay(2, 0.0), s(2));
     }
 
-    struct Quiet;
+    /// A peer the tests drive. They emit its events, and its handler acts on the call:
+    /// `status` panics, `stop` waits at `gate`, and every call answers with an empty list.
+    struct Scripted {
+        hello: Hello,
+        events: broadcast::Sender<Event>,
+        /// Opens when `MAX_IN_FLIGHT` handlers and the test wait at it.
+        gate: tokio::sync::Barrier,
+    }
 
-    impl LinkPeer for Quiet {
-        fn hello(&self) -> Hello {
-            crate::agent::Agent::new(
+    impl Scripted {
+        /// `capacity` is how many events a slow link may fall behind before it lags.
+        fn new(capacity: usize) -> Arc<Scripted> {
+            let agent = crate::agent::Agent::new(
                 &config_for("http://unused"),
                 crate::host::HostFacts::detect(),
-            )
-            .hello()
+            );
+            Arc::new(Scripted {
+                hello: agent.attach().0,
+                events: broadcast::channel(capacity).0,
+                gate: tokio::sync::Barrier::new(MAX_IN_FLIGHT + 1),
+            })
         }
-        async fn handle(&self, _: Request) -> Outcome {
-            unreachable!("the broker sends no requests")
+    }
+
+    impl LinkPeer for Scripted {
+        fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
+            (self.hello.clone(), self.events.subscribe())
+        }
+        async fn handle(&self, request: Request) -> Outcome {
+            match request.call {
+                Call::Status { .. } => panic!("the scripted handler fails"),
+                Call::Stop { .. } => {
+                    self.gate.wait().await;
+                }
+                _ => {}
+            }
+            Outcome::Result(ReplyBody::List { servers: vec![] })
         }
     }
 
@@ -320,14 +437,14 @@ mod tests {
         let trust = Trust::new(None).unwrap();
         let config = config_for(&url);
         let link = tokio::spawn(async move {
-            connect_and_serve(&config, &trust, &Arc::new(Quiet), FAST).await
+            connect_and_serve(&config, &trust, &Scripted::new(1), FAST).await
         });
         serving_rx.await.unwrap();
         let ended = tokio::time::timeout(10 * FAST.silence, link)
             .await
             .expect("the silence rule ends the connection")
             .unwrap();
-        assert!(ended.welcomed, "{}", ended.reason);
+        assert!(ended.welcomed_for >= FAST.silence, "{}", ended.reason);
         assert!(ended.reason.contains("no frame"), "{}", ended.reason);
     }
 
@@ -345,8 +462,8 @@ mod tests {
             while let Some(Ok(_)) = ws.next().await {}
         });
         let trust = Trust::new(None).unwrap();
-        let ended = connect_and_serve(&config_for(&url), &trust, &Arc::new(Quiet), FAST).await;
-        assert!(!ended.welcomed);
+        let ended = connect_and_serve(&config_for(&url), &trust, &Scripted::new(1), FAST).await;
+        assert_eq!(ended.welcomed_for, Duration::ZERO);
         assert!(ended.reason.contains("something else"), "{}", ended.reason);
     }
 
@@ -383,7 +500,7 @@ mod tests {
         let trust = Trust::new(None).unwrap();
         let config = config_for(&url);
         let link = tokio::spawn(async move {
-            connect_and_serve(&config, &trust, &Arc::new(Quiet), FAST).await
+            connect_and_serve(&config, &trust, &Scripted::new(1), FAST).await
         });
         serving_rx.await.unwrap();
         let still_serving = tokio::time::timeout(3 * FAST.silence, link).await;
@@ -392,5 +509,239 @@ mod tests {
             "the link ended: {}",
             still_serving.unwrap().unwrap().reason
         );
+    }
+
+    #[test]
+    fn a_broker_of_another_protocol_version_is_noticed() {
+        let version = |major, minor| ProtocolVersion { major, minor };
+        let welcome = |protocol| Welcome { protocol };
+        assert_eq!(other_version(&welcome(Some(PROTOCOL_VERSION))), None);
+        assert_eq!(other_version(&welcome(None)), Some(version(0, 1)));
+        assert_eq!(
+            other_version(&welcome(Some(version(0, 3)))),
+            Some(version(0, 3))
+        );
+    }
+
+    #[test]
+    fn the_backoff_resets_only_after_a_stable_link() {
+        let s = Duration::from_secs;
+        assert!(!resets_backoff(Duration::ZERO));
+        assert!(!resets_backoff(s(29)));
+        assert!(resets_backoff(s(30)));
+        assert!(resets_backoff(s(3600)));
+    }
+
+    /// Longest a test waits for the link or the scripted broker.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    async fn listen() -> (TcpListener, AgentConfig) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = config_for(&format!("http://{}", listener.local_addr().unwrap()));
+        (listener, config)
+    }
+
+    /// Accepts the agent's connection and reads its hello. The agent has attached by then.
+    async fn accept_hello(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        next_message(&mut ws).await;
+        ws
+    }
+
+    async fn welcome(ws: &mut WebSocketStream<TcpStream>) {
+        ws.send(Message::text(r#"{"type":"welcome"}"#))
+            .await
+            .unwrap();
+    }
+
+    /// The next text frame from the agent. Answers pings on the way.
+    async fn next_message(ws: &mut WebSocketStream<TcpStream>) -> AgentMessage {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => return serde_json::from_str(&text).unwrap(),
+                Some(Ok(_)) => {}
+                other => panic!("the agent left: {other:?}"),
+            }
+        }
+    }
+
+    fn spawn_link(config: AgentConfig, peer: Arc<Scripted>) -> JoinHandle<Ended> {
+        tokio::spawn(async move {
+            let trust = Trust::new(None).unwrap();
+            connect_and_serve(&config, &trust, &peer, FAST).await
+        })
+    }
+
+    fn server_state(server_id: &str) -> Event {
+        Event::ServerState {
+            server: ServerSummary {
+                server_id: server_id.into(),
+                label: "Final".into(),
+                game: "openarena".into(),
+                state: ServerState::Ready,
+                address: Some("192.0.2.10".into()),
+                port: Some(27960),
+                reason: None,
+                message: None,
+                exit_code: None,
+                log_tail: None,
+                container_id: None,
+            },
+        }
+    }
+
+    fn list_reply(id: u64) -> AgentMessage {
+        AgentMessage::Reply(Reply {
+            id,
+            outcome: Outcome::Result(ReplyBody::List { servers: vec![] }),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_event_reaches_the_broker() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(16);
+        let events = peer.events.clone();
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            events.send(server_state("s-1")).unwrap();
+            next_message(&mut ws).await
+        });
+        let link = spawn_link(config, peer);
+        let received = tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        assert_eq!(received, AgentMessage::Event(server_state("s-1")));
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn a_change_made_before_the_welcome_is_sent_after_it() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(16);
+        let events = peer.events.clone();
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            events.send(server_state("s-1")).unwrap();
+            welcome(&mut ws).await;
+            next_message(&mut ws).await
+        });
+        let link = spawn_link(config, peer);
+        let received = tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        assert_eq!(received, AgentMessage::Event(server_state("s-1")));
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn a_broker_frame_past_the_limit_ends_the_connection() {
+        let (listener, config) = listen().await;
+        tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            let _ = ws
+                .send(Message::text("x".repeat(MAX_BROKER_FRAME + 1)))
+                .await;
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let ended = tokio::time::timeout(WAIT, spawn_link(config, Scripted::new(1)))
+            .await
+            .expect("the large frame ends the connection")
+            .expect("the link does not panic");
+        assert!(ended.reason.contains("too long"), "{}", ended.reason);
+    }
+
+    #[tokio::test]
+    async fn a_lagged_event_stream_ends_the_connection() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(1);
+        let events = peer.events.clone();
+        tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            // No await between the sends, so the link cannot read one in between.
+            for id in ["s-1", "s-2", "s-3"] {
+                events.send(server_state(id)).unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let ended = tokio::time::timeout(WAIT, spawn_link(config, peer))
+            .await
+            .expect("the lag ends the connection")
+            .unwrap();
+        assert!(ended.reason.contains("events"), "{}", ended.reason);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_answers_internal_and_keeps_the_link() {
+        let (listener, config) = listen().await;
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            ws.send(Message::text(
+                r#"{"type":"status","id":1,"server_id":"s-1"}"#,
+            ))
+            .await
+            .unwrap();
+            let failed = next_message(&mut ws).await;
+            ws.send(Message::text(r#"{"type":"list","id":2}"#))
+                .await
+                .unwrap();
+            (failed, next_message(&mut ws).await)
+        });
+        let link = spawn_link(config, Scripted::new(1));
+        let (failed, after) = tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        assert_eq!(
+            failed,
+            AgentMessage::Reply(Reply {
+                id: 1,
+                outcome: Outcome::Error(ProtocolError {
+                    code: ErrorCode::Internal,
+                    message: "the agent failed while handling the request".into(),
+                }),
+            })
+        );
+        assert_eq!(after, list_reply(2));
+        assert!(!link.is_finished());
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn the_request_past_the_cap_is_refused_with_busy() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(1);
+        let gated = peer.clone();
+        let cap = MAX_IN_FLIGHT as u64;
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            for id in 1..=cap + 1 {
+                let stop = format!(r#"{{"type":"stop","id":{id},"server_id":"s-1"}}"#);
+                ws.send(Message::text(stop)).await.unwrap();
+            }
+            // The first `cap` handlers wait at the gate, so only the refusal can come first.
+            let refused = next_message(&mut ws).await;
+            gated.gate.wait().await;
+            let mut answered = Vec::new();
+            for _ in 0..cap {
+                answered.push(next_message(&mut ws).await);
+            }
+            (refused, answered)
+        });
+        let link = spawn_link(config, peer);
+        let (refused, mut answered) = tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        let AgentMessage::Reply(Reply {
+            id,
+            outcome: Outcome::Error(error),
+        }) = refused
+        else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        assert_eq!((id, error.code), (cap + 1, ErrorCode::Busy));
+        answered.sort_by_key(|reply| match reply {
+            AgentMessage::Reply(reply) => reply.id,
+            _ => u64::MAX,
+        });
+        assert_eq!(answered, (1..=cap).map(list_reply).collect::<Vec<_>>());
+        link.abort();
     }
 }

@@ -146,6 +146,14 @@ A broker that restarts and forgets its credentials answers 4001.
 The agent does not stop on a close code.
 It keeps reconnecting with the same credential until the operator enrolls it again.
 
+Enrolling again gives the agent a new `agent_id`.
+Containers started before keep the old ID in their `org.no42.gspawn.agent` label.
+The agent lists only containers with its current ID.
+It still finds the container of each live server by the container ID in the server's record, and carries on with it.
+A running container with the old ID and no live record is not listed, not even as `unmanaged`.
+The exited container of an ended server with the old ID is not removed.
+Stop the servers before you enroll again if you want none of these left behind.
+
 A second connection from the same agent replaces the first.
 The broker ends the old one.
 It may drop the old connection without a close frame, as the dev broker does.
@@ -172,6 +180,7 @@ The agent describes each game server with the same object everywhere: in `hello.
 `label` is the free text the broker gave at spawn.
 The agent stores and returns it and never interprets it.
 `game` is the name of the game definition, as listed in `hello.games[].name`.
+An `unmanaged` server without a record has no label and no game, so both are empty strings.
 
 The other members are the state's detail.
 A member that does not apply is left out, never sent as `null`.
@@ -190,12 +199,16 @@ A member that does not apply is left out, never sent as `null`.
 
 ```text
 fetching -> starting -> ready -> stopping -> stopped
-    |           |         |
-    v           v         v
-  failed      failed   crashed
+   |           |          |
+   |           |          +-> crashed
+   |           +-> failed
+   +-> failed
+   +-> stopped          (a stop in fetching)
 ```
 
-`stop` works in every state before `stopped`, so `fetching` and `starting` can also lead to `stopping`.
+`stop` works in every state before `stopped`.
+A stop in `fetching` ends the server as `stopped` at once, with no `stopping` state.
+A stop in `starting` or `ready` goes through `stopping`, and a `ready` server can also end as `crashed`.
 `stopped`, `crashed` and `failed` are final.
 
 | State | Meaning | Members besides the four above |
@@ -205,17 +218,22 @@ fetching -> starting -> ready -> stopping -> stopped
 | `ready` | The server answered a console command. Players can join. | `address`, `port` |
 | `stopping` | The agent is stopping the server. | `address`, `port` |
 | `stopped` | The server stopped on request. | `address`, `port`, `reason` |
-| `crashed` | The container exited without a stop request. | `address`, `port`, `exit_code`, `log_tail` |
-| `failed` | The server never reached `ready`. | `address`, `port`, `reason`, `message`, and `exit_code` and `log_tail` when a container ran and exited |
-| `unmanaged` | A container with this agent's label that the agent cannot manage, because its record is gone. | `container_id` |
+| `crashed` | The container exited without a stop request. | `address`, `port`, and `exit_code` and `log_tail` when Docker gave an exit code |
+| `failed` | The server never reached `ready`. | `address`, `port`, `reason`, `message`, and `exit_code` and `log_tail` when a container ran and Docker gave an exit code |
+| `unmanaged` | A running container that the agent cannot manage. See [Unmanaged servers](#unmanaged-servers). | `container_id` |
+
+`stopped` has no `exit_code` and no `log_tail`, even when the agent had to kill the container.
+`crashed` has no `reason`.
+It carries a `message` in two cases.
+One is that the agent failed while it ran the server.
+The other is that the game definition is gone after an agent restart and the container no longer runs, with the message `the game is not installed`.
+`exit_code` is missing when the container was already gone, so Docker had no code to give.
+After an agent restart, a `ready` server whose container is gone is `crashed` with none of these members.
 
 The port stays reserved for the server from `spawn` until it ends, so it is known in `fetching` already.
-The agent waits 60 seconds after `starting` begins for the server to answer.
+The agent waits 60 seconds after the container has started for the server to answer a console command.
+The image pull does not count.
 After that it kills the container and the server fails with `start_timeout`.
-
-An `unmanaged` server may hold a running match, so the agent leaves it running.
-It takes `stop` and nothing else.
-When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`, then forgets the server.
 
 `reason` is one of:
 
@@ -226,9 +244,43 @@ When it is stopped, the agent sends one `server_state` event with `stopped` and 
 | `start_failed` | `failed` | The container could not be started. |
 | `start_timeout` | `failed` | The server did not answer within 60 seconds. |
 | `exited_before_ready` | `failed` | The container exited before the server was ready. |
-| `agent_restarted` | `failed` | The agent restarted while it set the server up, and cannot resume it. |
+| `agent_restarted` | `failed` | The agent restarted while the server was `fetching`, or `starting` with no container yet, and cannot resume it. |
 
 An ended server stays in the list until the operator clears the agent's state directory.
+
+To clear the state directory, stop every live server first, then stop the agent, remove the directory and start the agent again.
+A record holds the console password and the request key of its server.
+A server whose record is gone while its container runs shows up as `unmanaged`, and the agent can only stop it.
+
+### Unmanaged servers
+
+An `unmanaged` server is a running container that the agent cannot manage.
+It happens when the agent's record of the container is gone or unreadable, and when a container outlives its ended server.
+It also happens when a server's game definition is missing after an agent restart, for example after a typo in the file.
+It may hold a running match, so the agent leaves it running.
+
+- It counts toward `max_servers`.
+- It takes `stop` and nothing else.
+- `command` and `status` answer `not_ready`.
+- When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`.
+- Then the agent drops the server from its list.
+- When its container exits by itself, the agent sends one `server_state` event with `crashed`.
+- That event carries `exit_code` when Docker gives one, and no `log_tail`.
+- Then the agent drops the server and leaves the container in place.
+
+A server whose game definition is missing keeps its own `server_id`, `label` and `game`.
+The agent leaves its record as it is.
+Put the definition back and restart the agent, and the server is managed again.
+When such a server is stopped or its container exits, the agent also saves that end in the record.
+The next start then lists the server as it was last reported.
+
+Any other unmanaged server has no label and no game.
+Its `server_id` is the one on the container's label when that is a valid ID that no other server uses.
+Otherwise it is `s-` and the first 12 lowercase letters and digits of the container ID.
+A container whose derived ID is already another server's is not listed.
+A running container whose label names a server that has already ended is not that server's.
+It shows up as `unmanaged` under the derived ID, so the broker can see and stop it.
+The agent removes only the exited container of an ended server.
 
 ## Requests and replies
 
@@ -275,8 +327,18 @@ A failed reply has an `error` member instead, with a `code` and a `message`.
 `game` names a game definition installed on the agent.
 `config` is the text of the server's config file.
 Host name, game type, map rotation and join password belong there.
-The agent's port and console password override anything `config` sets.
+The agent's port and console password override anything `config` sets, at start.
 The agent never logs `config`.
+
+The agent does not filter `config`.
+A config must not set `net_port` or `rconpassword` after the start, and must not run `net_restart`.
+OpenArena latches `net_port`, so a `net_restart` moves the server to the port in the config.
+The agent's console still talks to the old port and loses the server.
+The agent's password file runs after the config.
+A config that sets `rconpassword`, starts a map and then waits delays the agent's password.
+The start probe may then fail with `start_timeout`.
+Leave `rconpassword` out of the config.
+[Game definitions](game-definitions.md) has the details.
 
 The reply comes at once, with the new server's ID.
 The server starts in `fetching`.
@@ -287,6 +349,8 @@ Its progress arrives as `server_state` events.
 ```
 
 The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `server_limit`, `no_free_port`.
+If the agent cannot save the new server's record, it answers `internal` and creates nothing.
+The broker may retry with the same key.
 
 #### Request keys
 
@@ -295,6 +359,7 @@ The broker chooses it.
 
 - A second `spawn` with the same key and the same `label`, `game` and `config` creates nothing. Its reply names the server the key is bound to, whatever that server's state.
 - The same key with a different `label`, `game` or `config` is refused with `request_key_conflict`.
+- The key stays bound after an agent restart, because the agent saves it with the server.
 - A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
 - Two `spawn` requests with one key that arrive at the same moment create one server. Both replies name it.
 
@@ -307,8 +372,17 @@ The broker chooses it.
 ```
 
 The agent asks the game server to quit, waits up to 10 seconds, then kills the container.
-In `fetching` and `starting` it ends the server at once.
+In `fetching` it drops the image pull and ends the server.
+In `starting` it kills the container.
 The reply comes when the server has ended.
+
+The reply is bounded.
+The agent waits 30 seconds for the server to end, counted from the moment it receives the `stop`.
+For a `ready` server, the 10 seconds of quit time come first, so the wait is 40 seconds.
+If the server has not ended by then, for example because Docker is down, the agent answers `timeout` with the message `the server has not ended yet, the stop continues`.
+The stop does go on.
+The agent sends the kill again every 5 seconds, and the end arrives as a `server_state` event.
+A broker that waits for a `stop` reply must wait longer than these 40 seconds.
 
 ```json
 {"type": "reply", "id": 2, "result": {"kind": "stop"}}
@@ -316,6 +390,17 @@ The reply comes when the server has ended.
 
 `stop` on a server that has already ended succeeds and changes nothing.
 A retry after a lost reply is therefore safe.
+The exception is an `unmanaged` server.
+The agent drops it once it has stopped, so a retry answers `unknown_server`.
+Read that answer as success.
+
+A `stop` that arrives when the container has just exited by itself can answer success while the event says `crashed`.
+The reply says the server has ended.
+The event says how.
+Take the final state from the event or from `list`.
+
+`stop` on an `unmanaged` server kills its container.
+See [Unmanaged servers](#unmanaged-servers).
 
 ### command
 
@@ -334,6 +419,8 @@ A reply can take seconds.
 Commands to one server queue, because the game server accepts about one console packet per second.
 The error `timeout` means the game server did not answer in time.
 The command may still have run, and the agent never sends it twice.
+The error `bad_request` also covers a command that the console cannot send.
+Any other console failure is `internal`.
 
 The agent does not quote player names.
 A name with a space or a quote changes how the game server reads the command.
@@ -391,15 +478,15 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | --- | --- |
 | `unknown_request` | The `type` is not a request this agent knows. The message names it. |
 | `bad_request` | A member is missing, has the wrong type or breaks its limit. The message names the request and the rule, never the value. |
-| `internal` | The agent failed while handling a request that it understood. |
-| `busy` | The agent handles too many requests at once. Try again later. |
+| `internal` | The agent failed while handling a request that it understood. For example it could not save a new server's record, or the console failed in a way no other code names. |
+| `busy` | The agent handles 64 requests at once on this connection. Try again later. |
 | `unknown_game` | `spawn` names a game that is not installed on the agent. |
-| `server_limit` | The servers that have not ended number `max_servers` already. |
+| `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
 | `no_free_port` | Every port in the game's range is taken. |
 | `request_key_conflict` | The `request_key` is bound to a server spawned with other parameters. |
 | `unknown_server` | The agent has no server with this `server_id`. |
 | `not_ready` | The server is not `ready`. The message names its state. |
-| `timeout` | The game server did not answer in time. The command may still have run. |
+| `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
 | `console_locked` | The game server refused the agent's console password. |
 
 A newer agent may send a code this list lacks.
@@ -423,9 +510,9 @@ After a reconnect, the same number can mean a different request.
 The agent handles requests concurrently, so replies can arrive in any order.
 Match each reply to its request by `id`.
 
-The agent handles at most 64 requests at once on one connection.
-A request counts until its reply is sent.
-The agent refuses one more with `busy` at once.
+The agent handles at most 64 requests at once on each connection.
+A request holds its slot from its arrival until its reply is ready to send, and a slow `stop` holds one for as long as it takes.
+The agent refuses the 65th with `busy` at once.
 
 ### When the link drops
 
@@ -460,11 +547,90 @@ An event has no `id` and gets no answer.
 ```
 
 Events are not sent again after a reconnect.
+Changes that happen while the link is down produce no event for that connection.
 The `hello` on the new connection carries every server's current state and detail, so the broker loses nothing.
+The `hello` is the truth.
+Compare it with what the broker knows and settle the difference.
 
 The agent reconnects when it cannot keep up with its own events.
 This happens when the broker reads too slowly.
 The `hello` on the new connection carries what the dropped events would have said.
+
+## Agent restarts
+
+The agent keeps a record of each server on disk.
+When it restarts, it leaves the containers running, matches them to the records by the container label, and carries on.
+When no container with the agent's label carries a live record's server ID, the agent uses the container ID in the record.
+It sends no event for what it finds, so the broker learns it from the `hello` of its first connection.
+
+| Record before the restart | Docker has | The server is |
+| --- | --- | --- |
+| `fetching`, no stop requested | anything | `failed` with `agent_restarted`. The agent keeps no image source to resume from. |
+| `starting`, no stop requested | no container, and the record names none | `failed` with `agent_restarted`. |
+| `starting`, no stop requested | no container, but the record names one | still `starting` until Docker answers a wait on that ID. Then `failed` with `exited_before_ready` when it is gone. |
+| `starting` | a container | still `starting`. The agent probes the console again with a fresh 60 seconds. |
+| `ready` | a container | `ready` again, or `crashed` with `exit_code` and `log_tail` when the container exited meanwhile. |
+| `ready` | no container, and the record names none | `crashed` with no `exit_code` and no `log_tail`. |
+| `ready` | no container, but the record names one | still `ready` until Docker answers a wait on that ID. Then `crashed` with no `exit_code` and no `log_tail` when it is gone. |
+| `stopping`, or a stop was requested | a container | The stop finishes. The server ends as `stopped`. |
+| `stopping`, or a stop was requested | no container | `stopped` with reason `requested`. This covers `fetching` and a `starting` server with no container. |
+| ended | an exited container | The same state. The agent removes the container. |
+| ended | a running container | The same state. The container is listed as `unmanaged`. |
+| none | a running container | `unmanaged`. |
+
+A live server whose game definition is missing is not managed.
+Docker may list its container as running, or not list the container its record names at all.
+Then the server is listed as `unmanaged` under its own `server_id`, and its record stays as it is.
+See [Unmanaged servers](#unmanaged-servers).
+Otherwise the table applies, with one change.
+Where the table says the server carries on, it ends instead with the message `the game is not installed`.
+It ends as `failed` with `start_failed` when it was `starting`, and as `crashed` when it was `ready` or `stopping`.
+
+## Docker outages
+
+The agent keeps the servers it knows when Docker stops answering.
+A failed wait on a container is not an exit.
+The agent asks again every 5 seconds.
+A container that Docker reports as gone ends the server as `crashed` or `failed` without an exit code.
+
+Seen from the broker:
+
+- A `ready` server stays `ready`.
+- `command` and `status` keep working while the game container survives the outage.
+- `spawn` ends as `failed` with `image_pull_failed` or `start_failed` when Docker is down at that moment.
+- `stop` answers `timeout` after the wait described under [stop](#stop).
+- The agent sends the kill again until Docker takes it.
+- Then the `stopped` event arrives.
+
+When the agent starts while Docker is down, it cannot list containers.
+A `starting` or `ready` server then stays as it was.
+The agent asks Docker again every 5 seconds before it decides.
+A server whose stop had begun finishes that stop on the container it knows.
+It is not reported `stopped` before the container is gone.
+Ended servers stay as they are.
+No container without a live record is listed as `unmanaged`, and no exited container of an ended server is removed, until the next agent restart.
+A live server whose game definition is missing is listed as `unmanaged` when its record names a container.
+
+## Broker duties
+
+The agent trusts its broker with everything a game definition allows.
+A broker must in turn protect the agents.
+
+- Issue enrollment tokens that work once, and let them expire.
+- Store the credentials you issue hashed, never in plain text.
+- Put a timeout on the first frame, and close a connection that sends no valid `hello` soon after the upgrade.
+- Wait for a `stop` reply as long as [stop](#stop) says.
+- Treat `log_tail`, `output` and `message` as untrusted text.
+- Escape them before you show them or log them, and cap their length.
+- Apply the same care to what `status` returns, such as player names.
+
+A game server writes `log_tail` and `output`.
+An error from Docker can end up in `message`.
+A leaked credential database gives no way to impersonate an agent only when the credentials are hashed.
+
+The dev broker in this repository does none of the first three.
+It keeps credentials in memory, accepts one token until it stops, and has no hello timeout.
+Its request timeout is 30 seconds, which is shorter than a `stop` can take, so it can give up first.
 
 ## Keeping the link alive
 
@@ -505,6 +671,7 @@ The version check does not catch such a break, because it compares majors only.
 - The server object gains the optional members `address`, `port`, `reason`, `message`, `exit_code`, `log_tail` and `container_id`.
 - New requests: `spawn`, `stop`, `command` and `status`.
 - New event: `server_state`.
+- New state `unmanaged`, and the end reason `agent_restarted`.
 - New error codes: `bad_request`, `busy`, `unknown_game`, `server_limit`, `no_free_port`, `request_key_conflict`, `unknown_server`, `not_ready`, `timeout` and `console_locked`.
 - `welcome` may carry `protocol`.
 - The schema root carries `x-protocol-version`.

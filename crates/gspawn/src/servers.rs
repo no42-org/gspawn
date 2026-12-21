@@ -182,9 +182,12 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     lives.push((life, found));
                     (record, Some(console), stop)
                 }
-                Plan::Unmanaged { record, kept } => {
+                Plan::Unmanaged {
+                    record,
+                    container,
+                    kept,
+                } => {
                     let (stop, stop_asked) = watch::channel(false);
-                    let container = record.container_id.clone().unwrap_or_default();
                     let server_id = record.summary.server_id.clone();
                     unmanaged.push((server_id, container, stop_asked, kept.map(|r| *r)));
                     (record, None, stop)

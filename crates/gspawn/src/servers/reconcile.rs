@@ -47,11 +47,12 @@ pub(super) enum Plan {
         game: Arc<GameDefinition>,
         port: u16,
     },
-    /// A running container that no live server can manage. `record` is a stand-in, never saved.
-    /// `kept` is the saved record of a server whose game definition is missing. It stays on
+    /// A running `container` that no live server can manage. `record` is a stand-in, never
+    /// saved. `kept` is the saved record of a server whose game definition is missing. It stays on
     /// disk as it is, so a corrected definition and a restart bring the server back.
     Unmanaged {
         record: Record,
+        container: String,
         kept: Option<Box<Record>>,
     },
 }
@@ -102,6 +103,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &G
             stand_in.summary.game.clone_from(&record.summary.game);
             plans.push(Plan::Unmanaged {
                 record: stand_in,
+                container: container.to_owned(),
                 kept: Some(Box::new(record)),
             });
             continue;
@@ -166,6 +168,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &G
         }
         plans.push(Plan::Unmanaged {
             record: unmanaged(server_id, &labelled.container_id),
+            container: labelled.container_id.clone(),
             kept: None,
         });
     }

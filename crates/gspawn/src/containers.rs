@@ -1,0 +1,390 @@
+/*
+ * Copyright 2026 Ronny Trommer <ronny@no42.org>
+ * SPDX-License-Identifier: MIT
+ */
+
+//! The container runtime: a small trait, and Docker behind it.
+
+use crate::printable::printable;
+use bollard::errors::Error as DockerError;
+use bollard::models::{
+    ContainerCreateBody, ContainerSummaryStateEnum, ContainerWaitResponse, HostConfig,
+    Mount as DockerMount, MountType,
+};
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
+    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+};
+use futures_util::{StreamExt, TryStreamExt};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+
+/// The label that names the agent a container belongs to.
+pub const LABEL_AGENT: &str = "org.no42.gspawn.agent";
+/// The label that names the server a container runs.
+pub const LABEL_SERVER: &str = "org.no42.gspawn.server";
+
+/// What to run in a new container.
+pub struct ContainerSpec {
+    /// `gspawn-<server_id>`.
+    pub name: String,
+    pub image: String,
+    /// Replaces the image's command. The entrypoint stays.
+    pub command: Vec<String>,
+    /// `uid:gid`.
+    pub user: String,
+    /// `LABEL_AGENT` and `LABEL_SERVER`.
+    pub labels: Vec<(String, String)>,
+    pub mounts: Vec<Mount>,
+}
+
+/// A host path bound into the container.
+pub struct Mount {
+    pub host: PathBuf,
+    pub container: String,
+    pub read_only: bool,
+}
+
+/// A container that carries an agent's label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Labelled {
+    pub container_id: String,
+    /// The value of `LABEL_SERVER`, when the container has one.
+    pub server_id: Option<String>,
+    /// False once the container has exited, or when it never started.
+    pub running: bool,
+}
+
+/// Why a container runtime call failed. Display is safe to send to the broker:
+/// it is printable and capped. It may show a mount path or the container command,
+/// which are no secrets. The console password is only ever in a file.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ContainerError {
+    /// The container does not exist.
+    #[error("no such container")]
+    NotFound,
+    /// Any other failure. The text is already printable.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// The container runtime, as far as the agent needs it.
+/// Display of `ContainerError` is safe to send to the broker.
+pub trait Containers: Send + Sync + 'static {
+    /// Makes the image available. Pulls only when the box does not have it.
+    fn ensure_image(&self, image: &str) -> impl Future<Output = Result<(), ContainerError>> + Send;
+    /// Creates and starts a container on the host network, with a read-only root file system,
+    /// all capabilities dropped and no new privileges. Returns the container ID.
+    fn start(
+        &self,
+        spec: &ContainerSpec,
+    ) -> impl Future<Output = Result<String, ContainerError>> + Send;
+    /// Returns the exit code once the container has exited. Returns at once when it already has.
+    fn wait(&self, container_id: &str) -> impl Future<Output = Result<i64, ContainerError>> + Send;
+    /// Kills a running container. A container that is gone or has exited is not an error.
+    fn kill(&self, container_id: &str) -> impl Future<Output = Result<(), ContainerError>> + Send;
+    /// The last `lines` lines the container wrote, oldest first, each made printable.
+    fn log_tail(
+        &self,
+        container_id: &str,
+        lines: usize,
+    ) -> impl Future<Output = Result<Vec<String>, ContainerError>> + Send;
+    /// Removes an exited container. A container that is gone is not an error.
+    fn remove(&self, container_id: &str)
+    -> impl Future<Output = Result<(), ContainerError>> + Send;
+    /// Every container, running or exited, that carries this agent's label.
+    fn list(
+        &self,
+        agent_id: &str,
+    ) -> impl Future<Output = Result<Vec<Labelled>, ContainerError>> + Send;
+}
+
+/// Docker over the local socket. Creating it does no I/O, so a stopped daemon fails
+/// the first call, not the start of the agent.
+/// The socket is the `unix://` path in `DOCKER_HOST`, else the one of the current Docker
+/// context, else `/var/run/docker.sock`.
+pub struct Docker {
+    _private: (),
+}
+
+impl Docker {
+    pub fn local() -> Docker {
+        Docker { _private: () }
+    }
+
+    /// A client for one call. Connecting again each time picks up a daemon that started
+    /// after the agent. It never contacts the daemon: it reads `DOCKER_HOST`, the Docker
+    /// CLI config when that is unset, and checks that the socket path exists.
+    /// The client keeps no idle connections, so a fresh one costs nothing more.
+    fn client(&self) -> Result<bollard::Docker, ContainerError> {
+        bollard::Docker::connect_with_unix_defaults().map_err(failed)
+    }
+}
+
+impl Containers for Docker {
+    async fn ensure_image(&self, image: &str) -> Result<(), ContainerError> {
+        let docker = self.client()?;
+        match docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if status(&e) != Some(404) => return Err(failed(e)),
+            Err(_) => {}
+        }
+        // Docker pulls every tag of a name without one, so name the tag the CLI would.
+        let tagged = image.contains('@')
+            || image
+                .rsplit('/')
+                .next()
+                .is_some_and(|last| last.contains(':'));
+        let mut options = CreateImageOptionsBuilder::new().from_image(image);
+        if !tagged {
+            options = options.tag("latest");
+        }
+        docker
+            .create_image(Some(options.build()), None, None)
+            .try_for_each(|_| async { Ok(()) })
+            .await
+            .map_err(failed)
+    }
+
+    async fn start(&self, spec: &ContainerSpec) -> Result<String, ContainerError> {
+        let docker = self.client()?;
+        let body = ContainerCreateBody {
+            image: Some(spec.image.clone()),
+            cmd: Some(spec.command.clone()),
+            user: Some(spec.user.clone()),
+            labels: Some(spec.labels.iter().cloned().collect()),
+            host_config: Some(HostConfig {
+                network_mode: Some("host".into()),
+                readonly_rootfs: Some(true),
+                cap_drop: Some(vec!["ALL".into()]),
+                security_opt: Some(vec!["no-new-privileges".into()]),
+                mounts: Some(
+                    spec.mounts
+                        .iter()
+                        .map(|m| DockerMount {
+                            typ: Some(MountType::BIND),
+                            source: Some(m.host.to_string_lossy().into_owned()),
+                            target: Some(m.container.clone()),
+                            read_only: Some(m.read_only),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let options = CreateContainerOptionsBuilder::new()
+            .name(&spec.name)
+            .build();
+        let id = docker
+            .create_container(Some(options), body)
+            .await
+            .map_err(failed)?
+            .id;
+        if let Err(e) = docker.start_container(&id, None).await {
+            // A container that never ran is of no use to anyone.
+            let remove = RemoveContainerOptionsBuilder::new().force(true).build();
+            let _ = docker.remove_container(&id, Some(remove)).await;
+            return Err(failed(e));
+        }
+        Ok(id)
+    }
+
+    async fn wait(&self, container_id: &str) -> Result<i64, ContainerError> {
+        let docker = self.client()?;
+        wait_answer(docker.wait_container(container_id, None).next().await)
+    }
+
+    async fn kill(&self, container_id: &str) -> Result<(), ContainerError> {
+        let docker = self.client()?;
+        match docker.kill_container(container_id, None).await {
+            // 409: the container is not running.
+            Err(e) if matches!(status(&e), Some(404 | 409)) => Ok(()),
+            result => result.map_err(failed),
+        }
+    }
+
+    async fn log_tail(
+        &self,
+        container_id: &str,
+        lines: usize,
+    ) -> Result<Vec<String>, ContainerError> {
+        let docker = self.client()?;
+        let options = LogsOptionsBuilder::new()
+            .stdout(true)
+            .stderr(true)
+            .tail(&lines.to_string())
+            .build();
+        let chunks: Vec<_> = docker
+            .logs(container_id, Some(options))
+            .try_collect()
+            .await
+            .map_err(container_error)?;
+        let bytes: Vec<u8> = chunks.into_iter().flat_map(|c| c.into_bytes()).collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let all: Vec<&str> = text.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        Ok(all[start..].iter().map(|line| printable(line)).collect())
+    }
+
+    async fn remove(&self, container_id: &str) -> Result<(), ContainerError> {
+        let docker = self.client()?;
+        match docker.remove_container(container_id, None).await {
+            Err(e) if status(&e) == Some(404) => Ok(()),
+            result => result.map_err(failed),
+        }
+    }
+
+    async fn list(&self, agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
+        let docker = self.client()?;
+        let filters = HashMap::from([("label", vec![format!("{LABEL_AGENT}={agent_id}")])]);
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = docker
+            .list_containers(Some(options))
+            .await
+            .map_err(failed)?;
+        Ok(containers
+            .into_iter()
+            .map(|c| Labelled {
+                container_id: c.id.unwrap_or_default(),
+                server_id: c.labels.and_then(|mut labels| labels.remove(LABEL_SERVER)),
+                // Paused and restarting containers have not exited yet.
+                running: matches!(
+                    c.state,
+                    Some(
+                        ContainerSummaryStateEnum::RUNNING
+                            | ContainerSummaryStateEnum::PAUSED
+                            | ContainerSummaryStateEnum::RESTARTING
+                    )
+                ),
+            })
+            .collect())
+    }
+}
+
+/// The HTTP status Docker answered with, if it answered.
+fn status(error: &DockerError) -> Option<u16> {
+    match error {
+        DockerError::DockerResponseServerError { status_code, .. } => Some(*status_code),
+        _ => None,
+    }
+}
+
+/// The exit code in Docker's first answer to a wait.
+/// An answer that carries an error is a failed wait, whatever its exit code.
+fn wait_answer(
+    answer: Option<Result<ContainerWaitResponse, DockerError>>,
+) -> Result<i64, ContainerError> {
+    let wait_failed = |message: Option<&str>| {
+        let message = message
+            .filter(|m| !m.is_empty())
+            .unwrap_or("Docker could not wait for the container");
+        Err(ContainerError::Failed(printable(message)))
+    };
+    match answer {
+        Some(Ok(ContainerWaitResponse {
+            error: Some(error), ..
+        })) => wait_failed(error.message.as_deref()),
+        Some(Ok(response)) => Ok(response.status_code),
+        // bollard turns an answer with a code above 0 into an error. Its text is the answer's
+        // error, empty when the answer had none.
+        Some(Err(DockerError::DockerContainerWaitError { error, code })) => {
+            if error.is_empty() {
+                Ok(code)
+            } else {
+                wait_failed(Some(&error))
+            }
+        }
+        Some(Err(e)) => Err(container_error(e)),
+        None => Err(ContainerError::Failed(
+            "Docker ended the wait without an exit code".into(),
+        )),
+    }
+}
+
+/// A failed call on a container ID: a 404 means the container does not exist.
+fn container_error(error: DockerError) -> ContainerError {
+    match status(&error) {
+        Some(404) => ContainerError::NotFound,
+        _ => failed(error),
+    }
+}
+
+fn failed(error: DockerError) -> ContainerError {
+    ContainerError::Failed(printable(&error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::ContainerWaitExitError;
+
+    fn response(
+        code: i64,
+        error: Option<&str>,
+    ) -> Option<Result<ContainerWaitResponse, DockerError>> {
+        Some(Ok(ContainerWaitResponse {
+            status_code: code,
+            error: error.map(|message| ContainerWaitExitError {
+                message: Some(message.into()),
+            }),
+        }))
+    }
+
+    #[test]
+    fn a_refused_container_shows_what_docker_said() {
+        let said = "invalid mount /var/lib/gspawn/servers/s-1 for arg 1\u{1b}[2J";
+        let refused = DockerError::DockerResponseServerError {
+            status_code: 500,
+            message: said.into(),
+        };
+        let shown = failed(refused).to_string();
+        assert!(
+            shown.contains("invalid mount /var/lib/gspawn/servers/s-1 for arg 1"),
+            "{shown}"
+        );
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    }
+
+    #[test]
+    fn a_wait_answer_without_an_error_is_the_exit_code() {
+        assert_eq!(wait_answer(response(0, None)), Ok(0));
+        let exited = DockerError::DockerContainerWaitError {
+            error: String::new(),
+            code: 139,
+        };
+        assert_eq!(wait_answer(Some(Err(exited))), Ok(139));
+    }
+
+    #[test]
+    fn a_wait_answer_that_carries_an_error_is_a_failed_wait() {
+        let failed = ContainerError::Failed("waiting failed\\n".into());
+        assert_eq!(
+            wait_answer(response(0, Some("waiting failed\n"))),
+            Err(failed.clone())
+        );
+        assert_eq!(
+            wait_answer(response(-1, Some("waiting failed\n"))),
+            Err(failed.clone())
+        );
+        // bollard moves the error of an answer with a code above 0 into its own error.
+        let with_code = DockerError::DockerContainerWaitError {
+            error: "waiting failed\n".into(),
+            code: 137,
+        };
+        assert_eq!(wait_answer(Some(Err(with_code))), Err(failed));
+        let empty = Some(Ok(ContainerWaitResponse {
+            status_code: 0,
+            error: Some(ContainerWaitExitError { message: None }),
+        }));
+        assert!(matches!(wait_answer(empty), Err(ContainerError::Failed(_))));
+    }
+}

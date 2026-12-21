@@ -7,11 +7,13 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use gspawn_devbroker::console::command;
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CloseReason, Hello, Outcome, PROTOCOL_VERSION, ProtocolVersion,
-    Reply, ReplyBody,
+    AgentMessage, BrokerMessage, Call, CloseReason, ErrorCode, Event, Hello, Outcome,
+    PROTOCOL_VERSION, ProtocolError, ProtocolVersion, Reply, ReplyBody, Request, ServerState,
+    ServerSummary, Spawn, Welcome,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -30,9 +32,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn start() -> DevBroker {
     DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
         token: TOKEN.into(),
-        tls: None,
+        ..Default::default()
     })
     .await
     .unwrap()
@@ -99,7 +100,9 @@ async fn welcomed(addr: SocketAddr, agent_id: &str, credential: &str) -> Socket 
         .unwrap();
     assert_eq!(
         next_broker_message(&mut socket).await,
-        BrokerMessage::Welcome
+        BrokerMessage::Welcome(Welcome {
+            protocol: Some(PROTOCOL_VERSION)
+        })
     );
     socket
 }
@@ -234,16 +237,17 @@ async fn request_returns_the_reply_with_the_same_id() {
     let mut socket = welcomed(broker.addr(), &id, &credential).await;
 
     let agent = tokio::spawn(async move {
-        let BrokerMessage::List { id } = next_broker_message(&mut socket).await else {
+        let BrokerMessage::Request(Request {
+            id,
+            call: Call::List,
+        }) = next_broker_message(&mut socket).await
+        else {
             panic!("expected list");
         };
         socket.send(empty_list(id)).await.unwrap();
         socket
     });
-    let outcome = broker
-        .request("agent-1", |id| BrokerMessage::List { id })
-        .await
-        .unwrap();
+    let outcome = broker.request("agent-1", Call::List).await.unwrap();
     assert_eq!(
         outcome,
         Outcome::Result(ReplyBody::List { servers: vec![] })
@@ -281,9 +285,7 @@ async fn send_raw_delivers_the_text() {
 #[tokio::test]
 async fn request_to_an_unknown_agent_is_not_connected() {
     let broker = start().await;
-    let result = broker
-        .request("agent-1", |id| BrokerMessage::List { id })
-        .await;
+    let result = broker.request("agent-1", Call::List).await;
     assert_eq!(result, Err(RequestError::NotConnected));
     assert_eq!(
         broker.send_raw("agent-1", "x").await,
@@ -318,13 +320,10 @@ async fn pending_request_fails_when_the_agent_disconnects() {
     let broker = start().await;
     let (id, credential) = enrolled(broker.addr()).await;
     let mut socket = welcomed(broker.addr(), &id, &credential).await;
-    let (result, _) = tokio::join!(
-        broker.request("agent-1", |id| BrokerMessage::List { id }),
-        async {
-            next_broker_message(&mut socket).await;
-            broker.disconnect("agent-1");
-        }
-    );
+    let (result, _) = tokio::join!(broker.request("agent-1", Call::List), async {
+        next_broker_message(&mut socket).await;
+        broker.disconnect("agent-1");
+    });
     assert_eq!(result, Err(RequestError::Disconnected));
 }
 
@@ -366,12 +365,12 @@ async fn pause_frees_the_port_and_drops_agents_and_resume_keeps_credentials() {
 
 async fn start_tls(pki: &TestPki) -> DevBroker {
     DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
         token: TOKEN.into(),
         tls: Some(TlsFiles {
             cert: pki.server.cert.clone(),
             key: pki.server.key.clone(),
         }),
+        ..Default::default()
     })
     .await
     .unwrap()
@@ -458,9 +457,9 @@ async fn unusable_tls_files_are_invalid_input_naming_the_file() {
     ];
     for (cert, key, named) in cases {
         let err = DevBroker::start(DevBrokerOptions {
-            listen: "127.0.0.1:0".parse().unwrap(),
             token: TOKEN.into(),
             tls: Some(TlsFiles { cert, key }),
+            ..Default::default()
         })
         .await
         .err()
@@ -486,4 +485,235 @@ async fn pause_cuts_connections_a_client_already_holds() {
     broker.pause().await;
     // Either the pooled connection is dead or the reconnect is refused.
     assert!(enroll().await.is_err());
+}
+
+fn summary(server_id: &str, state: ServerState) -> ServerSummary {
+    ServerSummary {
+        server_id: server_id.into(),
+        label: "match-1".into(),
+        game: "openarena".into(),
+        state,
+        address: None,
+        port: None,
+        reason: None,
+        message: None,
+        exit_code: None,
+        log_tail: None,
+        container_id: None,
+    }
+}
+
+#[tokio::test]
+async fn an_agent_event_is_published() {
+    let broker = start().await;
+    let (id, credential) = enrolled(broker.addr()).await;
+    let mut socket = welcomed(broker.addr(), &id, &credential).await;
+    let mut events = broker.events();
+    let event = Event::ServerState {
+        server: summary("srv-1", ServerState::Ready),
+    };
+    let frame = serde_json::to_string(&AgentMessage::Event(event.clone())).unwrap();
+    socket.send(Message::text(frame)).await.unwrap();
+    match next_event(&mut events).await {
+        BrokerEvent::Agent {
+            agent_id,
+            event: got,
+        } => {
+            assert_eq!((agent_id.as_str(), got), ("agent-1", event));
+        }
+        other => panic!("expected an agent event, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_reply_for_another_agents_request_is_not_delivered() {
+    let broker = DevBroker::start(DevBrokerOptions {
+        token: TOKEN.into(),
+        request_timeout: Duration::from_millis(200),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (first_id, first_credential) = enrolled(broker.addr()).await;
+    let (second_id, second_credential) = enrolled(broker.addr()).await;
+    let mut first = welcomed(broker.addr(), &first_id, &first_credential).await;
+    let mut second = welcomed(broker.addr(), &second_id, &second_credential).await;
+    let mut events = broker.events();
+
+    let (result, _) = tokio::join!(broker.request("agent-1", Call::List), async {
+        let BrokerMessage::Request(request) = next_broker_message(&mut first).await else {
+            panic!("expected a request");
+        };
+        second.send(empty_list(request.id)).await.unwrap();
+    });
+    assert_eq!(result, Err(RequestError::Timeout));
+    // The reply is still reported, as the agent that sent it.
+    assert!(matches!(
+        next_event(&mut events).await,
+        BrokerEvent::Reply { agent_id, .. } if agent_id == "agent-2"
+    ));
+}
+
+#[tokio::test]
+async fn an_unreadable_frame_is_published_as_dropped() {
+    let broker = start().await;
+    let (id, credential) = enrolled(broker.addr()).await;
+    let mut socket = welcomed(broker.addr(), &id, &credential).await;
+    let mut events = broker.events();
+    for frame in [
+        "not json at all s3cret",
+        r#"{"type":"from_the_future","note":"s3cret"}"#,
+    ] {
+        socket.send(Message::text(frame)).await.unwrap();
+        match next_event(&mut events).await {
+            BrokerEvent::Dropped { agent_id, why } => {
+                assert_eq!(agent_id, "agent-1");
+                assert!(!why.is_empty() && !why.contains("s3cret"), "{why}");
+            }
+            other => panic!("expected Dropped, got {other:?}"),
+        }
+    }
+    // The connection stays up.
+    assert_eq!(broker.agents(), ["agent-1"]);
+}
+
+#[tokio::test]
+async fn a_wrong_credential_is_published_as_rejected() {
+    let broker = start().await;
+    let mut events = broker.events();
+    let mut socket = connect(broker.addr(), Some("bogus")).await;
+    assert_closed_with(&mut socket, CloseReason::Unauthorized).await;
+    assert!(matches!(
+        next_event(&mut events).await,
+        BrokerEvent::Rejected { why } if why == CloseReason::Unauthorized.as_str()
+    ));
+}
+
+#[tokio::test]
+async fn a_wrong_enrollment_token_is_published_as_rejected() {
+    let broker = start().await;
+    let mut events = broker.events();
+    assert_eq!(enroll(broker.addr(), "nope").await.status(), 401);
+    assert!(matches!(
+        next_event(&mut events).await,
+        BrokerEvent::Rejected { why } if why == "401"
+    ));
+}
+
+#[tokio::test]
+async fn a_request_times_out_after_the_configured_time() {
+    let broker = DevBroker::start(DevBrokerOptions {
+        token: TOKEN.into(),
+        request_timeout: Duration::from_millis(200),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (id, credential) = enrolled(broker.addr()).await;
+    let _socket = welcomed(broker.addr(), &id, &credential).await;
+    let started = std::time::Instant::now();
+    let result = broker.request("agent-1", Call::List).await;
+    assert_eq!(result, Err(RequestError::Timeout));
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(200), "{waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+}
+
+#[tokio::test]
+async fn the_prompt_spawns_from_a_config_file() {
+    let broker = start().await;
+    let (id, credential) = enrolled(broker.addr()).await;
+    let mut socket = welcomed(broker.addr(), &id, &credential).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.cfg");
+    let config = "set sv_hostname \"a match\"\nset g_gametype 0\n";
+    std::fs::write(&path, config).unwrap();
+
+    let line = format!("spawn agent-1 openarena {} match-7", path.display());
+    let (out, spawn) = tokio::join!(command(&broker, &line), async {
+        let BrokerMessage::Request(Request {
+            id,
+            call: Call::Spawn(spawn),
+        }) = next_broker_message(&mut socket).await
+        else {
+            panic!("expected spawn");
+        };
+        let reply = AgentMessage::Reply(Reply {
+            id,
+            outcome: Outcome::Result(ReplyBody::Spawn {
+                server_id: "srv-1".into(),
+            }),
+        });
+        socket
+            .send(Message::text(serde_json::to_string(&reply).unwrap()))
+            .await
+            .unwrap();
+        spawn
+    });
+    let Spawn {
+        request_key,
+        label,
+        game,
+        config: sent,
+    } = spawn;
+    assert_eq!(
+        (label.as_str(), game.as_str(), sent.as_str()),
+        ("match-7", "openarena", config)
+    );
+    assert!(!request_key.is_empty());
+    assert!(out.contains("srv-1"), "{out}");
+}
+
+/// An agent that answers its next request with an error whose message is `message`.
+async fn answer_with_error(socket: &mut Socket, message: String) {
+    let BrokerMessage::Request(request) = next_broker_message(socket).await else {
+        panic!("expected a request");
+    };
+    let reply = AgentMessage::Reply(Reply {
+        id: request.id,
+        outcome: Outcome::Error(ProtocolError {
+            code: ErrorCode::Internal,
+            message,
+        }),
+    });
+    socket
+        .send(Message::text(serde_json::to_string(&reply).unwrap()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reply_text_at_the_prompt_is_escaped_and_capped() {
+    let broker = start().await;
+    let (id, credential) = enrolled(broker.addr()).await;
+    let mut socket = welcomed(broker.addr(), &id, &credential).await;
+    // DEL, a C1 control (CSI) and a long tail.
+    let message = format!("a\u{7f}\u{9b}[2Jb{}", "x".repeat(50_000));
+
+    let (out, _) = tokio::join!(
+        command(&broker, "stop agent-1 srv-1"),
+        answer_with_error(&mut socket, message.clone())
+    );
+    assert!(out.contains("a\\u{7f}\\u{9b}[2Jb"), "{}", &out[..200]);
+    assert!(out.lines().count() > 1, "pretty output keeps its lines");
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'));
+    assert!(out.chars().count() < 25_000, "{}", out.chars().count());
+}
+
+#[test]
+fn a_reply_event_is_escaped_and_capped_when_described() {
+    let event = BrokerEvent::Reply {
+        agent_id: "agent-1".into(),
+        reply: Reply {
+            id: 1,
+            outcome: Outcome::Error(ProtocolError {
+                code: ErrorCode::Internal,
+                message: format!("a\u{7f}\u{9b}[2Jb{}", "x".repeat(50_000)),
+            }),
+        },
+    };
+    let line = gspawn_devbroker::console::describe(&event);
+    assert!(line.contains("a\\u{7f}\\u{9b}[2Jb"), "{}", &line[..120]);
+    assert!(!line.chars().any(char::is_control));
+    assert!(line.chars().count() < 25_000);
 }

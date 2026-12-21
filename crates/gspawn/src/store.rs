@@ -1,0 +1,349 @@
+/*
+ * Copyright 2026 Ronny Trommer <ronny@no42.org>
+ * SPDX-License-Identifier: MIT
+ */
+
+//! What the agent keeps about its servers in the state directory.
+
+use gspawn_protocol::ServerSummary;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+/// What the agent remembers about one server across a restart.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub summary: ServerSummary,
+    pub request_key: String,
+    /// SHA-256 of the spawn parameters, hex. Tells a retry from a conflict.
+    pub request_digest: String,
+    pub password: String,
+    pub container_id: Option<String>,
+    /// True from the moment a stop was asked for. Tells a stop from a crash after a restart.
+    pub stop_requested: bool,
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("summary", &self.summary)
+            .field("request_key", &self.request_key)
+            .field("request_digest", &self.request_digest)
+            .field("password", &"<redacted>")
+            .field("container_id", &self.container_id)
+            .field("stop_requested", &self.stop_requested)
+            .finish()
+    }
+}
+
+/// The agent's files under the state directory.
+pub struct Store {
+    meta: PathBuf,
+    secrets: PathBuf,
+    servers: PathBuf,
+}
+
+impl Store {
+    /// Creates `<root>/meta`, `<root>/secrets` and `<root>/servers` with mode 0700 when missing.
+    /// A relative `root` starts at the current directory. Every path the store returns is
+    /// absolute, because Docker mounts no relative path.
+    pub fn open(root: &Path) -> io::Result<Store> {
+        let root = std::path::absolute(root)?;
+        let store = Store {
+            meta: root.join("meta"),
+            secrets: root.join("secrets"),
+            servers: root.join("servers"),
+        };
+        for dir in [&store.meta, &store.secrets, &store.servers] {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Ok(store)
+    }
+
+    /// Every readable record, and the server ID of every file that is not readable.
+    pub fn load(&self) -> (Vec<Record>, Vec<String>) {
+        let (mut records, mut unreadable) = (Vec::new(), Vec::new());
+        let Ok(entries) = fs::read_dir(&self.meta) else {
+            return (records, unreadable);
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            // Temporary files from an interrupted save have no extension and are skipped.
+            if path.extension() != Some("json".as_ref()) {
+                continue;
+            }
+            let Some(server_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let record = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            match record {
+                Some(record) => records.push(record),
+                None => unreadable.push(server_id.to_owned()),
+            }
+        }
+        (records, unreadable)
+    }
+
+    /// Replaces the record on disk in one step. A crash leaves the old file or the new one.
+    pub fn save(&self, record: &Record) -> io::Result<()> {
+        let json = serde_json::to_vec(record)?;
+        let name = format!("{}.json", record.summary.server_id);
+        write_file(&self.meta, &name, &json, 0o600, None)?;
+        Ok(())
+    }
+
+    /// The server's writable directory, created when missing, owned by `owner` when given.
+    pub fn server_dir(&self, server_id: &str, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
+        let dir = self.servers.join(server_id);
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+        }
+        Ok(dir)
+    }
+
+    /// Writes the agent's own config file for a server, mode 0400, owned by `owner` when given.
+    /// Returns its path, which is outside the server directory.
+    pub fn write_secret(
+        &self,
+        server_id: &str,
+        text: &str,
+        owner: Option<(u32, u32)>,
+    ) -> io::Result<PathBuf> {
+        write_file(
+            &self.secrets,
+            &format!("{server_id}.cfg"),
+            text.as_bytes(),
+            0o400,
+            owner,
+        )
+    }
+
+    /// Deletes the file `write_secret` wrote for a server. A missing file is not an error.
+    pub fn remove_secret(&self, server_id: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_file(
+            self.secrets.join(format!("{server_id}.cfg")),
+        ))
+    }
+
+    /// Deletes everything the store holds for a server: its directory, its secret and its
+    /// record. Missing pieces are not an error.
+    /// On an error the record is still there, so a later call can finish the work.
+    pub fn remove(&self, server_id: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_dir_all(self.servers.join(server_id)))?;
+        self.remove_secret(server_id)?;
+        // Last, because the record is what tells the agent that the server has files.
+        missing_is_ok(fs::remove_file(self.meta.join(format!("{server_id}.json"))))
+    }
+}
+
+fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Writes `bytes` to `<dir>/<name>` with `mode`, owned by `owner` when given, and returns the path.
+/// Replaces an existing file in one step: a crash leaves the old file or the new one,
+/// and the new one is on disk, name included, when this returns.
+fn write_file(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> io::Result<PathBuf> {
+    let path = dir.join(name);
+    // Beside the target, so the rename stays on one filesystem.
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(file.as_file(), Some(uid), Some(gid))?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(&path)?;
+    // The rename is durable only once the directory is synced.
+    File::open(dir)?.sync_all()?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gspawn_protocol::ServerState;
+
+    fn record(server_id: &str) -> Record {
+        Record {
+            summary: ServerSummary {
+                server_id: server_id.into(),
+                label: "match-7".into(),
+                game: "openarena".into(),
+                state: ServerState::Starting,
+                address: Some("192.0.2.10".into()),
+                port: Some(27960),
+                reason: None,
+                message: None,
+                exit_code: None,
+                log_tail: None,
+                container_id: None,
+            },
+            request_key: "key-1".into(),
+            request_digest: "ab".repeat(32),
+            password: "Pa55wordPa55wordPa55word".into(),
+            container_id: Some("c0ffee".into()),
+            stop_requested: false,
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn remove_deletes_the_directory_the_secret_and_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        store.save(&record("s-two")).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        std::fs::write(server_dir.join("qconsole.log"), "log").unwrap();
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        store.remove("s-one").unwrap();
+        assert!(!server_dir.exists());
+        assert!(!secret.exists());
+        assert_eq!(store.load(), (vec![record("s-two")], vec![]));
+    }
+
+    #[test]
+    fn remove_of_a_server_with_no_files_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.remove("s-none").unwrap();
+        store.remove_secret("s-none").unwrap();
+    }
+
+    #[test]
+    fn remove_secret_leaves_the_record_and_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        store.remove_secret("s-one").unwrap();
+        assert!(!secret.exists());
+        assert!(server_dir.exists());
+        assert_eq!(store.load().0, vec![record("s-one")]);
+    }
+
+    #[test]
+    fn a_saved_record_loads_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.load(), (vec![record("s-one")], vec![]));
+    }
+
+    #[test]
+    fn a_relative_root_gives_absolute_paths() {
+        // Below the current directory, so the root can be named relative to it.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let here = std::env::current_dir().unwrap();
+        let relative = dir.path().strip_prefix(&here).unwrap();
+        assert!(relative.is_relative());
+        let store = Store::open(relative).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        assert_eq!(server_dir, dir.path().join("servers/s-one"));
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        assert_eq!(secret, dir.path().join("secrets/s-one.cfg"));
+    }
+
+    #[test]
+    fn save_replaces_without_a_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut r = record("s-one");
+        store.save(&r).unwrap();
+        r.stop_requested = true;
+        store.save(&r).unwrap();
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("meta"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["s-one.json"]);
+        assert_eq!(store.load(), (vec![r], vec![]));
+    }
+
+    #[test]
+    fn an_unreadable_record_is_reported_by_server_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-good")).unwrap();
+        std::fs::write(dir.path().join("meta/s-bad.json"), "{ not json").unwrap();
+        assert_eq!(store.load(), (vec![record("s-good")], vec!["s-bad".into()]));
+    }
+
+    #[test]
+    fn files_and_directories_have_private_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for sub in ["meta", "secrets", "servers"] {
+            assert_eq!(mode(&dir.path().join(sub)), 0o700, "{sub}");
+        }
+        store.save(&record("s-one")).unwrap();
+        assert_eq!(mode(&dir.path().join("meta/s-one.json")), 0o600);
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        assert_eq!(mode(&secret), 0o400);
+        // A second write replaces the read-only file.
+        let secret = store
+            .write_secret("s-one", "rcon_password y", None)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "rcon_password y");
+        assert_eq!(mode(&secret), 0o400);
+        assert_eq!(mode(&store.server_dir("s-one", None).unwrap()), 0o700);
+    }
+
+    #[test]
+    fn a_record_in_debug_output_hides_the_password() {
+        let shown = format!("{:?}", record("s-one"));
+        assert!(!shown.contains("Pa55word"), "{shown}");
+        assert!(
+            shown.contains("<redacted>") && shown.contains("s-one"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_secret_file_is_outside_the_server_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let server_dir = store.server_dir("s-one", None).unwrap();
+        assert!(server_dir.is_dir());
+        // Asking again returns the same directory.
+        assert_eq!(store.server_dir("s-one", None).unwrap(), server_dir);
+        let secret = store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        assert!(!secret.starts_with(&server_dir), "{}", secret.display());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "rcon_password x");
+    }
+}

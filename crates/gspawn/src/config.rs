@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -60,6 +61,26 @@ impl BrokerUrl {
         // Switching between special schemes never fails.
         url.set_scheme(scheme).expect("http(s) to ws(s)");
         url
+    }
+
+    /// The address of this box on its route to the broker.
+    /// Resolves the broker's host, then asks the kernel which local address a UDP socket
+    /// connected to it would use. No packet is sent.
+    pub fn local_address(&self) -> io::Result<IpAddr> {
+        let broker = self
+            .0
+            .socket_addrs(|| None)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the host has no address"))?;
+        let any: SocketAddr = if broker.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = UdpSocket::bind(any)?;
+        socket.connect(broker)?;
+        Ok(socket.local_addr()?.ip())
     }
 
     fn join(&self, segment: &str) -> Url {
@@ -267,6 +288,12 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_route_to_a_broker_on_this_box_starts_at_loopback() {
+        let url = BrokerUrl::parse("http://127.0.0.1:9", true).unwrap();
+        assert_eq!(url.local_address().unwrap().to_string(), "127.0.0.1");
+    }
 
     fn sample() -> AgentConfig {
         AgentConfig {

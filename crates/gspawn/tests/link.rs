@@ -8,26 +8,21 @@ use std::time::Duration;
 
 use gspawn::agent::Agent;
 use gspawn::config::{AgentConfig, BrokerUrl};
+use gspawn::console::Rcon;
 use gspawn::enroll::enroll;
-use gspawn::host::HostFacts;
 use gspawn::link::{self, LinkPeer};
 use gspawn::tls::Trust;
-use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
-use gspawn_protocol::{BrokerMessage, ErrorCode, Outcome, PROTOCOL_VERSION, ReplyBody};
+use gspawn_devbroker::{BrokerEvent, DevBroker};
+use gspawn_protocol::{Call, ErrorCode, Outcome, PROTOCOL_VERSION, ReplyBody, Request};
 use tokio::sync::broadcast::Receiver;
-use tokio::task::JoinHandle;
 
-const WAIT: Duration = Duration::from_secs(5);
+mod common;
+use common::{NoDocker, agent, spawn_link, start_broker};
 
-async fn start() -> DevBroker {
-    DevBroker::start(DevBrokerOptions {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        token: "t0ken".into(),
-        tls: None,
-    })
-    .await
-    .unwrap()
-}
+/// How long a test waits for the broker to see an event.
+/// A link test needs about 3 seconds when the suite runs in parallel, and
+/// a loaded machine has taken more than 5.
+const WAIT: Duration = Duration::from_secs(30);
 
 async fn enrolled(broker: &DevBroker) -> AgentConfig {
     let url = BrokerUrl::parse(&format!("http://{}", broker.addr()), true).unwrap();
@@ -44,14 +39,6 @@ async fn enrolled(broker: &DevBroker) -> AgentConfig {
     }
 }
 
-fn spawn_link(config: AgentConfig) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let trust = Trust::new(None).unwrap();
-        let agent = Arc::new(Agent::new(&config, HostFacts::detect()));
-        link::run(&config, &trust, agent).await;
-    })
-}
-
 /// Waits for the first event the filter accepts.
 async fn next<T>(events: &mut Receiver<BrokerEvent>, pick: impl Fn(BrokerEvent) -> Option<T>) -> T {
     tokio::time::timeout(WAIT, async {
@@ -62,7 +49,7 @@ async fn next<T>(events: &mut Receiver<BrokerEvent>, pick: impl Fn(BrokerEvent) 
         }
     })
     .await
-    .expect("event within 5 s")
+    .expect("event within 30 s")
 }
 
 async fn connected(events: &mut Receiver<BrokerEvent>) -> gspawn_protocol::Hello {
@@ -75,7 +62,7 @@ async fn connected(events: &mut Receiver<BrokerEvent>) -> gspawn_protocol::Hello
 
 #[tokio::test]
 async fn agent_says_hello_with_host_facts() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     let link = spawn_link(config);
@@ -90,15 +77,12 @@ async fn agent_says_hello_with_host_facts() {
 
 #[tokio::test]
 async fn list_returns_an_empty_server_list() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     let link = spawn_link(config);
     connected(&mut events).await;
-    let outcome = broker
-        .request("agent-1", |id| BrokerMessage::List { id })
-        .await
-        .unwrap();
+    let outcome = broker.request("agent-1", Call::List).await.unwrap();
     assert_eq!(
         outcome,
         Outcome::Result(ReplyBody::List { servers: vec![] })
@@ -108,7 +92,7 @@ async fn list_returns_an_empty_server_list() {
 
 #[tokio::test]
 async fn unknown_request_type_gets_an_error_reply() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     let link = spawn_link(config);
@@ -133,7 +117,7 @@ async fn unknown_request_type_gets_an_error_reply() {
 
 #[tokio::test]
 async fn garbage_does_not_break_the_link() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     let link = spawn_link(config);
@@ -143,10 +127,7 @@ async fn garbage_does_not_break_the_link() {
         .send_raw("agent-1", r#"{"type":"mystery"}"#)
         .await
         .unwrap();
-    let outcome = broker
-        .request("agent-1", |id| BrokerMessage::List { id })
-        .await
-        .unwrap();
+    let outcome = broker.request("agent-1", Call::List).await.unwrap();
     assert_eq!(
         outcome,
         Outcome::Result(ReplyBody::List { servers: vec![] })
@@ -159,7 +140,7 @@ async fn garbage_does_not_break_the_link() {
 
 #[tokio::test]
 async fn agent_reconnects_after_a_dropped_connection() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     let link = spawn_link(config);
@@ -175,7 +156,7 @@ async fn agent_reconnects_after_a_dropped_connection() {
 
 #[tokio::test]
 async fn agent_keeps_trying_while_the_broker_is_down() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     broker.pause().await;
@@ -190,7 +171,7 @@ async fn agent_keeps_trying_while_the_broker_is_down() {
 
 #[tokio::test]
 async fn a_revoked_credential_keeps_retrying_without_a_panic() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let mut config = enrolled(&broker).await;
     config.credential = "bogus".into();
     let link = spawn_link(config);
@@ -203,15 +184,20 @@ async fn a_revoked_credential_keeps_retrying_without_a_panic() {
 /// A peer whose handler is slow and records that it finished.
 struct Slow {
     finished: Arc<std::sync::atomic::AtomicBool>,
-    agent: Agent,
+    agent: Agent<NoDocker, Rcon>,
 }
 
 impl LinkPeer for Slow {
-    fn hello(&self) -> gspawn_protocol::Hello {
-        self.agent.hello()
+    fn attach(
+        &self,
+    ) -> (
+        gspawn_protocol::Hello,
+        tokio::sync::broadcast::Receiver<gspawn_protocol::Event>,
+    ) {
+        self.agent.attach()
     }
 
-    async fn handle(&self, _: BrokerMessage) -> Outcome {
+    async fn handle(&self, _: Request) -> Outcome {
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.finished
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -221,13 +207,14 @@ impl LinkPeer for Slow {
 
 #[tokio::test]
 async fn a_request_finishes_even_when_the_link_drops() {
-    let broker = start().await;
+    let broker = start_broker().await;
     let config = enrolled(&broker).await;
     let mut events = broker.events();
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (agent, _state) = agent(&config).await;
     let peer = Arc::new(Slow {
         finished: finished.clone(),
-        agent: Agent::new(&config, HostFacts::detect()),
+        agent,
     });
     let link = tokio::spawn(async move {
         let trust = Trust::new(None).unwrap();

@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod config;
 pub mod enroll;
+pub mod games;
 pub mod host;
 pub mod link;
 mod printable;

@@ -31,4 +31,5 @@ futures-util = "0.3.34"
 clap = { version = "4.6.10", features = ["derive"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 rand = "0.10.5"
+gcon = { git = "https://github.com/no42-org/gcon", rev = "6281e21f609b5e35b3ac60215ae2d6b07f30b18a", default-features = false, features = ["quake"] }
 gspawn-protocol = { version = "0.1.0", path = "crates/gspawn-protocol" }

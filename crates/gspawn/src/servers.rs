@@ -133,10 +133,16 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         for plan in reconcile::plan(records, listing.as_deref(), &shared.games) {
             let (record, console, stop) = match plan {
                 Plan::Ended {
-                    record,
-                    changed,
+                    mut record,
+                    mut changed,
                     remove,
                 } => {
+                    // The server ended while the agent was away, or an earlier agent
+                    // left the password in place.
+                    if !record.password.is_empty() {
+                        shared.forget_password(&mut record);
+                        changed = true;
+                    }
                     if changed {
                         save(&record);
                     }
@@ -417,6 +423,16 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         saved
     }
 
+    /// Makes the agent forget the console password of a server that has ended: empties it in
+    /// `record` and deletes the server's secret file. The caller saves the record.
+    fn forget_password(&self, record: &mut Record) {
+        record.password.clear();
+        let server_id = &record.summary.server_id;
+        if let Err(e) = self.store.remove_secret(server_id) {
+            tracing::warn!(%server_id, error = %e.kind(), "cannot delete the secret file");
+        }
+    }
+
     /// Ends a server whose task panicked: `failed` with `start_failed` before it was ready,
     /// `crashed` after. The container is left alone, because what it does is not known.
     fn end_abandoned(&self, server_id: &str) {
@@ -429,6 +445,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         tracing::error!(%server_id, "the server's task failed, so the server is ended");
         let message = "the agent failed while it ran the server";
         End::lost(&record.summary.state, message).write_into(&mut record.summary);
+        self.forget_password(&mut record);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.commit(&record);
     }
@@ -488,6 +505,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             if let Some(mut record) = kept {
                 end.clone().write_into(&mut record.summary);
                 record.summary.exit_code = exit_code;
+                self.forget_password(&mut record);
                 if let Err(e) = self.store.save(&record) {
                     tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
                 }
@@ -875,6 +893,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
     async fn end(mut self, end: End) {
         end.write_into(&mut self.record.summary);
+        self.shared.forget_password(&mut self.record);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.shared.commit(&self.record);
         if let Some(container) = &self.record.container_id
@@ -2000,6 +2019,49 @@ mod tests {
         rig.consoles.fail_next(0);
         let Event::ServerState { server } = events.recv().await.unwrap();
         assert_eq!(server.state, ServerState::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_keeps_no_password() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        let secret = rig.root.path().join(format!("secrets/{server_id}.cfg"));
+        assert!(secret.exists());
+        assert!(!rig.record(&server_id).password.is_empty());
+        rig.servers.stop(&server_id).await.unwrap();
+        assert!(!secret.exists());
+        assert_eq!(rig.record(&server_id).password, "");
+        let server_dir = rig.root.path().join(format!("servers/{server_id}"));
+        assert!(server_dir.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_record_found_at_start_loses_its_password() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Stopped, None));
+        let secret = rig.root.path().join(format!("secrets/{STORED_ID}.cfg"));
+        std::fs::write(&secret, "rcon_password x").unwrap();
+        assert_eq!(rig.reopen().await.len(), 1);
+        assert!(!secret.exists());
+        assert_eq!(rig.record(STORED_ID).password, "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_ended_while_the_agent_was_away_loses_its_password() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Ready, None));
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Crashed);
+        assert_eq!(rig.record(STORED_ID).password, "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_server_found_at_start_keeps_its_password() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        rig.reopen().await;
+        assert_eq!(rig.record(STORED_ID).password, STORED_PASSWORD);
     }
 
     #[tokio::test(start_paused = true)]

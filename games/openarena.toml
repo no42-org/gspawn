@@ -10,6 +10,9 @@ user = "10001:10001"
 data_dir = "/data"
 config_path = "baseoa/server.cfg"
 agent_config_mount = "/usr/lib/openarena-server/baseoa/gspawn.cfg"
+# The engine's base path. A broker may add .pk3 files to the game directory, such as maps.
+content_dir = "/usr/lib/openarena-server"
+allowed_files = ["baseoa/*.pk3"]
 ready_command = "echo gspawn-ready"
 quit_command = "quit"
 password_line = "set rconpassword \"{password}\""

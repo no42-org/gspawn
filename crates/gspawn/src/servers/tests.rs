@@ -4,6 +4,7 @@
  */
 
 use super::fakes::{Call, FakeConsoles, FakeContainers, GAME};
+use super::retention::SWEEP_EVERY;
 use super::*;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
 use crate::store::Record;

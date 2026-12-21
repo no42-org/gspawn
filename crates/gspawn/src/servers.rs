@@ -38,10 +38,12 @@ use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
 #[cfg(test)]
 pub(crate) mod fakes;
 mod reconcile;
+mod retention;
 #[cfg(test)]
 mod tests;
 
 use reconcile::{Found, Plan};
+use retention::Retention;
 
 /// How long a server has to answer its console once its container runs.
 pub const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -59,8 +61,6 @@ const PROBE_EVERY: Duration = Duration::from_secs(1);
 const WAIT_RETRY: Duration = Duration::from_secs(5);
 /// Events a slow receiver may fall behind before it misses some.
 const EVENT_BACKLOG: usize = 256;
-/// How often the agent looks for ended servers to drop.
-const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// What the agent needs to know to run servers.
 pub struct ServersOptions {
@@ -222,17 +222,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     .await;
             });
         }
-        let sweeper = Arc::downgrade(&shared);
-        tokio::spawn(async move {
-            loop {
-                sleep(SWEEP_EVERY).await;
-                // The agent is gone once nothing else holds the servers.
-                let Some(shared) = sweeper.upgrade() else {
-                    return;
-                };
-                shared.sweep().await;
-            }
-        });
+        retention::start_sweeping(&shared);
         Servers { shared }
     }
 
@@ -422,23 +412,6 @@ struct Entry<T> {
     retention: Option<Retention>,
 }
 
-/// How far an ended server is from being dropped.
-struct Retention {
-    /// Since when the retention time counts.
-    since: Instant,
-    /// False until Docker has removed the server's container, or has none for it.
-    container_removed: bool,
-}
-
-impl Retention {
-    fn start() -> Retention {
-        Retention {
-            since: Instant::now(),
-            container_removed: false,
-        }
-    }
-}
-
 impl<C: Containers, K: Consoles> Shared<C, K> {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Entry<K::Console>>> {
         // A panic elsewhere leaves the table whole, because each change is one assignment.
@@ -564,65 +537,6 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             end.write_into(&mut summary);
             summary.exit_code = exit_code;
             self.publish(&summary);
-        }
-    }
-
-    /// Drops every ended server whose retention time has passed: its files and its place
-    /// in the table. Sends no event.
-    /// The retention time of a server counts from its end, and starts over as long as
-    /// Docker does not remove its container. Docker refuses that for a running container,
-    /// which may still use the server's directory.
-    async fn sweep(&self) {
-        let unchecked: Vec<(String, String)> = self
-            .lock()
-            .iter()
-            .filter(|(_, entry)| {
-                entry
-                    .retention
-                    .as_ref()
-                    .is_some_and(|r| !r.container_removed)
-            })
-            .map(|(server_id, entry)| (server_id.clone(), container_of(&entry.record)))
-            .collect();
-        for (server_id, container) in unchecked {
-            let removed = self.containers.remove(&container).await;
-            if let Err(e) = &removed {
-                tracing::debug!(%server_id, error = %e, "the container of an ended server stays");
-            }
-            if let Some(retention) = self
-                .lock()
-                .get_mut(&server_id)
-                .and_then(|e| e.retention.as_mut())
-            {
-                match removed {
-                    Ok(()) => retention.container_removed = true,
-                    Err(_) => retention.since = Instant::now(),
-                }
-            }
-        }
-        let keep = self.options.keep_ended;
-        let due: Vec<String> = self
-            .lock()
-            .iter()
-            .filter(|(_, entry)| {
-                entry
-                    .retention
-                    .as_ref()
-                    .is_some_and(|r| r.container_removed && r.since.elapsed() >= keep)
-            })
-            .map(|(server_id, _)| server_id.clone())
-            .collect();
-        for server_id in due {
-            // The entry goes last. Files that cannot be removed are tried again next time.
-            match self.store.remove(&server_id) {
-                Ok(()) => {
-                    self.lock().remove(&server_id);
-                    tracing::info!(%server_id, "dropped an ended server");
-                }
-                Err(e) => {
-                    tracing::warn!(%server_id, error = %e.kind(), "cannot remove the files of an ended server");
-                }
-            }
         }
     }
 }

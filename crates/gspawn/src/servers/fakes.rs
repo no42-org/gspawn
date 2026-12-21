@@ -34,6 +34,28 @@ ready_command = "echo ready"
 quit_command = "quit"
 password_line = "pw {password}"
 command = ["/bin/arena", "--port", "{port}"]
+content_dir = "/content"
+allowed_files = ["base/*.pk3"]
+"#;
+
+/// A second game for tests, named `quake`, that requires the file `base/pak0.pk3`.
+pub const GAME_WITH_A_REQUIRED_FILE: &str = r#"
+name = "quake"
+version = "1"
+image = "example/quake:1"
+console = "quake3"
+ports = { first = 27970, last = 27971 }
+user = "1:1"
+data_dir = "/data"
+config_path = "cfg/server.cfg"
+agent_config_mount = "/opt/gspawn.cfg"
+ready_command = "echo ready"
+quit_command = "quit"
+password_line = "pw {password}"
+command = ["/bin/quake", "--port", "{port}"]
+content_dir = "/content"
+required_files = [{ path = "base/pak0.pk3", description = "the game data" }]
+allowed_files = ["*/*.pk3"]
 "#;
 
 /// One call to `FakeContainers`, with its container ID or image.

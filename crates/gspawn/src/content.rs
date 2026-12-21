@@ -42,13 +42,15 @@ type Download = BoxFuture<'static, Result<(), FetchFailure>>;
 
 impl Cache {
     /// Creates `dir` with mode 0700 when missing and removes the temporary files an
-    /// earlier run left there.
+    /// earlier run left there. A relative `dir` starts at the current directory. Every
+    /// path the cache returns is absolute, because Docker mounts no relative path.
     pub fn open(dir: &Path, source: Arc<dyn Source>) -> io::Result<Cache> {
         Cache::with_limit(dir, source, MAX_FILE_BYTES)
     }
 
     /// `open`, with `max_bytes` in place of `MAX_FILE_BYTES`.
     fn with_limit(dir: &Path, source: Arc<dyn Source>, max_bytes: u64) -> io::Result<Cache> {
+        let dir = &std::path::absolute(dir)?;
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -515,6 +517,21 @@ mod tests {
             .await
             .unwrap();
         assert!(source.opens().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_relative_dir_gives_absolute_paths() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(dir.path().file_name().unwrap());
+        let source = FakeSource::new();
+        source.serve(URL, BYTES);
+        let cache = Cache::open(relative, Arc::new(source)).unwrap();
+        let paths = cache
+            .fetch(&[file("base/a.pk3", URL, BYTES)])
+            .await
+            .unwrap();
+        assert!(paths[0].is_absolute(), "{}", paths[0].display());
+        assert!(paths[0].exists());
     }
 
     #[test]

@@ -13,13 +13,14 @@ use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
-use crate::games::{GameDefinition, Games};
+use crate::content::{Cache, FetchError, FetchFailure};
+use crate::games::{FileRefusal, GameDefinition, Games};
 use crate::printable::printable;
 use crate::store::{Record, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
     EndReason, ErrorCode, Event, GameInfo, ProtocolError, ServerState, ServerStatus, ServerSummary,
-    Spawn,
+    Spawn, SpawnFile,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -28,7 +29,7 @@ use std::future::{Future, pending};
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -94,10 +95,15 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         options: ServersOptions,
         games: Games,
         store: Store,
+        cache: Cache,
         containers: C,
         consoles: K,
     ) -> Servers<C, K> {
-        Self::with_port_check(options, games, store, containers, consoles, udp_port_free).await
+        let port_free = udp_port_free;
+        Self::with_port_check(
+            options, games, store, cache, containers, consoles, port_free,
+        )
+        .await
     }
 
     /// `open`, with `port_free` in place of the UDP bind that tells whether a port is free on the box.
@@ -105,6 +111,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         options: ServersOptions,
         games: Games,
         store: Store,
+        cache: Cache,
         containers: C,
         consoles: K,
         port_free: fn(u16) -> bool,
@@ -124,6 +131,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             options,
             games,
             store,
+            cache,
             containers,
             consoles,
             port_free,
@@ -178,6 +186,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         record: record.clone(),
                         game,
                         config: String::new(),
+                        files: Vec::new(),
                         console: Arc::clone(&console),
                         stop: stop_asked,
                     };
@@ -254,6 +263,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 .games
                 .get(&spawn.game)
                 .ok_or_else(|| error(ErrorCode::UnknownGame, "no such game on this agent"))?;
+            game.check_files(spawn.files.iter().map(|file| file.path.as_str()))
+                .map_err(file_refused)?;
             let live: Vec<&Entry<_>> = table
                 .values()
                 .filter(|e| !ended(&e.record.summary.state))
@@ -321,6 +332,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 record,
                 game,
                 config: spawn.config,
+                files: spawn.files,
                 console,
                 stop: stop_asked,
             }
@@ -391,6 +403,7 @@ struct Shared<C: Containers, K: Consoles> {
     options: ServersOptions,
     games: Games,
     store: Store,
+    cache: Cache,
     containers: C,
     consoles: K,
     port_free: fn(u16) -> bool,
@@ -548,6 +561,9 @@ struct Life<C: Containers, K: Consoles> {
     game: Arc<GameDefinition>,
     /// The broker's config text. Written into the server directory when the server starts.
     config: String,
+    /// The files the broker named, with their URLs. Dropped once they are fetched,
+    /// and never saved.
+    files: Vec<SpawnFile>,
     console: Arc<K::Console>,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
     stop: watch::Receiver<bool>,
@@ -710,27 +726,40 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         self.end(end).await;
     }
 
-    /// Pulls the image, starts the container and watches it until the server ends.
+    /// Pulls the image, fetches the files, starts the container and watches it until the
+    /// server ends.
     async fn start(&mut self, game: &GameDefinition) -> End {
-        let pulled = tokio::select! {
+        // The URLs are secrets, so the files are dropped once this function is over.
+        let files = std::mem::take(&mut self.files);
+        let shared = Arc::clone(&self.shared);
+        let fetch = async {
+            let pulled = shared.containers.ensure_image(&game.image).await;
+            pulled.map_err(|e| End::failed(EndReason::ImagePullFailed, e.to_string(), None))?;
+            shared.cache.fetch(&files).await.map_err(fetch_failed)
+        };
+        let fetched = tokio::select! {
             biased;
             () = asked_to_stop(&mut self.stop) => None,
-            pulled = self.shared.containers.ensure_image(&game.image) => Some(pulled),
+            fetched = fetch => Some(fetched),
         };
-        match pulled {
-            // No container exists yet, so dropping the pull is the whole stop.
-            None => {
-                self.record.stop_requested = true;
-                return End::stopped();
-            }
-            Some(Err(e)) => return End::failed(EndReason::ImagePullFailed, e.to_string(), None),
-            Some(Ok(())) => {}
+        let content = match fetched {
+            Some(Ok(content)) => content,
+            Some(Err(end)) => return end,
+            // No container exists yet, so dropping the pull and the downloads is the whole stop.
+            None => Vec::new(),
+        };
+        // Asked again: a stop may have arrived while the fetch finished, and the start
+        // below is not raced against one.
+        if *self.stop.borrow() {
+            self.record.stop_requested = true;
+            return End::stopped();
         }
         self.record.summary.state = ServerState::Starting;
         if let Err(e) = self.shared.commit(&self.record) {
             return End::failed(EndReason::StartFailed, unsaved(&e), None);
         }
-        let spec = match self.prepare(game) {
+        let content = files.iter().map(|file| file.path.as_str()).zip(content);
+        let spec = match self.prepare(game, content) {
             Ok(spec) => spec,
             Err(message) => return End::failed(EndReason::StartFailed, message, None),
         };
@@ -752,8 +781,13 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     }
 
     /// Writes the server directory, the broker's config and the agent's secret file,
-    /// and describes the container. The error is a message for the broker.
-    fn prepare(&mut self, game: &GameDefinition) -> Result<ContainerSpec, String> {
+    /// and describes the container. `content` is each fetched file: its path in the game's
+    /// content directory and where it is on the box. The error is a message for the broker.
+    fn prepare<'a>(
+        &mut self,
+        game: &GameDefinition,
+        content: impl Iterator<Item = (&'a str, PathBuf)>,
+    ) -> Result<ContainerSpec, String> {
         let server_id = &self.record.summary.server_id;
         let port = self.record.summary.port.ok_or("the server has no port")?;
         let (user, owner) = run_as(game.user);
@@ -768,6 +802,13 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         let secret = store
             .write_secret(server_id, &game.agent_config(&self.record.password), owner)
             .map_err(|e| format!("cannot write the console password file: {}", e.kind()))?;
+        // A game that takes files has a content directory. `spawn` checked the paths.
+        let content_dir = game.content_dir.as_deref().unwrap_or_default();
+        let content = content.map(|(path, host)| Mount {
+            host,
+            container: format!("{content_dir}/{path}"),
+            read_only: true,
+        });
         Ok(ContainerSpec {
             name: container_name(server_id),
             image: game.image.clone(),
@@ -788,7 +829,10 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                     container: game.agent_config_mount.clone(),
                     read_only: true,
                 },
-            ],
+            ]
+            .into_iter()
+            .chain(content)
+            .collect(),
         })
     }
 
@@ -1044,11 +1088,20 @@ fn new_server_id() -> String {
     id
 }
 
-/// SHA-256 of label, game and config, as hex. Each part is prefixed with its length,
-/// so two different requests never hash the same bytes.
+/// SHA-256 of label, game, config and each file's path and checksum, as hex. Each part is
+/// prefixed with its length, so two different requests never hash the same bytes.
+/// No URL is part of it: a retry may carry fresh ones and is still the same request.
+/// A spawn without files hashes what it did before files existed.
 fn request_digest(spawn: &Spawn) -> String {
     let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
-    for part in [&spawn.label, &spawn.game, &spawn.config] {
+    let files = spawn
+        .files
+        .iter()
+        .flat_map(|file| [&file.path, &file.sha256]);
+    for part in [&spawn.label, &spawn.game, &spawn.config]
+        .into_iter()
+        .chain(files)
+    {
         sha.update(&(part.len() as u64).to_be_bytes());
         sha.update(part.as_bytes());
     }
@@ -1076,6 +1129,33 @@ fn state_name(state: &ServerState) -> String {
 
 fn unsaved(e: &io::Error) -> String {
     format!("cannot save the server record: {}", e.kind())
+}
+
+/// The end of a server whose files could not be fetched.
+fn fetch_failed(e: FetchError) -> End {
+    let reason = match e.why {
+        FetchFailure::Checksum => EndReason::ChecksumMismatch,
+        _ => EndReason::FetchFailed,
+    };
+    End::failed(reason, e.to_string(), None)
+}
+
+/// The refusal of a spawn whose files the game does not take.
+fn file_refused(refusal: FileRefusal) -> ProtocolError {
+    match refusal {
+        FileRefusal::Missing(path) => error(
+            ErrorCode::MissingFile,
+            format!("the game requires the file {path}"),
+        ),
+        FileRefusal::NotAllowed(path) => error(
+            ErrorCode::FileNotAllowed,
+            format!("the game does not admit the file {path}"),
+        ),
+        FileRefusal::Twice(path) => error(
+            ErrorCode::FileNotAllowed,
+            format!("the file {path} is named twice"),
+        ),
+    }
 }
 
 fn unknown_server() -> ProtocolError {

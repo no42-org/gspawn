@@ -13,6 +13,7 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
+use gspawn::content::{Cache, Http};
 use gspawn::games::Games;
 use gspawn::host::HostFacts;
 use gspawn::link;
@@ -196,7 +197,11 @@ async fn run(
         keep_ended,
     };
     let games = Games::load(games_dir);
-    let servers = Servers::open(options, games, store, Docker::local(), Rcon).await;
+    let cache_dir = state_dir.join("cache");
+    let cache = Http::new()
+        .and_then(|http| Cache::open(&cache_dir, Arc::new(http)))
+        .map_err(|e| format!("cannot open the file cache {}: {e}", cache_dir.display()))?;
+    let servers = Servers::open(options, games, store, cache, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));
     tokio::select! {
         never = link::run(&config, &trust, agent) => match never {},

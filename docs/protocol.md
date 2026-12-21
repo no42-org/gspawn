@@ -213,7 +213,7 @@ A stop in `starting` or `ready` goes through `stopping`, and a `ready` server ca
 
 | State | Meaning | Members besides the four above |
 | --- | --- | --- |
-| `fetching` | The agent pulls the image. | `address`, `port` |
+| `fetching` | The agent pulls the image, then downloads the files the spawn named. | `address`, `port` |
 | `starting` | The container runs, but the server does not answer yet. | `address`, `port` |
 | `ready` | The server answered a console command. Players can join. | `address`, `port` |
 | `stopping` | The agent is stopping the server. | `address`, `port` |
@@ -375,6 +375,21 @@ The agent treats every `url` as a secret: it never logs it, never stores it and 
 `sha256` is the SHA-256 of the file.
 A `spawn` without `files` works as it did in 0.2.
 
+The agent downloads each file once and keeps it in a cache by its checksum.
+A later `spawn` that names the same checksum uses the cached file and never opens its URL.
+Two servers that need the same file share one download.
+Each file is mounted read-only into the container.
+A download fails when the answer is not status 200, when no data arrives for 60 seconds, or when the file is larger than 4 GiB.
+The server then ends as `failed` with `fetch_failed`.
+A file with another SHA-256 ends it with `checksum_mismatch`.
+The message is `cannot fetch <path>: <why>`.
+The agent follows redirects.
+
+The game definition decides which paths a `spawn` may name.
+A path it does not admit, or a path named twice, is refused with `file_not_allowed`.
+A required file that is left out is refused with `missing_file`.
+[Game definitions](game-definitions.md) has the rules.
+
 The reply comes at once, with the new server's ID.
 The server starts in `fetching`.
 Its progress arrives as `server_state` events.
@@ -383,7 +398,7 @@ Its progress arrives as `server_state` events.
 {"type": "reply", "id": 1, "result": {"kind": "spawn", "server_id": "s-4k2m9x7q1b3z"}}
 ```
 
-The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `server_limit`, `no_free_port`.
+The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `file_not_allowed`, `missing_file`, `server_limit`, `no_free_port`.
 If the agent cannot save the new server's record, it answers `internal` and creates nothing.
 The broker may retry with the same key.
 
@@ -392,8 +407,9 @@ The broker may retry with the same key.
 `request_key` makes a retry after a lost reply safe.
 The broker chooses it.
 
-- A second `spawn` with the same key and the same `label`, `game` and `config` creates nothing. Its reply names the server the key is bound to, whatever that server's state.
-- The same key with a different `label`, `game` or `config` is refused with `request_key_conflict`.
+- A second `spawn` with the same key and the same `label`, `game`, `config` and files creates nothing. Its reply names the server the key is bound to, whatever that server's state.
+- Two lists of files are the same when they name the same `path` and `sha256` in the same order. The `url` does not count, so a retry may carry fresh URLs.
+- The same key with a different `label`, `game`, `config` or list of files is refused with `request_key_conflict`.
 - The key stays bound after an agent restart, because the agent saves it with the server.
 - A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
 - A key is free once the agent has dropped its server after the retention time. A `spawn` with it then creates a new server.
@@ -408,7 +424,8 @@ The broker chooses it.
 ```
 
 The agent asks the game server to quit, waits up to 10 seconds, then kills the container.
-In `fetching` it drops the image pull and ends the server.
+In `fetching` it drops the image pull and the downloads and ends the server.
+A download that another server waits for goes on.
 In `starting` it kills the container.
 The reply comes when the server has ended.
 
@@ -609,7 +626,7 @@ An ended server is listed again, and its retention time starts over.
 
 | Record before the restart | Docker has | The server is |
 | --- | --- | --- |
-| `fetching`, no stop requested | anything | `failed` with `agent_restarted`. The agent keeps no image source to resume from. |
+| `fetching`, no stop requested | anything | `failed` with `agent_restarted`. The agent saves no URL, so it cannot resume the downloads. |
 | `starting`, no stop requested | no container, and the record names none | `failed` with `agent_restarted`. |
 | `starting`, no stop requested | no container, but the record names one | still `starting` until Docker answers a wait on that ID. Then `failed` with `exited_before_ready` when it is gone. |
 | `starting` | a container | still `starting`. The agent probes the console again with a fresh 60 seconds. |
@@ -659,6 +676,8 @@ A live server whose game definition is missing is listed as `unmanaged` when its
 ## Broker duties
 
 The agent trusts its broker with everything a game definition allows.
+That includes the URLs in `files`: the agent sends a GET to each one, so a broker can make an agent reach any HTTP or HTTPS address the box can reach.
+The agent keeps a download only when its SHA-256 matches, and reports nothing from the response but a status code.
 A broker must in turn protect the agents.
 
 - Issue enrollment tokens that work once, and let them expire.

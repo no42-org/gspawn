@@ -29,6 +29,8 @@ Parse it as a big integer, not as a double.
 ## Enrollment
 
 An agent enrolls once, with a one-time token the operator gives it.
+A broker accepts each token for one enrollment only.
+The dev broker in this repository is the exception: it accepts its single token until it stops.
 It sends `POST <broker>/enroll` with an `EnrollRequest` body.
 Request and answer bodies are JSON, sent with `Content-Type: application/json`.
 
@@ -38,7 +40,10 @@ Request and answer bodies are JSON, sent with `Content-Type: application/json`.
 
 On success the broker answers `200` with an `EnrollResponse` body.
 `agent_id` is the agent's name from now on.
+It is not empty and holds no whitespace or control character.
 `credential` is a secret the agent presents on every connection.
+It is not empty and is visible ASCII only, because it travels in an HTTP header.
+The agent refuses an answer that breaks these rules, and one larger than 64 KiB.
 The agent stores both in its config file with mode 0600.
 
 ```json
@@ -47,6 +52,7 @@ The agent stores both in its config file with mode 0600.
 
 On failure the broker answers a non-200 status with an `EnrollRefusal` body.
 The agent shows the `error` text to the operator.
+It escapes control characters and shows at most 200 characters.
 The agent never follows a redirect from this endpoint, because the request body holds the token.
 
 ```json

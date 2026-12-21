@@ -55,6 +55,7 @@ pub struct DevBrokerOptions {
     /// Address to listen on. Port 0 picks a free port.
     pub listen: SocketAddr,
     /// The enrollment token. It stays valid for the life of the process.
+    /// A real broker's token works once. This one enrolls any number of agents.
     pub token: String,
     /// `None` serves plain HTTP.
     pub tls: Option<TlsFiles>,

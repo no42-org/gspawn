@@ -31,7 +31,8 @@ The schema is [docs/protocol.schema.json](docs/protocol.schema.json).
 
 ## Build
 
-You need Rust 1.88 or newer.
+`rust-toolchain.toml` pins the toolchain, and `rustup` installs it on the first build.
+The code also builds on Rust 1.88, which `make msrv` checks.
 
 ```sh
 cargo build --workspace
@@ -41,6 +42,8 @@ cargo build --workspace
 
 Start the dev broker in one terminal.
 `t0ken` is a placeholder for the enrollment token.
+The dev broker accepts the same token for every enrollment until it stops.
+A real broker issues a token that works once.
 
 ```sh
 cargo run -p gspawn-devbroker -- --token t0ken
@@ -82,7 +85,9 @@ Enroll again with a new config path.
 
 `gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.
 It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.
-It reads the token from `GSPAWN_TOKEN` when `--token` is absent, which keeps it out of your shell history.
+It reads the token from `GSPAWN_TOKEN` when `--token` is absent.
+Prefer `GSPAWN_TOKEN` on a shared box.
+A `--token` argument shows up in `ps` output and in your shell history.
 The default config path is `/etc/gspawn/agent.toml`.
 `gspawn run` exits with status 2 when the config is missing or invalid.
 

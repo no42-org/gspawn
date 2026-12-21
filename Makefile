@@ -26,6 +26,9 @@ schema:
 	mv docs/protocol.schema.json.tmp docs/protocol.schema.json
 
 IMAGE_OPENARENA := ghcr.io/no42-org/gspawn-openarena:1
+# Pinned by digest, because a tag can move. Dependabot does not read this file, so the
+# digest is updated by hand together with the version.
+IMAGE_RUST := rust:1.99.1@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 
 images:
 	docker build -t $(IMAGE_OPENARENA) images/openarena
@@ -49,4 +52,4 @@ integration-linux: images
 	  -v "$(CURDIR)":"$(CURDIR)" -w "$(CURDIR)" \
 	  -e CARGO_TARGET_DIR="$(CURDIR)/target/linux" \
 	  -e GSPAWN_TEST_STATE_ROOT="$(CURDIR)/target/integration-state" \
-	  rust:1.99.1 make integration-tests
+	  $(IMAGE_RUST) make integration-tests

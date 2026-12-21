@@ -3,7 +3,7 @@
 
 # An OpenArena dedicated server for gspawn, as games/openarena.toml runs it.
 # The agent sets the command, the user and the mounts. The image holds no password.
-FROM debian:13-slim
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openarena-server \
     && rm -rf /var/lib/apt/lists/* \

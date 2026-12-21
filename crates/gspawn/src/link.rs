@@ -13,9 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use gspawn_protocol::{
-    AgentMessage, BrokerMessage, ErrorCode, Hello, Outcome, ProtocolError, Reply,
-};
+use gspawn_protocol::{AgentMessage, BrokerMessage, Hello, Outcome, Reply, Request, Unreadable};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -47,11 +45,11 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub trait LinkPeer: Send + Sync + 'static {
     /// The state sent as `hello` on every connect.
     fn hello(&self) -> Hello;
-    /// Answers one broker request. Only messages that carry an ID reach it.
+    /// Answers one broker request.
     /// The request runs to completion even if the link drops meanwhile,
     /// so a handler is never cut in half by a reconnect.
     /// The reply is discarded when the connection the request arrived on is gone.
-    fn handle(&self, request: BrokerMessage) -> impl Future<Output = Outcome> + Send;
+    fn handle(&self, request: Request) -> impl Future<Output = Outcome> + Send;
 }
 
 /// Holds the connection to the broker and never returns.
@@ -160,8 +158,8 @@ async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => {
-                return match serde_json::from_str(&text) {
-                    Ok(BrokerMessage::Welcome) => Ok(()),
+                return match BrokerMessage::parse(&text) {
+                    Ok(BrokerMessage::Welcome(_)) => Ok(()),
                     _ => Err("the broker answered the hello with something else".into()),
                 };
             }
@@ -215,35 +213,21 @@ async fn serve(mut socket: Socket, peer: &Arc<impl LinkPeer>, keepalive: Keepali
 /// Handles one text frame from the broker.
 /// Each request runs in its own detached task, so a slow one blocks neither pings nor other requests.
 fn on_text(text: &str, peer: &Arc<impl LinkPeer>, replies: &mpsc::UnboundedSender<Reply>) {
-    match serde_json::from_str::<BrokerMessage>(text) {
-        Ok(BrokerMessage::Welcome) => tracing::warn!("ignoring a welcome after the handshake"),
-        Ok(request) => {
-            let Some(id) = request.id() else { return };
+    // A send error below means the connection is gone and the reply has nowhere to go.
+    match BrokerMessage::parse(text) {
+        Ok(BrokerMessage::Welcome(_)) => tracing::warn!("ignoring a welcome after the handshake"),
+        Ok(BrokerMessage::Request(request)) => {
             let (peer, replies) = (peer.clone(), replies.clone());
             tokio::spawn(async move {
+                let id = request.id;
                 let outcome = peer.handle(request).await;
-                // A send error means the connection is gone and the reply has nowhere to go.
                 let _ = replies.send(Reply { id, outcome });
             });
         }
-        Err(_) => match serde_json::from_str::<serde_json::Value>(text) {
-            Err(e) => tracing::warn!("dropping text that is not JSON: {e}"),
-            Ok(value) => {
-                let kind = value["type"].as_str().unwrap_or("");
-                match value["id"].as_u64() {
-                    Some(id) => {
-                        let _ = replies.send(Reply {
-                            id,
-                            outcome: Outcome::Error(ProtocolError {
-                                code: ErrorCode::UnknownRequest,
-                                message: format!("no such request: {kind}"),
-                            }),
-                        });
-                    }
-                    None => tracing::warn!(kind, "dropping a message without an id"),
-                }
-            }
-        },
+        Err(Unreadable::Answer(reply)) => {
+            let _ = replies.send(reply);
+        }
+        Err(Unreadable::Drop(reason)) => tracing::warn!("dropping {reason} from the broker"),
     }
 }
 
@@ -291,7 +275,7 @@ mod tests {
             )
             .hello()
         }
-        async fn handle(&self, _: BrokerMessage) -> Outcome {
+        async fn handle(&self, _: Request) -> Outcome {
             unreachable!("the broker sends no requests")
         }
     }

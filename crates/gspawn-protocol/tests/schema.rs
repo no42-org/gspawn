@@ -22,3 +22,12 @@ fn every_top_level_body_has_a_definition() {
         assert!(schema["$defs"].get(name).is_some(), "{name} is missing");
     }
 }
+
+#[test]
+fn the_schema_names_the_protocol_version() {
+    let schema: serde_json::Value = serde_json::from_str(&gspawn_protocol::schema()).unwrap();
+    assert_eq!(
+        schema["x-protocol-version"],
+        gspawn_protocol::PROTOCOL_VERSION.to_string()
+    );
+}

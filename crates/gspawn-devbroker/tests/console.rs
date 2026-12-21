@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use gspawn_devbroker::console::{command, describe};
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
-use gspawn_protocol::{AgentMessage, BrokerMessage, Hello, PROTOCOL_VERSION};
+use gspawn_protocol::{AgentMessage, BrokerMessage, Call, Hello, PROTOCOL_VERSION, Request};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -122,7 +122,11 @@ async fn a_connected_agent_is_listed_and_answers_list() {
             else {
                 continue;
             };
-            if let BrokerMessage::List { id } = serde_json::from_str(&text).unwrap() {
+            if let BrokerMessage::Request(Request {
+                id,
+                call: Call::List,
+            }) = serde_json::from_str(&text).unwrap()
+            {
                 let reply = json!({"type": "reply", "id": id,
                                    "result": {"kind": "list", "servers": []}});
                 socket.send(Message::text(reply.to_string())).await.unwrap();

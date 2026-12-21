@@ -10,8 +10,8 @@ use futures_util::{SinkExt, StreamExt};
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, CloseReason, Hello, Outcome, PROTOCOL_VERSION, ProtocolVersion,
-    Reply, ReplyBody,
+    AgentMessage, BrokerMessage, Call, CloseReason, Hello, Outcome, PROTOCOL_VERSION,
+    ProtocolVersion, Reply, ReplyBody, Request, Welcome,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -27,6 +27,14 @@ const TOKEN: &str = "dev-token";
 const WAIT: Duration = Duration::from_secs(5);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// A `list` request with the ID the broker picked.
+fn list(id: u64) -> BrokerMessage {
+    BrokerMessage::Request(Request {
+        id,
+        call: Call::List,
+    })
+}
 
 async fn start() -> DevBroker {
     DevBroker::start(DevBrokerOptions {
@@ -99,7 +107,9 @@ async fn welcomed(addr: SocketAddr, agent_id: &str, credential: &str) -> Socket 
         .unwrap();
     assert_eq!(
         next_broker_message(&mut socket).await,
-        BrokerMessage::Welcome
+        BrokerMessage::Welcome(Welcome {
+            protocol: Some(PROTOCOL_VERSION)
+        })
     );
     socket
 }
@@ -234,16 +244,17 @@ async fn request_returns_the_reply_with_the_same_id() {
     let mut socket = welcomed(broker.addr(), &id, &credential).await;
 
     let agent = tokio::spawn(async move {
-        let BrokerMessage::List { id } = next_broker_message(&mut socket).await else {
+        let BrokerMessage::Request(Request {
+            id,
+            call: Call::List,
+        }) = next_broker_message(&mut socket).await
+        else {
             panic!("expected list");
         };
         socket.send(empty_list(id)).await.unwrap();
         socket
     });
-    let outcome = broker
-        .request("agent-1", |id| BrokerMessage::List { id })
-        .await
-        .unwrap();
+    let outcome = broker.request("agent-1", list).await.unwrap();
     assert_eq!(
         outcome,
         Outcome::Result(ReplyBody::List { servers: vec![] })
@@ -281,9 +292,7 @@ async fn send_raw_delivers_the_text() {
 #[tokio::test]
 async fn request_to_an_unknown_agent_is_not_connected() {
     let broker = start().await;
-    let result = broker
-        .request("agent-1", |id| BrokerMessage::List { id })
-        .await;
+    let result = broker.request("agent-1", list).await;
     assert_eq!(result, Err(RequestError::NotConnected));
     assert_eq!(
         broker.send_raw("agent-1", "x").await,
@@ -318,13 +327,10 @@ async fn pending_request_fails_when_the_agent_disconnects() {
     let broker = start().await;
     let (id, credential) = enrolled(broker.addr()).await;
     let mut socket = welcomed(broker.addr(), &id, &credential).await;
-    let (result, _) = tokio::join!(
-        broker.request("agent-1", |id| BrokerMessage::List { id }),
-        async {
-            next_broker_message(&mut socket).await;
-            broker.disconnect("agent-1");
-        }
-    );
+    let (result, _) = tokio::join!(broker.request("agent-1", list), async {
+        next_broker_message(&mut socket).await;
+        broker.disconnect("agent-1");
+    });
     assert_eq!(result, Err(RequestError::Disconnected));
 }
 

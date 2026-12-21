@@ -6,7 +6,7 @@
 //! The agent's state and how it answers the broker.
 
 use gspawn_protocol::{
-    BrokerMessage, ErrorCode, Hello, Outcome, PROTOCOL_VERSION, ProtocolError, ReplyBody,
+    Call, ErrorCode, Hello, Outcome, PROTOCOL_VERSION, ProtocolError, ReplyBody, Request,
 };
 
 use crate::config::AgentConfig;
@@ -41,14 +41,15 @@ impl LinkPeer for Agent {
         self.hello.clone()
     }
 
-    async fn handle(&self, request: BrokerMessage) -> Outcome {
-        match request {
-            BrokerMessage::List { .. } => Outcome::Result(ReplyBody::List {
+    async fn handle(&self, request: Request) -> Outcome {
+        match request.call {
+            Call::List => Outcome::Result(ReplyBody::List {
                 servers: self.hello.servers.clone(),
             }),
-            BrokerMessage::Welcome => Outcome::Error(ProtocolError {
-                code: ErrorCode::Internal,
-                message: "welcome is not a request".into(),
+            // Until the agent runs servers it serves `list` only.
+            _ => Outcome::Error(ProtocolError {
+                code: ErrorCode::UnknownRequest,
+                message: "this agent does not serve this request yet".into(),
             }),
         }
     }

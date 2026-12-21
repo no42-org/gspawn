@@ -17,11 +17,11 @@ mod server;
 mod version;
 
 pub use agent::{
-    AgentMessage, ErrorCode, GameInfo, Hello, Outcome, ProtocolError, Reply, ReplyBody,
+    AgentMessage, ErrorCode, Event, GameInfo, Hello, Outcome, ProtocolError, Reply, ReplyBody,
 };
-pub use broker::BrokerMessage;
+pub use broker::{BrokerMessage, Call, Request, Spawn, Unreadable, Welcome};
 pub use close::CloseReason;
 pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};
 pub use schema::schema;
-pub use server::{ServerState, ServerSummary};
+pub use server::{EndReason, Player, ServerState, ServerStatus, ServerSummary};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

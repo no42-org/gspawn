@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use gspawn_protocol::{
     AgentMessage, BrokerMessage, CloseReason, EnrollRefusal, EnrollRequest, EnrollResponse, Hello,
-    Outcome, PROTOCOL_VERSION, Reply,
+    Outcome, PROTOCOL_VERSION, Reply, Welcome,
 };
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -511,7 +511,10 @@ async fn converse(
         *conn_id = Some(id);
         shared.emit(BrokerEvent::Connected { hello });
     }
-    let welcome = serde_json::to_string(&BrokerMessage::Welcome).expect("welcome serialises");
+    let welcome = BrokerMessage::Welcome(Welcome {
+        protocol: Some(PROTOCOL_VERSION),
+    });
+    let welcome = serde_json::to_string(&welcome).expect("welcome serialises");
     if socket.send(Message::text(welcome)).await.is_err() {
         return;
     }

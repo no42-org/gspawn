@@ -1,12 +1,15 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.1, which is what milestone 1 implements.
+It describes protocol version 0.2.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
-The only request in this version is `list`.
+The broker sends the requests `list`, `spawn`, `stop`, `command` and `status`.
+The agent answers each with a reply and reports what happens to its servers as `server_state` events.
+[Changes in 0.2](#changes-in-02) lists what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
+Its root member `x-protocol-version` names the protocol version it describes.
 The broker in `crates/gspawn-devbroker` is a working reference for the broker side.
 
 ## Validating messages
@@ -78,7 +81,7 @@ It states the agent's protocol version, ID, host facts, games and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.1",
+  "protocol": "0.2",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -86,21 +89,33 @@ It states the agent's protocol version, ID, host facts, games and servers.
   "memory_bytes": 17179869184,
   "max_servers": 4,
   "games": [{"name": "valheim", "version": "1.2"}],
-  "servers": [{"id": "s1", "label": "Main", "game": "valheim", "state": "ready"}]
+  "servers": [
+    {
+      "server_id": "s-4k2m9x7q1b3z",
+      "label": "Final",
+      "game": "openarena",
+      "state": "ready",
+      "address": "192.0.2.10",
+      "port": 27960
+    }
+  ]
 }
 ```
 
 The broker accepts the hello with a `welcome`.
+It names the protocol version the broker speaks.
 
 ```json
-{"type": "welcome"}
+{"type": "welcome", "protocol": "0.2"}
 ```
+
+A 0.1 broker sends `{"type": "welcome"}` without `protocol`.
+The agent accepts both.
 
 The agent sends nothing else until it has the welcome.
 The broker sends no requests before it has sent the welcome.
 
-In milestone 1 an agent has no games and no servers, so both lists are empty.
-`servers[].state` is one of `fetching`, `starting`, `ready`, `stopping`, `stopped`, `crashed`, `failed` or `unmanaged`.
+`servers` lists every server the agent knows, in the shape described in [Servers](#servers).
 
 ### Version
 
@@ -135,22 +150,91 @@ A second connection from the same agent replaces the first.
 The broker ends the old one.
 It may drop the old connection without a close frame, as the dev broker does.
 
+## Servers
+
+The agent describes each game server with the same object everywhere: in `hello.servers`, in the `list` reply and in the `server_state` event.
+
+```json
+{
+  "server_id": "s-4k2m9x7q1b3z",
+  "label": "Final",
+  "game": "openarena",
+  "state": "crashed",
+  "address": "192.0.2.10",
+  "port": 27960,
+  "exit_code": 139,
+  "log_tail": ["Sys_Error: boom"]
+}
+```
+
+`server_id`, `label`, `game` and `state` are always present.
+`server_id` is the agent's name for the server and is unique on one agent.
+`label` is the free text the broker gave at spawn.
+The agent stores and returns it and never interprets it.
+`game` is the name of the game definition, as listed in `hello.games[].name`.
+
+The other members are the state's detail.
+A member that does not apply is left out, never sent as `null`.
+
+| Member | Meaning |
+| --- | --- |
+| `address` | Where players connect. |
+| `port` | The server's UDP game port. |
+| `reason` | Why the server ended. |
+| `message` | What went wrong, for people to read. |
+| `exit_code` | The container's exit code. |
+| `log_tail` | At most the last 50 lines of the server's log, oldest first. |
+| `container_id` | The Docker container's ID. |
+
+### States
+
+```text
+fetching -> starting -> ready -> stopping -> stopped
+    |           |         |
+    v           v         v
+  failed      failed   crashed
+```
+
+`stop` works in every state before `stopped`, so `fetching` and `starting` can also lead to `stopping`.
+`stopped`, `crashed` and `failed` are final.
+
+| State | Meaning | Members besides the four above |
+| --- | --- | --- |
+| `fetching` | The agent pulls the image. | `address`, `port` |
+| `starting` | The container runs, but the server does not answer yet. | `address`, `port` |
+| `ready` | The server answered a console command. Players can join. | `address`, `port` |
+| `stopping` | The agent is stopping the server. | `address`, `port` |
+| `stopped` | The server stopped on request. | `address`, `port`, `reason` |
+| `crashed` | The container exited without a stop request. | `address`, `port`, `exit_code`, `log_tail` |
+| `failed` | The server never reached `ready`. | `address`, `port`, `reason`, `message`, and `exit_code` and `log_tail` when a container ran and exited |
+| `unmanaged` | A container with this agent's label that the agent cannot manage, because its record is gone. | `container_id` |
+
+The port stays reserved for the server from `spawn` until it ends, so it is known in `fetching` already.
+The agent waits 60 seconds after `starting` begins for the server to answer.
+After that it kills the container and the server fails with `start_timeout`.
+
+An `unmanaged` server may hold a running match, so the agent leaves it running.
+It takes `stop` and nothing else.
+When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`, then forgets the server.
+
+`reason` is one of:
+
+| Reason | State | Meaning |
+| --- | --- | --- |
+| `requested` | `stopped` | The broker sent `stop`. |
+| `image_pull_failed` | `failed` | The image was not on the box and could not be pulled. |
+| `start_failed` | `failed` | The container could not be started. |
+| `start_timeout` | `failed` | The server did not answer within 60 seconds. |
+| `exited_before_ready` | `failed` | The container exited before the server was ready. |
+| `agent_restarted` | `failed` | The agent restarted while it set the server up, and cannot resume it. |
+
+An ended server stays in the list until the operator clears the agent's state directory.
+
 ## Requests and replies
 
 The broker sends a request.
 The agent answers it with a `reply` that carries the same `id`.
-
-```json
-{"type": "list", "id": 7}
-```
-
-`list` asks for every server the agent knows.
 A successful reply has a `result` member whose `kind` echoes the request.
-
-```json
-{"type": "reply", "id": 7, "result": {"kind": "list", "servers": []}}
-```
-
 A failed reply has an `error` member instead, with a `code` and a `message`.
 
 ```json
@@ -161,16 +245,173 @@ A failed reply has an `error` member instead, with a `code` and a `message`.
 }
 ```
 
-The error codes are:
+### list
+
+`list` asks for every server the agent knows, whatever its state.
+
+```json
+{"type": "list", "id": 7}
+```
+
+```json
+{"type": "reply", "id": 7, "result": {"kind": "list", "servers": []}}
+```
+
+### spawn
+
+`spawn` starts a server.
+
+```json
+{
+  "type": "spawn",
+  "id": 1,
+  "request_key": "match-7",
+  "label": "Final",
+  "game": "openarena",
+  "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"
+}
+```
+
+`game` names a game definition installed on the agent.
+`config` is the text of the server's config file.
+Host name, game type, map rotation and join password belong there.
+The agent's port and console password override anything `config` sets.
+The agent never logs `config`.
+
+The reply comes at once, with the new server's ID.
+The server starts in `fetching`.
+Its progress arrives as `server_state` events.
+
+```json
+{"type": "reply", "id": 1, "result": {"kind": "spawn", "server_id": "s-4k2m9x7q1b3z"}}
+```
+
+The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `server_limit`, `no_free_port`.
+
+#### Request keys
+
+`request_key` makes a retry after a lost reply safe.
+The broker chooses it.
+
+- A second `spawn` with the same key and the same `label`, `game` and `config` creates nothing. Its reply names the server the key is bound to, whatever that server's state.
+- The same key with a different `label`, `game` or `config` is refused with `request_key_conflict`.
+- A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
+- Two `spawn` requests with one key that arrive at the same moment create one server. Both replies name it.
+
+### stop
+
+`stop` stops a server.
+
+```json
+{"type": "stop", "id": 2, "server_id": "s-4k2m9x7q1b3z"}
+```
+
+The agent asks the game server to quit, waits up to 10 seconds, then kills the container.
+In `fetching` and `starting` it ends the server at once.
+The reply comes when the server has ended.
+
+```json
+{"type": "reply", "id": 2, "result": {"kind": "stop"}}
+```
+
+`stop` on a server that has already ended succeeds and changes nothing.
+A retry after a lost reply is therefore safe.
+
+### command
+
+`command` runs one console command on a `ready` server and returns what the console printed.
+
+```json
+{"type": "command", "id": 3, "server_id": "s-4k2m9x7q1b3z", "command": "map oa_dm2"}
+```
+
+```json
+{"type": "reply", "id": 3, "result": {"kind": "command", "output": "map oa_dm2\n"}}
+```
+
+The agent passes the command to the game server unchanged.
+A reply can take seconds.
+Commands to one server queue, because the game server accepts about one console packet per second.
+The error `timeout` means the game server did not answer in time.
+The command may still have run, and the agent never sends it twice.
+
+The agent does not quote player names.
+A name with a space or a quote changes how the game server reads the command.
+Quote a player name before you put it in a command.
+A name with a double quote or a control character cannot be quoted.
+Address players by client number instead, for example `clientkick 3` rather than `kick Anarki`.
+ioquake3 servers also replace `%` and non-ASCII characters in a command with `.`, and read `//` outside quotes as the start of a comment.
+
+The broker can read and change the console password with a command, because the agent does not filter commands.
+A broker that changes it locks itself out of that server.
+Every later `command` then fails with `console_locked`.
+
+### status
+
+`status` reads what a `ready` server reports about itself.
+
+```json
+{"type": "status", "id": 4, "server_id": "s-4k2m9x7q1b3z"}
+```
+
+```json
+{
+  "type": "reply",
+  "id": 4,
+  "result": {
+    "kind": "status",
+    "name": "Final",
+    "map": "oa_dm1",
+    "max_players": 8,
+    "players": [{"name": "Anarki", "score": 3, "ping": 40}]
+  }
+}
+```
+
+`players` is always present and empty when nobody plays.
+`name`, `map` and `max_players`, and each player's `score` and `ping`, are left out when the server does not report them.
+`ping` is in milliseconds.
+
+### Limits
+
+The agent refuses a request with `bad_request` when a member breaks its limit.
+
+| Member | Limit |
+| --- | --- |
+| `request_key` | 1 to 128 bytes of visible ASCII, so no space. |
+| `label` | At most 200 characters, no control character. May be empty. |
+| `game` | 1 to 64 characters from `a-z`, `0-9`, `-` and `_`. |
+| `config` | At most 65536 bytes, no NUL. May be empty. |
+| `server_id` | 1 to 64 bytes of visible ASCII. |
+| `command` | 1 to 1024 bytes, no control character. |
+
+### Error codes
 
 | Code | Meaning |
 | --- | --- |
 | `unknown_request` | The `type` is not a request this agent knows. The message names it. |
+| `bad_request` | A member is missing, has the wrong type or breaks its limit. The message names the request and the rule, never the value. |
 | `internal` | The agent failed while handling a request that it understood. |
+| `busy` | The agent handles too many requests at once. Try again later. |
+| `unknown_game` | `spawn` names a game that is not installed on the agent. |
+| `server_limit` | The servers that have not ended number `max_servers` already. |
+| `no_free_port` | Every port in the game's range is taken. |
+| `request_key_conflict` | The `request_key` is bound to a server spawned with other parameters. |
+| `unknown_server` | The agent has no server with this `server_id`. |
+| `not_ready` | The server is not `ready`. The message names its state. |
+| `timeout` | The game server did not answer in time. The command may still have run. |
+| `console_locked` | The game server refused the agent's console password. |
 
-The agent answers an unknown `type` only when the message has a numeric `id`.
-Without one, it drops the message.
-It also drops frames that are not JSON.
+A newer agent may send a code this list lacks.
+Treat it as a failure that this document does not describe.
+
+### Frames the agent cannot serve
+
+The agent answers a frame with an `id` that it cannot serve.
+An `id` is an unsigned integer that fits in 64 bits.
+A `type` it does not know gets `unknown_request`.
+A known `type` with a bad member gets `bad_request`.
+A frame without a usable `id` is dropped, and so is text that is not a JSON object.
 
 ### Request IDs
 
@@ -191,6 +432,31 @@ It does not resend the reply on the new connection.
 So a missing reply does not mean the request failed.
 After a reconnect, the broker must reconcile from the new `hello`, which lists the agent's servers as they are now.
 Treat a request with no reply as unknown, never as failed.
+
+## Events
+
+The agent sends an event when something happens that the broker did not ask about.
+An event has no `id` and gets no answer.
+
+`server_state` reports that a server changed state.
+`server` is the whole server object after the change.
+
+```json
+{
+  "type": "server_state",
+  "server": {
+    "server_id": "s-4k2m9x7q1b3z",
+    "label": "Final",
+    "game": "openarena",
+    "state": "ready",
+    "address": "192.0.2.10",
+    "port": 27960
+  }
+}
+```
+
+Events are not sent again after a reconnect.
+The `hello` on the new connection carries every server's current state and detail, so the broker loses nothing.
 
 ## Keeping the link alive
 
@@ -222,3 +488,13 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.2
+
+- The server object names its ID `server_id`. In 0.1 it was `id`. This change breaks 0.1 brokers that read server IDs.
+- The server object gains the optional members `address`, `port`, `reason`, `message`, `exit_code`, `log_tail` and `container_id`.
+- New requests: `spawn`, `stop`, `command` and `status`.
+- New event: `server_state`.
+- New error codes: `bad_request`, `busy`, `unknown_game`, `server_limit`, `no_free_port`, `request_key_conflict`, `unknown_server`, `not_ready`, `timeout` and `console_locked`.
+- `welcome` may carry `protocol`.
+- The schema root carries `x-protocol-version`.

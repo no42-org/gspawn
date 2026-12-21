@@ -5,7 +5,7 @@
 
 //! The text a person sees at the dev broker: event lines and command answers.
 
-use gspawn_protocol::{BrokerMessage, Outcome, ReplyBody};
+use gspawn_protocol::{BrokerMessage, Call, Outcome, Request};
 
 use crate::{BrokerEvent, DevBroker};
 
@@ -49,10 +49,15 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
             agents => agents.join("\n"),
         },
         ["list", agent_id] => match broker
-            .request(agent_id, |id| BrokerMessage::List { id })
+            .request(agent_id, |id| {
+                BrokerMessage::Request(Request {
+                    id,
+                    call: Call::List,
+                })
+            })
             .await
         {
-            Ok(Outcome::Result(body @ ReplyBody::List { .. })) => pretty(&body),
+            Ok(Outcome::Result(body)) => pretty(&body),
             Ok(Outcome::Error(error)) => pretty(&error),
             Err(e) => format!("{agent_id}: {e}"),
         },

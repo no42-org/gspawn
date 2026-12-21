@@ -7,7 +7,7 @@
 //! and the clones share one state, so a test keeps one to steer and inspect.
 
 use crate::console::{Console, Consoles};
-use crate::containers::{ContainerError, ContainerSpec, Containers, Labelled};
+use crate::containers::{ContainerError, ContainerSpec, Containers, LABEL_SERVER, Labelled};
 use gspawn_protocol::ServerStatus;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -23,6 +23,7 @@ pub enum Call {
     Kill(String),
     LogTail(String),
     Remove(String),
+    List,
 }
 
 /// A copy of the spec of a started container.
@@ -78,10 +79,15 @@ struct ContainersState {
     calls: Vec<Call>,
     started: Vec<Started>,
     containers: BTreeMap<String, watch::Sender<Status>>,
+    /// The server label of each container, when it has one.
+    labels: BTreeMap<String, Option<String>>,
+    /// Containers made so far, started or placed. Names the next one.
+    made: usize,
     pull: Step,
     start: Step,
     failed_waits: usize,
     failed_kills: usize,
+    failed_lists: usize,
     /// The call, by method name, that panics.
     panics_on: Option<&'static str>,
     log: Vec<String>,
@@ -100,10 +106,13 @@ impl FakeContainers {
                 calls: Vec::new(),
                 started: Vec::new(),
                 containers: BTreeMap::new(),
+                labels: BTreeMap::new(),
+                made: 0,
                 pull: Step::new(),
                 start: Step::new(),
                 failed_waits: 0,
                 failed_kills: 0,
+                failed_lists: 0,
                 panics_on: None,
                 log: vec!["log line".into()],
             })),
@@ -152,6 +161,25 @@ impl FakeContainers {
         self.lock().failed_kills = count;
     }
 
+    /// The next `count` calls of `list` fail as if the daemon were down.
+    pub fn fail_lists(&self, count: usize) {
+        self.lock().failed_lists = count;
+    }
+
+    /// A running container that was there before the agent started, with this server label.
+    /// Returns its ID.
+    pub fn place(&self, server_label: Option<&str>) -> String {
+        let mut state = self.lock();
+        let id = format!("c{}", state.made + 1);
+        state.make(id, server_label.map(Into::into))
+    }
+
+    /// `place`, under the container ID `container_id`.
+    pub fn place_as(&self, container_id: &str, server_label: Option<&str>) {
+        self.lock()
+            .make(container_id.into(), server_label.map(Into::into));
+    }
+
     /// Every later call of the method `name`, such as `"start"`, panics.
     pub fn panic_on(&self, name: &'static str) {
         self.lock().panics_on = Some(name);
@@ -197,6 +225,17 @@ impl FakeContainers {
     }
 }
 
+impl ContainersState {
+    /// A new running container with the ID `id`. Returns the ID.
+    fn make(&mut self, id: String, server_label: Option<String>) -> String {
+        self.made += 1;
+        self.containers
+            .insert(id.clone(), watch::channel(Status::Running).0);
+        self.labels.insert(id.clone(), server_label);
+        id
+    }
+}
+
 impl Containers for FakeContainers {
     async fn ensure_image(&self, image: &str) -> Result<(), ContainerError> {
         self.lock().calls.push(Call::EnsureImage(image.into()));
@@ -208,7 +247,13 @@ impl Containers for FakeContainers {
         self.maybe_panic("start");
         self.step(|s| &s.start).await?;
         let mut state = self.lock();
-        let id = format!("c{}", state.started.len() + 1);
+        let label = spec
+            .labels
+            .iter()
+            .find(|(key, _)| key == LABEL_SERVER)
+            .map(|(_, value)| value.clone());
+        let id = format!("c{}", state.made + 1);
+        let id = state.make(id, label);
         state.started.push(Started {
             name: spec.name.clone(),
             image: spec.image.clone(),
@@ -221,9 +266,6 @@ impl Containers for FakeContainers {
                 .map(|m| (m.host.clone(), m.container.clone(), m.read_only))
                 .collect(),
         });
-        state
-            .containers
-            .insert(id.clone(), watch::channel(Status::Running).0);
         Ok(id)
     }
 
@@ -291,7 +333,23 @@ impl Containers for FakeContainers {
     }
 
     async fn list(&self, _agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
-        Ok(Vec::new())
+        let mut state = self.lock();
+        state.calls.push(Call::List);
+        if state.failed_lists > 0 {
+            state.failed_lists -= 1;
+            return Err(ContainerError::Failed("the daemon is down".into()));
+        }
+        let state = &*state;
+        Ok(state
+            .containers
+            .iter()
+            .filter(|(_, status)| *status.borrow() != Status::Gone)
+            .map(|(id, status)| Labelled {
+                container_id: id.clone(),
+                server_id: state.labels.get(id).cloned().flatten(),
+                running: *status.borrow() == Status::Running,
+            })
+            .collect())
     }
 }
 

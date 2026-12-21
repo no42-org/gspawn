@@ -37,11 +37,17 @@ use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
 
 #[cfg(test)]
 mod fakes;
+mod reconcile;
+
+use reconcile::{Found, Plan};
 
 /// How long a server has to answer its console once its container runs.
 pub const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a ready server has to quit after a stop before its container is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long a stop waits for the server to end before it answers `timeout`, counted from the
+/// request. A ready server has its `STOP_GRACE` on top.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most log lines kept from a container that ended.
 pub const LOG_TAIL_LINES: usize = 50;
 
@@ -66,7 +72,12 @@ pub struct Servers<C: Containers, K: Consoles> {
 }
 
 impl<C: Containers, K: Consoles> Servers<C, K> {
-    /// Loads the records the agent saved before, ended servers included.
+    /// Loads the records the agent saved before, ended servers included, and carries on with
+    /// each server from what Docker runs now. A server that ended while the agent was away is
+    /// saved as ended. A running container with this agent's label is listed as `unmanaged`
+    /// when no readable record of a live server claims it. Publishes no events: the first `attach` carries the result.
+    /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
+    /// evidence. Its task asks Docker again until it gets an answer.
     pub async fn open(
         options: ServersOptions,
         games: Games,
@@ -90,32 +101,102 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         for server_id in unreadable {
             tracing::warn!(server_id = %printable(&server_id), "cannot read a server record");
         }
-        // A server that has not ended is listed as stored and keeps its port and request key.
-        // Nothing watches it until the agent checks it against Docker.
-        let table = records
-            .into_iter()
-            .map(|record| {
-                let server_id = record.summary.server_id.clone();
-                let entry = Entry {
+        let listing = match containers.list(&options.agent_id).await {
+            Ok(listing) => Some(listing),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot list the containers, asking again later");
+                None
+            }
+        };
+        let shared = Arc::new(Shared {
+            options,
+            games,
+            store,
+            containers,
+            consoles,
+            port_free,
+            table: Mutex::new(BTreeMap::new()),
+            events: broadcast::channel(EVENT_BACKLOG).0,
+        });
+        // Tasks start once the table is whole, so none publishes while `open` runs.
+        let (mut removals, mut lives, mut unmanaged) = (Vec::new(), Vec::new(), Vec::new());
+        // A failed save leaves the old state on disk. The next start plans from it again.
+        let save = |record: &Record| {
+            if let Err(e) = shared.store.save(record) {
+                let server_id = &record.summary.server_id;
+                tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
+            }
+        };
+        for plan in reconcile::plan(records, listing.as_deref()) {
+            let (record, console, stop) = match plan {
+                Plan::Ended {
                     record,
-                    console: None,
-                    stop: watch::channel(false).0,
-                };
-                (server_id, entry)
-            })
-            .collect();
-        Servers {
-            shared: Arc::new(Shared {
-                options,
-                games,
-                store,
-                containers,
-                consoles,
-                port_free,
-                table: Mutex::new(table),
-                events: broadcast::channel(EVENT_BACKLOG).0,
-            }),
+                    changed,
+                    remove,
+                } => {
+                    if changed {
+                        save(&record);
+                    }
+                    removals.extend(remove.map(|c| (record.summary.server_id.clone(), c)));
+                    (record, None, watch::channel(false).0)
+                }
+                Plan::Live { mut record, found } => {
+                    let summary = &record.summary;
+                    // A record always has a port. A game can be uninstalled while the agent is away.
+                    match shared.games.get(&summary.game).zip(summary.port) {
+                        None => {
+                            End::lost(&summary.state, "the game is not installed")
+                                .write_into(&mut record.summary);
+                            save(&record);
+                            (record, None, watch::channel(false).0)
+                        }
+                        Some((game, port)) => {
+                            let console =
+                                shared.consoles.open(game.console, port, &record.password);
+                            let console = Arc::new(console);
+                            let (stop, stop_asked) = watch::channel(false);
+                            let life = Life {
+                                shared: Arc::clone(&shared),
+                                record: record.clone(),
+                                config: String::new(),
+                                console: Arc::clone(&console),
+                                stop: stop_asked,
+                            };
+                            lives.push((life, found));
+                            (record, Some(console), stop)
+                        }
+                    }
+                }
+                Plan::Unmanaged(record) => {
+                    let (stop, stop_asked) = watch::channel(false);
+                    let container = record.container_id.clone().unwrap_or_default();
+                    let server_id = record.summary.server_id.clone();
+                    unmanaged.push((server_id, container, stop_asked));
+                    (record, None, stop)
+                }
+            };
+            let entry = Entry {
+                record,
+                console,
+                stop,
+            };
+            shared
+                .lock()
+                .insert(entry.record.summary.server_id.clone(), entry);
         }
+        for (server_id, container) in removals {
+            if let Err(e) = shared.containers.remove(&container).await {
+                tracing::warn!(%server_id, error = %e, "cannot remove the container");
+            }
+        }
+        for (life, found) in lives {
+            life.launch(|life| life.resume(found));
+        }
+        for (server_id, container, stop) in unmanaged {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move { shared.watch_unmanaged(&server_id, &container, stop).await });
+        }
+        Servers { shared }
     }
 
     /// Starts a server and returns its ID at once. Progress arrives as events.
@@ -128,7 +209,10 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             let mut table = shared.lock();
             let bound = table.values().find(|e| {
                 e.record.request_key == spawn.request_key
-                    && e.record.summary.state != ServerState::Failed
+                    && !matches!(
+                        e.record.summary.state,
+                        ServerState::Failed | ServerState::Unmanaged
+                    )
             });
             if let Some(entry) = bound {
                 if entry.record.request_digest == digest {
@@ -213,36 +297,37 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             }
         };
         let server_id = life.record.summary.server_id.clone();
-        let shared = Arc::clone(&self.shared);
-        let id = server_id.clone();
-        // Kept until the server has ended, even when its task panics, so `stop` waits for the end.
-        let watching = life.stop.clone();
-        tokio::spawn(async move {
-            if AssertUnwindSafe(life.run()).catch_unwind().await.is_err() {
-                shared.end_abandoned(&id);
-            }
-            drop(watching);
-        });
+        life.launch(Life::run);
         Ok(server_id)
     }
 
     /// Stops a server in any state. Returns when it has ended. An ended server is left as it is.
+    /// An `unmanaged` server is dropped from the list once its container has exited.
+    /// `timeout` when the server has not ended `STOP_TIMEOUT` after the stop was asked for,
+    /// or `STOP_GRACE` plus `STOP_TIMEOUT` for a ready server. The stop goes on.
     /// `internal` when the server has not ended but nothing in the agent watches it.
     pub async fn stop(&self, server_id: &str) -> Result<(), ProtocolError> {
-        let stop = match self.shared.lock().get(server_id) {
-            Some(entry) => entry.stop.clone(),
+        let (stop, patience) = match self.shared.lock().get(server_id) {
+            Some(entry) => {
+                let ready = entry.record.summary.state == ServerState::Ready;
+                let grace = if ready { STOP_GRACE } else { Duration::ZERO };
+                (entry.stop.clone(), grace + STOP_TIMEOUT)
+            }
             None => return Err(unknown_server()),
         };
         stop.send_replace(true);
         // The server's task holds the receivers and drops them once the server has ended.
         // A server that nothing watches has none, so this returns at once.
-        stop.closed().await;
+        if tokio::time::timeout(patience, stop.closed()).await.is_err() {
+            let message = "the server has not ended yet, the stop continues";
+            return Err(error(ErrorCode::Timeout, message));
+        }
         match self.shared.lock().get(server_id) {
-            Some(entry) if ended(&entry.record.summary.state) => Ok(()),
-            _ => Err(error(
+            Some(entry) if !ended(&entry.record.summary.state) => Err(error(
                 ErrorCode::Internal,
                 "the server has not ended and the agent does not watch it",
             )),
+            _ => Ok(()),
         }
     }
 
@@ -335,17 +420,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             return;
         }
         tracing::error!(%server_id, "the server's task failed, so the server is ended");
-        let summary = &mut record.summary;
-        let before_ready = matches!(summary.state, ServerState::Fetching | ServerState::Starting);
-        summary.state = if before_ready {
-            ServerState::Failed
-        } else {
-            ServerState::Crashed
-        };
-        summary.reason = before_ready.then_some(EndReason::StartFailed);
-        summary.message = Some("the agent failed while it ran the server".into());
-        summary.exit_code = None;
-        summary.log_tail = None;
+        let message = "the agent failed while it ran the server";
+        End::lost(&record.summary.state, message).write_into(&mut record.summary);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.commit(&record);
     }
@@ -369,6 +445,40 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 let message = format!("the server is {}", state_name(state));
                 Err(error(ErrorCode::NotReady, message))
             }
+        }
+    }
+
+    /// Watches the unmanaged server `server_id` until its `container` has exited, then
+    /// publishes how it ended and drops the server. A stop kills the container and ends in
+    /// `stopped`. An exit of its own ends in `crashed`, with the exit code and no log tail.
+    /// Leaves the container and its files alone. Dropping `stop` at the end tells every
+    /// waiting `stop`.
+    async fn watch_unmanaged(
+        &self,
+        server_id: &str,
+        container: &str,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let mut exit = pin!(exit_code(&self.containers, container, server_id));
+        let exited = tokio::select! {
+            biased;
+            code = &mut exit => Some(code),
+            () = asked_to_stop(&mut stop) => None,
+        };
+        // The crash of an unmanaged server reports its exit code but no log tail.
+        let (end, exit_code) = match exited {
+            Some(code) => (End::crashed(None), code),
+            None => {
+                kill(&self.containers, container, server_id, &mut exit).await;
+                (End::stopped(), None)
+            }
+        };
+        let mut table = self.lock();
+        if let Some(entry) = table.remove(server_id) {
+            let mut summary = entry.record.summary;
+            end.write_into(&mut summary);
+            summary.exit_code = exit_code;
+            self.publish(&summary);
         }
     }
 }
@@ -426,6 +536,31 @@ impl End {
             exit,
         }
     }
+
+    /// The end of a server the agent can no longer run, from its `state` then:
+    /// `failed` with `start_failed` before it was ready, `crashed` after.
+    fn lost(state: &ServerState, message: &str) -> End {
+        let before_ready = matches!(state, ServerState::Fetching | ServerState::Starting);
+        End {
+            state: if before_ready {
+                ServerState::Failed
+            } else {
+                ServerState::Crashed
+            },
+            reason: before_ready.then_some(EndReason::StartFailed),
+            message: Some(message.into()),
+            exit: None,
+        }
+    }
+
+    /// Writes this end into `summary`.
+    fn write_into(self, summary: &mut ServerSummary) {
+        summary.state = self.state;
+        summary.reason = self.reason;
+        summary.message = self.message;
+        summary.exit_code = self.exit.as_ref().map(|e| e.code);
+        summary.log_tail = self.exit.map(|e| e.log_tail);
+    }
 }
 
 /// What ended the start probe.
@@ -437,6 +572,79 @@ enum Probe {
 }
 
 impl<C: Containers, K: Consoles> Life<C, K> {
+    /// Runs `task` in the background as this server's task. A panic in it ends the server
+    /// through `end_abandoned`. A `stop` waits until the task is over, panic or not.
+    fn launch<F>(self, task: impl FnOnce(Self) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let shared = Arc::clone(&self.shared);
+        let server_id = self.record.summary.server_id.clone();
+        let watching = self.stop.clone();
+        let task = task(self);
+        tokio::spawn(async move {
+            if AssertUnwindSafe(task).catch_unwind().await.is_err() {
+                shared.end_abandoned(&server_id);
+            }
+            drop(watching);
+        });
+    }
+
+    /// Carries on with a server the agent found at start, from `found` to its end.
+    /// `None`: Docker could not list containers and the record names none. Then the task
+    /// lists again every `WAIT_RETRY` until Docker answers, and decides from that answer.
+    async fn resume(mut self, found: Option<Found>) {
+        let found = match found {
+            Some(found) => Ok(found),
+            None => {
+                let container = self.list_again().await;
+                if container.is_some() {
+                    self.record.container_id.clone_from(&container);
+                }
+                reconcile::carry_on(&self.record, container.as_deref())
+            }
+        };
+        let shared = Arc::clone(&self.shared);
+        let end = match (found, shared.games.get(&self.record.summary.game)) {
+            (Err(end), _) => end,
+            (Ok(_), None) => End::lost(&self.record.summary.state, "the game is not installed"),
+            (Ok(Found::Starting(container)), Some(game)) => {
+                self.watch(game, &container, true).await
+            }
+            (Ok(Found::Ready(container)), Some(game)) => self.watch(game, &container, false).await,
+            (Ok(Found::Stopping(container)), Some(game)) => {
+                let server_id = self.record.summary.server_id.clone();
+                let mut exit = pin!(exit_code(&shared.containers, &container, &server_id));
+                self.stop_container(game, &container, &mut exit, false)
+                    .await
+            }
+        };
+        self.end(end).await;
+    }
+
+    /// Lists the containers until Docker answers, waiting `WAIT_RETRY` before each try,
+    /// and returns the container of this server.
+    async fn list_again(&self) -> Option<String> {
+        let server_id = &self.record.summary.server_id;
+        loop {
+            sleep(WAIT_RETRY).await;
+            match self
+                .shared
+                .containers
+                .list(&self.shared.options.agent_id)
+                .await
+            {
+                Ok(listing) => {
+                    let container = reconcile::container_of(&self.record, &listing);
+                    return container.map(|c| c.container_id.clone());
+                }
+                Err(e) => {
+                    tracing::warn!(%server_id, error = %e, "cannot list the containers, asking again");
+                }
+            }
+        }
+    }
+
     /// Runs a new server from `fetching` to its end.
     async fn run(mut self) {
         let shared = Arc::clone(&self.shared);
@@ -624,25 +832,14 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         End::failed(EndReason::StartFailed, unsaved(error), exit)
     }
 
-    /// Kills the container and waits for its exit. The kill is sent again every `WAIT_RETRY`
-    /// until the container exits, because a failed kill leaves it running.
-    /// Returns the exit code, `None` when the container is gone.
+    /// `kill` on this server's container.
     async fn kill(
         &self,
         container: &str,
         exit: &mut (impl Future<Output = Option<i64>> + Unpin),
     ) -> Option<i64> {
-        loop {
-            if let Err(e) = self.shared.containers.kill(container).await {
-                let server_id = &self.record.summary.server_id;
-                tracing::warn!(%server_id, error = %e, "cannot kill the container, trying again");
-            }
-            tokio::select! {
-                biased;
-                code = &mut *exit => return code,
-                () = sleep(WAIT_RETRY) => {}
-            }
-        }
+        let server_id = &self.record.summary.server_id;
+        kill(&self.shared.containers, container, server_id, exit).await
     }
 
     /// The exit of a container that exited with `code`, with its log tail. `None` for no code.
@@ -663,12 +860,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// Records and publishes how the server ended, then removes its container.
     /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
     async fn end(mut self, end: End) {
-        let summary = &mut self.record.summary;
-        summary.state = end.state;
-        summary.reason = end.reason;
-        summary.message = end.message;
-        summary.exit_code = end.exit.as_ref().map(|e| e.code);
-        summary.log_tail = end.exit.map(|e| e.log_tail);
+        end.write_into(&mut self.record.summary);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.shared.commit(&self.record);
         if let Some(container) = &self.record.container_id
@@ -694,6 +886,27 @@ async fn probe(console: &impl Console, command: &str) {
         every.tick().await;
         if console.command(command).await.is_ok() {
             return;
+        }
+    }
+}
+
+/// Kills the container and waits for `exit`, the container's `exit_code`. The kill is sent
+/// again every `WAIT_RETRY` until the container exits, because a failed kill leaves it running.
+/// Returns the exit code, `None` when the container is gone.
+async fn kill(
+    containers: &impl Containers,
+    container: &str,
+    server_id: &str,
+    exit: &mut (impl Future<Output = Option<i64>> + Unpin),
+) -> Option<i64> {
+    loop {
+        if let Err(e) = containers.kill(container).await {
+            tracing::warn!(%server_id, error = %e, "cannot kill the container, trying again");
+        }
+        tokio::select! {
+            biased;
+            code = &mut *exit => return code,
+            () = sleep(WAIT_RETRY) => {}
         }
     }
 }
@@ -850,6 +1063,8 @@ command = ["/bin/arena", "--port", "{port}"]
         consoles: FakeConsoles,
         events: broadcast::Receiver<Event>,
         root: tempfile::TempDir,
+        max_servers: u32,
+        port_free: fn(u16) -> bool,
     }
 
     impl Rig {
@@ -872,7 +1087,31 @@ command = ["/bin/arena", "--port", "{port}"]
                 consoles,
                 events,
                 root,
+                max_servers,
+                port_free,
             }
+        }
+
+        /// Starts the agent again over the same state directory and Docker, and attaches.
+        /// Returns the server list of the first attach.
+        async fn reopen(&mut self) -> Vec<ServerSummary> {
+            let servers = open(
+                self.root.path(),
+                self.max_servers,
+                self.port_free,
+                &self.containers,
+                &self.consoles,
+            )
+            .await;
+            let (list, events) = servers.attach();
+            self.servers = Arc::new(servers);
+            self.events = events;
+            list
+        }
+
+        /// Saves `record` as if an earlier run of the agent had.
+        fn save(&self, record: &Record) {
+            Store::open(self.root.path()).unwrap().save(record).unwrap();
         }
 
         /// The next event, as the summary it carries.
@@ -942,6 +1181,50 @@ command = ["/bin/arena", "--port", "{port}"]
             port_free,
         )
         .await
+    }
+
+    const STORED_ID: &str = "s-stored000001";
+    const STORED_PASSWORD: &str = "Pa55wordPa55wordPa55word";
+
+    /// The record an earlier run of the agent left for a server spawned with key `k1`.
+    fn stored(state: ServerState, container_id: Option<&str>) -> Record {
+        Record {
+            summary: ServerSummary {
+                server_id: STORED_ID.into(),
+                label: "match-7".into(),
+                game: "arena".into(),
+                state,
+                address: Some("192.0.2.10".into()),
+                port: Some(27960),
+                reason: None,
+                message: None,
+                exit_code: None,
+                log_tail: None,
+                container_id: None,
+            },
+            request_key: "k1".into(),
+            request_digest: request_digest(&request("k1")),
+            password: STORED_PASSWORD.into(),
+            container_id: container_id.map(Into::into),
+            stop_requested: false,
+        }
+    }
+
+    /// What the agent lists for a running container it has no record for.
+    fn unmanaged(server_id: &str, container_id: &str) -> ServerSummary {
+        ServerSummary {
+            server_id: server_id.into(),
+            label: String::new(),
+            game: String::new(),
+            state: ServerState::Unmanaged,
+            address: None,
+            port: None,
+            reason: None,
+            message: None,
+            exit_code: None,
+            log_tail: None,
+            container_id: Some(container_id.into()),
+        }
     }
 
     fn request(key: &str) -> Spawn {
@@ -1414,17 +1697,6 @@ command = ["/bin/arena", "--port", "{port}"]
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stop_on_a_loaded_server_that_nothing_watches_is_internal() {
-        let mut rig = Rig::new().await;
-        let server_id = rig.ready("k1").await;
-        let again = open(rig.root.path(), 4, |_| true, &rig.containers, &rig.consoles).await;
-        assert_eq!(
-            error_code(again.stop(&server_id).await),
-            ErrorCode::Internal
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn stop_twice_succeeds_twice() {
         let mut rig = Rig::new().await;
         let server_id = rig.ready("k1").await;
@@ -1688,5 +1960,440 @@ command = ["/bin/arena", "--port", "{port}"]
         let again = open(rig.root.path(), 4, |_| true, &rig.containers, &rig.consoles).await;
         assert_eq!(again.attach().0, [failed]);
         assert_eq!(again.games()[0].name, "arena");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_cannot_end_the_server_answers_timeout_after_30_seconds() {
+        let mut rig = Rig::new().await;
+        rig.consoles.fail_next(usize::MAX);
+        let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Starting).await;
+        settle(|| !rig.calls(is_start).is_empty()).await;
+        rig.containers.fail_kills(usize::MAX);
+        let asked = Instant::now();
+        let refused = rig.servers.stop(&server_id).await.unwrap_err();
+        assert_eq!(asked.elapsed(), Duration::from_secs(30));
+        assert_eq!(refused.code, ErrorCode::Timeout);
+        assert_eq!(
+            refused.message,
+            "the server has not ended yet, the stop continues"
+        );
+        // The stop carries on.
+        rig.containers.fail_kills(0);
+        assert_eq!(rig.until(ServerState::Stopped).await.server_id, server_id);
+        rig.servers.stop(&server_id).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_of_a_ready_server_waits_30_seconds_past_the_grace() {
+        let mut rig = Rig::new().await;
+        let server_id = rig.ready("k1").await;
+        rig.containers.fail_kills(usize::MAX);
+        let asked = Instant::now();
+        let refused = rig.servers.stop(&server_id).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Timeout);
+        assert_eq!(asked.elapsed(), STOP_GRACE + Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetching_server_fails_with_agent_restarted() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Fetching, None));
+        let list = rig.reopen().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, ServerState::Failed);
+        assert_eq!(list[0].reason, Some(EndReason::AgentRestarted));
+        assert!(list[0].message.is_some());
+        assert_eq!(rig.record(STORED_ID).summary, list[0]);
+        assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_starting_server_without_its_container_fails_with_agent_restarted() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Starting, Some("c9")));
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Failed);
+        assert_eq!(list[0].reason, Some(EndReason::AgentRestarted));
+        assert_eq!(rig.record(STORED_ID).summary, list[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_starting_server_with_its_container_is_probed_again() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Starting, Some(&container)));
+        rig.consoles.fail_next(usize::MAX);
+        let opened = Instant::now();
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Starting);
+        let failed = rig.next().await;
+        assert_eq!(failed.state, ServerState::Failed);
+        assert_eq!(failed.reason, Some(EndReason::StartTimeout));
+        assert_eq!(opened.elapsed(), START_TIMEOUT);
+        assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+        assert_eq!(
+            rig.consoles.opened(),
+            [(27960, STORED_PASSWORD.to_string())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_starting_server_that_answers_after_a_restart_becomes_ready() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Starting, Some(&container)));
+        rig.reopen().await;
+        assert_eq!(rig.next().await.state, ServerState::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_server_with_its_container_is_watched_again() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&container));
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list, [record.summary]);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(rig.quiet());
+        rig.containers.exit(&container, 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, Some(139));
+        assert!(crashed.log_tail.is_some());
+        settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exited_container_of_a_ready_server_is_a_crash() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.containers.exit(&container, 1);
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Ready);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, Some(1));
+        assert!(crashed.log_tail.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_server_without_its_container_is_crashed() {
+        let mut rig = Rig::new().await;
+        rig.save(&stored(ServerState::Ready, Some("c9")));
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Crashed);
+        assert_eq!(list[0].reason, None);
+        assert_eq!(list[0].exit_code, None);
+        assert_eq!(list[0].log_tail, None);
+        assert_eq!(rig.record(STORED_ID).summary, list[0]);
+        assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_server_with_its_container_finishes_the_stop() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let mut record = stored(ServerState::Stopping, Some(&container));
+        record.stop_requested = true;
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Stopping);
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped);
+        assert_eq!(stopped.reason, Some(EndReason::Requested));
+        assert_eq!(rig.calls(is_kill), [Call::Kill(container.clone())]);
+        settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_server_without_its_container_is_stopped() {
+        let mut rig = Rig::new().await;
+        // A stop asked for while the server was ready, before its state changed.
+        let mut record = stored(ServerState::Ready, Some("c9"));
+        record.stop_requested = true;
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Stopped);
+        assert_eq!(list[0].reason, Some(EndReason::Requested));
+        assert_eq!(rig.record(STORED_ID).summary, list[0]);
+        assert!(rig.quiet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_server_with_its_container_has_the_container_removed() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.containers.exit(&container, 139);
+        let mut record = stored(ServerState::Crashed, Some(&container));
+        record.summary.exit_code = Some(139);
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list, [record.summary]);
+        assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+        assert!(rig.calls(is_kill).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_container_without_a_record_is_listed_as_unmanaged() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some("s-lost00000001"));
+        let list = rig.reopen().await;
+        assert_eq!(list, [unmanaged("s-lost00000001", &container)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_container_with_an_unreadable_record_is_listed_as_unmanaged() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let file = rig
+            .root
+            .path()
+            .join("meta")
+            .join(format!("{STORED_ID}.json"));
+        std::fs::write(file, "{ not json").unwrap();
+        let list = rig.reopen().await;
+        assert_eq!(list, [unmanaged(STORED_ID, &container)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exited_container_without_a_record_is_left_alone() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some("s-lost00000001"));
+        rig.containers.exit(&container, 0);
+        assert!(rig.reopen().await.is_empty());
+        assert!(
+            rig.calls(|c| matches!(c, Call::Kill(_) | Call::Remove(_)))
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_label_that_is_no_server_id_is_listed_under_the_container_id() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some("../../etc\n"));
+        let list = rig.reopen().await;
+        assert_eq!(list, [unmanaged(&format!("s-{container}"), &container)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_is_matched_by_its_label_when_the_record_has_no_container_id() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Ready, None));
+        let list = rig.reopen().await;
+        assert_eq!(list.len(), 1, "no unmanaged entry: {list:?}");
+        assert_eq!(list[0].state, ServerState::Ready);
+        rig.containers.exit(&container, 139);
+        assert_eq!(rig.next().await.exit_code, Some(139));
+        settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_works_on_a_server_found_after_a_restart() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        rig.reopen().await;
+        rig.consoles.script("status", Ok("map oa_dm1\n".into()));
+        let output = rig.servers.command(STORED_ID, "status").await;
+        assert_eq!(output.unwrap(), "map oa_dm1\n");
+        assert_eq!(
+            rig.consoles.opened(),
+            [(27960, STORED_PASSWORD.to_string())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_key_stays_bound_after_a_restart() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Ready, Some(&container)));
+        rig.reopen().await;
+        assert_eq!(rig.servers.spawn(request("k1")).await.unwrap(), STORED_ID);
+        let mut other = request("k1");
+        other.label = "match-8".into();
+        assert_eq!(
+            error_code(rig.servers.spawn(other).await),
+            ErrorCode::RequestKeyConflict
+        );
+        assert!(rig.calls(is_start).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmanaged_container_can_only_be_stopped() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some("s-lost00000001"));
+        rig.reopen().await;
+        let refused = rig.servers.command("s-lost00000001", "status").await;
+        assert_eq!(error_code(refused), ErrorCode::NotReady);
+        let refused = rig.servers.status("s-lost00000001").await;
+        assert_eq!(error_code(refused), ErrorCode::NotReady);
+        rig.servers.stop("s-lost00000001").await.unwrap();
+        assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+        // The container and its files stay for the box owner.
+        assert!(rig.calls(is_remove).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_an_unmanaged_server_publishes_stopped_and_drops_it() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some("s-lost00000001"));
+        rig.reopen().await;
+        rig.servers.stop("s-lost00000001").await.unwrap();
+        let stopped = rig.next().await;
+        let mut expected = unmanaged("s-lost00000001", &container);
+        expected.state = ServerState::Stopped;
+        expected.reason = Some(EndReason::Requested);
+        assert_eq!(stopped, expected);
+        assert!(rig.quiet(), "one event");
+        assert!(rig.servers.attach().0.is_empty());
+        assert_eq!(
+            error_code(rig.servers.stop("s-lost00000001").await),
+            ErrorCode::UnknownServer
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmanaged_server_counts_toward_the_limit() {
+        let mut rig = Rig::with(1, |_| true).await;
+        rig.containers.place(Some("s-lost00000001"));
+        rig.reopen().await;
+        assert_eq!(
+            error_code(rig.servers.spawn(request("k1")).await),
+            ErrorCode::ServerLimit
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docker_outage_at_start_does_not_crash_a_ready_server() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&container));
+        rig.save(&record);
+        rig.containers.fail_lists(usize::MAX);
+        rig.containers.fail_waits(3);
+        let list = rig.reopen().await;
+        assert_eq!(list, std::slice::from_ref(&record.summary));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(rig.quiet());
+        assert_eq!(rig.record(STORED_ID).summary, record.summary);
+        // Docker is back: the server is watched as before.
+        rig.containers.exit(&container, 139);
+        let crashed = rig.next().await;
+        assert_eq!(crashed.state, ServerState::Crashed);
+        assert_eq!(crashed.exit_code, Some(139));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_without_a_container_id_waits_for_docker_at_start() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        rig.save(&stored(ServerState::Starting, None));
+        rig.save(&{
+            let mut ready = stored(ServerState::Ready, None);
+            ready.summary.server_id = "s-stored000002".into();
+            ready.request_key = "k2".into();
+            ready
+        });
+        rig.containers.fail_lists(3);
+        let opened = Instant::now();
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Starting);
+        assert_eq!(list[1].state, ServerState::Ready);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(rig.quiet(), "nothing is decided while Docker cannot list");
+        // The listing works again: the starting server has its container, the ready one has none.
+        let mut seen = [rig.next().await, rig.next().await];
+        seen.sort_by(|a, b| a.server_id.cmp(&b.server_id));
+        assert!(opened.elapsed() >= Duration::from_secs(10));
+        assert_eq!(seen[0].state, ServerState::Ready);
+        assert_eq!(seen[1].state, ServerState::Crashed);
+        assert_eq!(rig.record(STORED_ID).container_id, Some(container));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unmanaged_container_that_exits_is_dropped_with_one_event() {
+        let mut rig = Rig::with(1, |_| true).await;
+        let container = rig.containers.place(Some("s-lost00000001"));
+        rig.reopen().await;
+        rig.containers.exit(&container, 2);
+        let crashed = rig.next().await;
+        let mut expected = unmanaged("s-lost00000001", &container);
+        expected.state = ServerState::Crashed;
+        expected.exit_code = Some(2);
+        assert_eq!(crashed, expected);
+        assert!(rig.quiet(), "one event");
+        assert!(rig.servers.attach().0.is_empty());
+        assert!(
+            rig.calls(|c| matches!(c, Call::Kill(_) | Call::Remove(_)))
+                .is_empty()
+        );
+        // The slot is free again.
+        rig.servers.spawn(request("k1")).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_container_of_an_ended_record_is_listed_as_unmanaged() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let mut record = stored(ServerState::Crashed, Some(&container));
+        record.summary.message = Some("the agent failed while it ran the server".into());
+        rig.save(&record);
+        let list = rig.reopen().await;
+        let derived = format!("s-{container}");
+        assert_eq!(
+            list,
+            [unmanaged(&derived, &container), record.summary.clone()]
+        );
+        assert!(rig.calls(is_remove).is_empty());
+        rig.servers.stop(&derived).await.unwrap();
+        assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+        assert!(rig.calls(is_remove).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_container_wins_over_an_exited_one_with_the_same_label() {
+        let mut rig = Rig::new().await;
+        let named = rig.containers.place(Some(STORED_ID));
+        rig.containers.exit(&named, 0);
+        let running = rig.containers.place(Some(STORED_ID));
+        let record = stored(ServerState::Ready, Some(&named));
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list, [record.summary], "no unmanaged entry");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(rig.quiet(), "the running container is watched");
+        rig.containers.exit(&running, 139);
+        assert_eq!(rig.next().await.exit_code, Some(139));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_progress_waits_for_docker_after_an_outage_at_start() {
+        let mut rig = Rig::new().await;
+        let container = rig.containers.place(Some(STORED_ID));
+        let mut record = stored(ServerState::Stopping, Some(&container));
+        record.stop_requested = true;
+        rig.save(&record);
+        rig.containers.fail_lists(usize::MAX);
+        rig.containers.fail_waits(4);
+        let list = rig.reopen().await;
+        assert_eq!(list[0].state, ServerState::Stopping);
+        // Four failed waits, 5 seconds apart: no answer from Docker for 20 seconds.
+        tokio::time::sleep(Duration::from_secs(19)).await;
+        assert!(rig.quiet(), "not stopped before Docker answers");
+        assert_eq!(rig.record(STORED_ID).summary.state, ServerState::Stopping);
+        let stopped = rig.next().await;
+        assert_eq!(stopped.state, ServerState::Stopped);
+        assert_eq!(stopped.reason, Some(EndReason::Requested));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_without_an_id_is_not_listed() {
+        let mut rig = Rig::new().await;
+        rig.containers.place_as("", Some("../x"));
+        assert!(rig.reopen().await.is_empty());
     }
 }

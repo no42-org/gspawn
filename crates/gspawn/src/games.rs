@@ -39,18 +39,18 @@ impl Games {
         let mut by_name: Vec<Arc<GameDefinition>> = Vec::new();
         for path in files {
             let file = printable(&path.file_name().unwrap_or_default().to_string_lossy());
-            // The reasons are fixed text. A definition could one day hold a secret,
-            // so a reason never repeats what the file says.
+            // A reason is fixed text, at most with a line and column. A definition could one
+            // day hold a secret, so a reason never repeats what the file says.
             let game = match std::fs::read_to_string(&path) {
                 Ok(text) => parse(&text),
-                Err(_) => Err("cannot be read as UTF-8 text"),
+                Err(_) => Err("cannot be read as UTF-8 text".into()),
             };
             match game {
                 Ok(g) if by_name.iter().any(|k| k.name == g.name) => {
                     tracing::warn!(%file, "skipping game definition: the name is already taken");
                 }
                 Ok(g) => by_name.push(Arc::new(g)),
-                Err(reason) => tracing::warn!(%file, reason, "skipping game definition"),
+                Err(reason) => tracing::warn!(%file, %reason, "skipping game definition"),
             }
         }
         by_name.sort_by(|a, b| a.name.cmp(&b.name));
@@ -136,10 +136,27 @@ struct RawPorts {
     last: u16,
 }
 
-/// Checks the text as a definition. The error is fixed text that never repeats the input.
-fn parse(text: &str) -> Result<GameDefinition, &'static str> {
-    let raw: Raw =
-        toml::from_str(text).map_err(|_| "is not valid TOML or has a wrong or unknown key")?;
+/// Checks the text as a definition. The error is fixed text, with the line and column of a
+/// TOML error, and never repeats the input.
+fn parse(text: &str) -> Result<GameDefinition, String> {
+    let raw: Raw = toml::from_str(text).map_err(|e| {
+        let reason = "is not valid TOML or has a wrong or unknown key";
+        match e.span() {
+            Some(span) => {
+                let before = &text[..span.start];
+                let line = before.matches('\n').count() + 1;
+                let column = before
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    + 1;
+                format!("{reason} at line {line}, column {column}")
+            }
+            None => reason.to_string(),
+        }
+    })?;
     let name_ok = !raw.name.is_empty()
         && raw.name.len() <= 64
         && raw
@@ -147,15 +164,15 @@ fn parse(text: &str) -> Result<GameDefinition, &'static str> {
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
     if !name_ok {
-        return Err("has an invalid name");
+        return Err("has an invalid name".into());
     }
     let console = match raw.console.as_str() {
         "openarena" => gcon::Game::OpenArena,
         "quake3" => gcon::Game::Quake3,
-        _ => return Err("has an unknown console"),
+        _ => return Err("has an unknown console".into()),
     };
     if raw.ports.first == 0 || raw.ports.first > raw.ports.last {
-        return Err("has an invalid port range");
+        return Err("has an invalid port range".into());
     }
     if raw.config_path.is_absolute()
         || raw
@@ -163,18 +180,18 @@ fn parse(text: &str) -> Result<GameDefinition, &'static str> {
             .components()
             .any(|c| c == Component::ParentDir)
     {
-        return Err("has a config_path that is absolute or leaves the server directory");
+        return Err("has a config_path that is absolute or leaves the server directory".into());
     }
     if !raw.data_dir.starts_with('/') || !raw.agent_config_mount.starts_with('/') {
-        return Err("has a data_dir or agent_config_mount that is not absolute");
+        return Err("has a data_dir or agent_config_mount that is not absolute".into());
     }
     // Only `{port}` is a placeholder in a command argument.
     let only_port = |arg: &String| !arg.replace("{port}", "").contains(['{', '}']);
     if raw.command.is_empty() || !raw.command.iter().all(only_port) {
-        return Err("has an empty command or an unknown placeholder in it");
+        return Err("has an empty command or an unknown placeholder in it".into());
     }
     if raw.password_line.matches("{password}").count() != 1 {
-        return Err("needs exactly one {password} in password_line");
+        return Err("needs exactly one {password} in password_line".into());
     }
     Ok(GameDefinition {
         name: raw.name,
@@ -315,6 +332,21 @@ command = ["/bin/arena", "--port", "{port}"]
         }
         // The unchanged base is valid, so each case above fails for its own reason.
         assert!(load(&[("g.toml", VALID)]).get("arena").is_some());
+    }
+
+    #[test]
+    fn a_toml_error_names_its_line_and_column_and_not_the_text() {
+        let text = VALID.replace("version = \"2\"", "version = = \"s3cret\"");
+        let reason = parse(&text).err().expect("a refusal");
+        assert!(reason.contains("line 3, column 11"), "{reason}");
+        assert!(!reason.contains("s3cret"), "{reason}");
+        let unknown = format!("{VALID}surprise = \"s3cret\"\n");
+        let reason = parse(&unknown).err().expect("a refusal");
+        assert!(reason.contains("line 15, column 1"), "{reason}");
+        assert!(
+            !reason.contains("s3cret") && !reason.contains("surprise"),
+            "{reason}"
+        );
     }
 
     #[test]

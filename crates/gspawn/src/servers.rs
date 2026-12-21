@@ -426,9 +426,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let _ = self.commit(&record);
     }
 
+    /// Logs and sends one `server_state` event. The message of an end is printable already.
     fn publish(&self, summary: &ServerSummary) {
         tracing::info!(server_id = %summary.server_id, state = ?summary.state,
-            reason = ?summary.reason, "server state");
+            reason = ?summary.reason, message = summary.message.as_deref(), "server state");
         // No receiver is not an error: nobody is attached.
         let _ = self.events.send(Event::ServerState {
             server: summary.clone(),
@@ -1890,6 +1891,55 @@ mod tests {
         assert_eq!(failed.exit_code, Some(137));
         assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
         settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+    }
+
+    /// Everything the unit tests log, kept in memory.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        /// The logs of every test in this binary from the first call on.
+        /// A global subscriber, because tracing caches per call site whether anyone listens,
+        /// and a subscriber for one thread races with the tests on other threads.
+        fn global() -> &'static Logs {
+            static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+            LOGS.get_or_init(|| {
+                let logs = Logs::default();
+                let writer = logs.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber).unwrap();
+                logs
+            })
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_says_why_a_server_failed() {
+        let logs = Logs::global();
+        let mut rig = Rig::new().await;
+        rig.containers
+            .fail_start(Some("the disk under the log test is full"));
+        rig.servers.spawn(request("k1")).await.unwrap();
+        rig.until(ServerState::Failed).await;
+        assert!(logs.text().contains("the disk under the log test is full"));
     }
 
     #[tokio::test(start_paused = true)]

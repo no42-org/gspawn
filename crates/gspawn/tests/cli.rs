@@ -368,6 +368,61 @@ fn run_refuses_a_retention_time_that_is_no_number() {
     assert!(stderr.contains("soon"), "{stderr}");
 }
 
+/// A valid config file in `dir` for a broker that is not there.
+fn valid_config(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("agent.toml");
+    let config = AgentConfig {
+        broker: gspawn::config::BrokerUrl::parse("http://127.0.0.1:1", true).unwrap(),
+        agent_id: "agent-1".into(),
+        credential: "secret".into(),
+        ca_cert: None,
+        insecure: true,
+        max_servers: None,
+    };
+    AgentConfig::reserve(&path)
+        .unwrap()
+        .commit(&config)
+        .unwrap();
+    path
+}
+
+#[test]
+fn run_refuses_a_prefix_without_a_registry_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    for prefix in ["mcl2k", "Code.no42.org/mcl2k/"] {
+        let out = gspawn()
+            .args(["run", "--config"])
+            .arg(&config)
+            .args(["--registry", prefix])
+            .assert()
+            .code(2);
+        let stderr = stderr(&out);
+        assert!(stderr.contains("invalid --registry"), "{prefix}: {stderr}");
+    }
+}
+
+#[test]
+fn run_no_longer_takes_a_games_dir() {
+    let out = gspawn()
+        .args(["run", "--games-dir", "/tmp/x"])
+        .assert()
+        .code(2);
+    let stderr = stderr(&out);
+    assert!(
+        stderr.contains("unexpected argument '--games-dir'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn run_help_names_the_registry_flag() {
+    let out = gspawn().args(["run", "--help"]).assert().success();
+    let stdout = stdout(&out);
+    assert!(stdout.contains("--registry <REGISTRY>"), "{stdout}");
+    assert!(stdout.contains("Repeat the flag for more"), "{stdout}");
+}
+
 #[test]
 fn run_help_names_the_retention_time() {
     let out = gspawn().args(["run", "--help"]).assert().success();

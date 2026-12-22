@@ -13,9 +13,9 @@ use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
-use crate::games::{GameDefinition, Games, SettingRefusal};
+use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
-use crate::store::{Record, Store};
+use crate::store::{Packaged, Record, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
     EndReason, ErrorCode, Event, ProtocolError, ServerState, ServerStatus, ServerSummary, Spawn,
@@ -83,27 +83,30 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// it has been ended for `keep_ended` while this agent ran and its container is removed.
     /// A server that ended while the agent was away is saved as ended. A running container
     /// with this agent's label is listed as `unmanaged` when no readable record of a live
-    /// server claims it. A live server whose game definition
-    /// is missing and whose container may run is listed as `unmanaged` under its own ID, and
-    /// its record is left as it is. Publishes no events: the first `attach` carries the result.
+    /// server claims it. A live server whose record holds no definition this agent can read,
+    /// and whose container may run, is listed as `unmanaged` under its own ID, and its record
+    /// is left as it is. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
     /// evidence. Its task asks Docker again until it gets an answer.
     /// A server that carries on is saved with the current address.
+    /// A server found again is handled by the definition its record holds, so it needs
+    /// neither the image nor Docker's answer about it.
+    /// A spawn may name a package below one of `registries`.
     pub async fn open(
         options: ServersOptions,
-        games: Games,
+        registries: Registries,
         store: Store,
         containers: C,
         consoles: K,
     ) -> Servers<C, K> {
         let port_free = udp_port_free;
-        Self::with_port_check(options, games, store, containers, consoles, port_free).await
+        Self::with_port_check(options, registries, store, containers, consoles, port_free).await
     }
 
     /// `open`, with `port_free` in place of the UDP bind that tells whether a port is free on the box.
     pub(crate) async fn with_port_check(
         options: ServersOptions,
-        games: Games,
+        registries: Registries,
         store: Store,
         containers: C,
         consoles: K,
@@ -122,7 +125,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         };
         let shared = Arc::new(Shared {
             options,
-            games,
+            registries,
             store,
             containers,
             consoles,
@@ -139,7 +142,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 tracing::error!(%server_id, error = %e.kind(), "cannot save the server record");
             }
         };
-        for plan in reconcile::plan(records, listing.as_deref(), &shared.games) {
+        for plan in reconcile::plan(records, listing.as_deref()) {
             let (record, console, stop) = match plan {
                 Plan::Ended {
                     mut record,
@@ -161,7 +164,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 Plan::Live {
                     mut record,
                     found,
-                    game,
+                    definition,
                     port,
                 } => {
                     // `--advertise-addr` may have changed. That is no state change, so no event.
@@ -170,19 +173,23 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         record.summary.address = address;
                         save(&record);
                     }
-                    let console = shared.consoles.open(game.console, port, &record.password);
+                    let console = shared
+                        .consoles
+                        .open(definition.console, port, &record.password);
                     let console = Arc::new(console);
                     let (stop, stop_asked) = watch::channel(false);
                     let life = Life {
                         shared: Arc::clone(&shared),
                         record: record.clone(),
-                        game,
                         config: String::new(),
-                        command: Vec::new(),
-                        console: Arc::clone(&console),
+                        settings: BTreeMap::new(),
                         stop: stop_asked,
                     };
-                    lives.push((life, found));
+                    let game = Game {
+                        definition: *definition,
+                        console: Arc::clone(&console),
+                    };
+                    lives.push((life, found, game));
                     (record, Some(console), stop)
                 }
                 Plan::Unmanaged {
@@ -212,8 +219,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 tracing::warn!(%server_id, error = %e, "cannot remove the container");
             }
         }
-        for (life, found) in lives {
-            life.launch(|life| life.resume(found));
+        for (life, found, game) in lives {
+            life.launch(|life| life.resume(found, game));
         }
         for (server_id, container, stop, kept) in unmanaged {
             let shared = Arc::clone(&shared);
@@ -227,7 +234,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         Servers { shared }
     }
 
-    /// Starts a server and returns its ID at once. Progress arrives as events.
+    /// Starts a server and returns its ID at once, in `fetching` and without a port.
+    /// Progress arrives as events. The package, its settings and the port are checked in
+    /// `fetching`, and a failed check ends the server as `failed`.
     /// The same request key with the same parameters returns the server it already made.
     pub async fn spawn(&self, spawn: Spawn) -> Result<String, ProtocolError> {
         let shared = &self.shared;
@@ -251,32 +260,12 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     "the request key is bound to a server with other parameters",
                 ));
             }
-            let game = shared
-                .games
-                .get(&spawn.game)
-                .ok_or_else(|| error(ErrorCode::UnknownGame, "no such game on this agent"))?;
-            let live: Vec<&Entry<_>> = table
-                .values()
-                .filter(|e| !ended(&e.record.summary.state))
-                .collect();
+            let live = table.values().filter(|e| !ended(&e.record.summary.state));
             let max_servers = shared.options.max_servers;
-            if live.len() >= max_servers as usize {
+            if live.count() >= max_servers as usize {
                 let message = format!("the agent runs its limit of {max_servers} servers");
                 return Err(error(ErrorCode::ServerLimit, message));
             }
-            let held = |port: u16| live.iter().any(|e| e.record.summary.port == Some(port));
-            let port = game
-                .ports
-                .clone()
-                .find(|&port| !held(port) && (shared.port_free)(port))
-                .ok_or_else(|| {
-                    let (first, last) = (game.ports.start(), game.ports.end());
-                    let message = format!("every port from {first} to {last} is taken");
-                    error(ErrorCode::NoFreePort, message)
-                })?;
-            let command = game
-                .command(port, &spawn.settings)
-                .map_err(setting_refused)?;
             let server_id = loop {
                 let id = new_server_id();
                 if !table.contains_key(&id) {
@@ -290,7 +279,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     game: spawn.game,
                     state: ServerState::Fetching,
                     address: Some(shared.options.address.clone()),
-                    port: Some(port),
+                    port: None,
                     reason: None,
                     message: None,
                     exit_code: None,
@@ -303,18 +292,18 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 password: Alphanumeric.sample_string(&mut rand::rng(), 24),
                 container_id: None,
                 stop_requested: false,
+                package: None,
             };
             shared.store.save(&record).map_err(|e| {
                 let message = format!("cannot save the server record: {}", e.kind());
                 error(ErrorCode::Internal, message)
             })?;
-            let console = Arc::new(shared.consoles.open(game.console, port, &record.password));
             let (stop, stop_asked) = watch::channel(false);
             table.insert(
                 server_id,
                 Entry {
                     record: record.clone(),
-                    console: Some(Arc::clone(&console)),
+                    console: None,
                     stop,
                     retention: None,
                 },
@@ -323,10 +312,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             Life {
                 shared: Arc::clone(shared),
                 record,
-                game,
                 config: spawn.config,
-                command,
-                console,
+                settings: spawn.settings,
                 stop: stop_asked,
             }
         };
@@ -385,16 +372,33 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         (servers, self.shared.events.subscribe())
     }
 
-    /// Name of each installed game, sorted by name.
-    pub fn games(&self) -> Vec<String> {
-        self.shared.games.names()
+    /// The name of each package on the box below a trusted prefix whose definition is valid,
+    /// as a spawn names it, sorted and without repeats. Asks Docker each time.
+    /// Empty when Docker does not answer, which is logged.
+    pub async fn packages(&self) -> Vec<String> {
+        let shared = &self.shared;
+        let images = match shared.containers.packaged().await {
+            Ok(images) => images,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot list the packages on the box");
+                return Vec::new();
+            }
+        };
+        let mut names: Vec<String> = (images.iter())
+            .filter(|(_, definition)| Definition::parse(definition).is_ok())
+            .filter_map(|(image, _)| shared.registries.package_of(image))
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 
 /// What the servers' tasks and the public methods share.
 struct Shared<C: Containers, K: Consoles> {
     options: ServersOptions,
-    games: Games,
+    registries: Registries,
     store: Store,
     containers: C,
     consoles: K,
@@ -407,9 +411,10 @@ struct Shared<C: Containers, K: Consoles> {
 
 /// One server as the table shows it.
 struct Entry<T> {
-    /// The record as last committed. The server's task owns the working copy.
+    /// The record as last committed, with the port a server in `fetching` has claimed.
+    /// The server's task owns the working copy.
     record: Record,
-    /// The console of a server the agent started.
+    /// The console of a managed server once it has a port.
     console: Option<Arc<T>>,
     /// Sending true asks the server's task to stop.
     stop: watch::Sender<bool>,
@@ -448,6 +453,35 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             }
         }
         saved
+    }
+
+    /// Takes a port of the definition's range for the server of `record`, and opens the
+    /// server's console on it. The first port that no live server holds and that is free on
+    /// the box wins. Port and console go into the server's table entry in the same step,
+    /// under the lock, so no other server can take the port. Nothing is saved or published:
+    /// the caller commits the port with the change to `starting`.
+    /// `None` when every port of the range is taken.
+    fn claim_port(
+        &self,
+        record: &Record,
+        definition: &Definition,
+    ) -> Option<(u16, Arc<K::Console>)> {
+        let mut table = self.lock();
+        let held = |port: u16| {
+            (table.values())
+                .any(|e| !ended(&e.record.summary.state) && e.record.summary.port == Some(port))
+        };
+        let port =
+            (definition.ports.clone()).find(|&port| !held(port) && (self.port_free)(port))?;
+        let console = self
+            .consoles
+            .open(definition.console, port, &record.password);
+        let console = Arc::new(console);
+        if let Some(entry) = table.get_mut(&record.summary.server_id) {
+            entry.record.summary.port = Some(port);
+            entry.console = Some(Arc::clone(&console));
+        }
+        Some((port, console))
     }
 
     /// Makes the agent forget the console password of a server that has ended: empties it in
@@ -508,8 +542,9 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// publishes how it ended and drops the server. A stop kills the container and ends in
     /// `stopped`. An exit of its own ends in `crashed`, with the exit code and no log tail.
     /// Leaves the container and its files alone. Dropping `stop` at the end tells every
-    /// waiting `stop`. A server whose game is missing has a `kept` record. It is not
-    /// dropped: it ends as the server that record describes, and stays listed as ended.
+    /// waiting `stop`. A server whose definition the agent cannot read has a `kept` record.
+    /// It is not dropped: it ends as the server that record describes, and stays listed as
+    /// ended.
     async fn watch_unmanaged(
         &self,
         server_id: &str,
@@ -550,16 +585,19 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 struct Life<C: Containers, K: Consoles> {
     shared: Arc<Shared<C, K>>,
     record: Record,
-    game: Arc<GameDefinition>,
     /// The broker's config text. Written into the server directory when the server starts.
+    /// Empty for a server found again after a restart, which is never started a second time.
     config: String,
-    /// The container's argument list, with the port and the spawn's settings in place.
-    /// Taken by `prepare`. Empty for a server found again after a restart, which is
-    /// never started a second time.
-    command: Vec<String>,
-    console: Arc<K::Console>,
+    /// The spawn's settings. Empty for a server found again after a restart.
+    settings: BTreeMap<String, String>,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
     stop: watch::Receiver<bool>,
+}
+
+/// What a server with a port runs: its package's definition and its console.
+struct Game<T> {
+    definition: Definition,
+    console: Arc<T>,
 }
 
 /// How a server ended.
@@ -663,7 +701,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// Carries on with a server the agent found at start, from `found` to its end.
     /// `None`: Docker could not list containers and the record names none. Then the task
     /// lists again every `WAIT_RETRY` until Docker answers, and decides from that answer.
-    async fn resume(mut self, found: Option<Found>) {
+    async fn resume(mut self, found: Option<Found>, game: Game<K::Console>) {
         let found = match found {
             Some(found) => Ok(found),
             None => {
@@ -674,7 +712,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 reconcile::carry_on(&self.record, container.as_deref())
             }
         };
-        let (shared, game) = (Arc::clone(&self.shared), Arc::clone(&self.game));
+        let shared = Arc::clone(&self.shared);
         let end = match found {
             Err(end) => end,
             Ok(Found::Starting(container)) => self.watch(&game, &container, true).await,
@@ -714,35 +752,68 @@ impl<C: Containers, K: Consoles> Life<C, K> {
 
     /// Runs a new server from `fetching` to its end.
     async fn run(mut self) {
-        let game = Arc::clone(&self.game);
-        let end = self.start(&game).await;
+        let end = self.start().await;
         self.end(end).await;
     }
 
-    /// Pulls the image, starts the container and watches it until the server ends.
-    async fn start(&mut self, game: &GameDefinition) -> End {
+    /// Finds the package and reads its definition, pulling the image when the box lacks it.
+    /// Checks the settings, takes a port, starts the container and watches it until the
+    /// server ends.
+    async fn start(&mut self) -> End {
         let shared = Arc::clone(&self.shared);
-        let pulled = tokio::select! {
+        let package = &self.record.summary.game;
+        let resolved = tokio::select! {
             biased;
             () = asked_to_stop(&mut self.stop) => None,
-            pulled = shared.containers.ensure_image(&game.image) => Some(pulled),
+            resolved = packages::resolve(&shared.containers, &shared.registries, package) => {
+                Some(resolved)
+            }
         };
-        match pulled {
-            Some(Ok(())) => {}
-            Some(Err(e)) => return End::failed(EndReason::ImagePullFailed, e.to_string(), None),
+        let package = match resolved {
+            Some(Ok(package)) => package,
+            Some(Err(ResolveError::NotFound(message))) => {
+                return End::failed(EndReason::ImagePullFailed, message, None);
+            }
+            Some(Err(ResolveError::NoDefinition(message))) => {
+                return End::failed(EndReason::NoDefinition, message, None);
+            }
             // No container exists yet, so dropping the pull is the whole stop.
             None => return self.stopped_before_start(),
-        }
+        };
         // A stop may have arrived while the pull finished, and the start below is not
         // raced against one.
         if *self.stop.borrow() {
             return self.stopped_before_start();
         }
+        let definition = package.definition;
+        // `command` refuses the same settings on every port. They are checked before a port
+        // is taken, so a spawn the package never takes is not told that its ports are taken.
+        if let Err(refusal) = definition.command(*definition.ports.start(), &self.settings) {
+            return End::failed(EndReason::SettingNotAllowed, setting_refused(refusal), None);
+        }
+        let Some((port, console)) = shared.claim_port(&self.record, &definition) else {
+            let (first, last) = (definition.ports.start(), definition.ports.end());
+            let message = format!("every port from {first} to {last} is taken");
+            return End::failed(EndReason::NoFreePort, message, None);
+        };
+        let command =
+            (definition.command(port, &self.settings)).expect("the settings were checked");
+        let image = package.image_id.clone();
+        self.record.summary.port = Some(port);
+        self.record.package = Some(Packaged {
+            image: package.image,
+            image_id: package.image_id,
+            definition: package.definition_text,
+        });
         self.record.summary.state = ServerState::Starting;
         if let Err(e) = self.shared.commit(&self.record) {
             return End::failed(EndReason::StartFailed, unsaved(&e), None);
         }
-        let spec = match self.prepare(game) {
+        let game = Game {
+            definition,
+            console,
+        };
+        let spec = match self.prepare(&game.definition, image, command) {
             Ok(spec) => spec,
             Err(message) => return End::failed(EndReason::StartFailed, message, None),
         };
@@ -760,7 +831,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             let mut exit = pin!(exit_code(&shared.containers, &container, &server_id));
             return self.fail_unsaved(&container, &mut exit, &e).await;
         }
-        self.watch(game, &container, true).await
+        self.watch(&game, &container, true).await
     }
 
     /// The end of a server that was asked to stop before it had a container.
@@ -770,26 +841,35 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     }
 
     /// Writes the server directory, the broker's config and the agent's secret file,
-    /// and describes the container.
+    /// and describes the container, which runs `command` from the image with the ID `image`.
     /// The error is a message for the broker.
-    fn prepare(&mut self, game: &GameDefinition) -> Result<ContainerSpec, String> {
+    fn prepare(
+        &mut self,
+        definition: &Definition,
+        image: String,
+        command: Vec<String>,
+    ) -> Result<ContainerSpec, String> {
         let server_id = &self.record.summary.server_id;
-        let (user, owner) = run_as(game.user);
+        let (user, owner) = run_as(definition.user);
         let store = &self.shared.store;
         let dir = store
             .server_dir(server_id, owner)
             .map_err(|e| format!("cannot create the server directory: {}", e.kind()))?;
         // The config text is a secret, so it is dropped once it is written.
         let config = std::mem::take(&mut self.config);
-        write_config(&dir, &game.config_path, &config, owner)
+        write_config(&dir, &definition.config_path, &config, owner)
             .map_err(|e| format!("cannot write the server config: {}", e.kind()))?;
         let secret = store
-            .write_secret(server_id, &game.agent_config(&self.record.password), owner)
+            .write_secret(
+                server_id,
+                &definition.agent_config(&self.record.password),
+                owner,
+            )
             .map_err(|e| format!("cannot write the console password file: {}", e.kind()))?;
         Ok(ContainerSpec {
             name: container_name(server_id),
-            image: game.image.clone(),
-            command: std::mem::take(&mut self.command),
+            image,
+            command,
             user,
             labels: vec![
                 (LABEL_AGENT.into(), self.shared.options.agent_id.clone()),
@@ -798,12 +878,12 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             mounts: vec![
                 Mount {
                     host: dir,
-                    container: game.data_dir.clone(),
+                    container: definition.data_dir.clone(),
                     read_only: false,
                 },
                 Mount {
                     host: secret,
-                    container: game.agent_config_mount.clone(),
+                    container: definition.agent_config_mount.clone(),
                     read_only: true,
                 },
             ],
@@ -812,7 +892,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
 
     /// Watches a server whose container runs until the server ends.
     /// With `probing`, the server is `starting` and has `START_TIMEOUT` to answer its console.
-    async fn watch(&mut self, game: &GameDefinition, container: &str, probing: bool) -> End {
+    async fn watch(&mut self, game: &Game<K::Console>, container: &str, probing: bool) -> End {
         let shared = Arc::clone(&self.shared);
         let server_id = self.record.summary.server_id.clone();
         // One wait for the whole life of the container, so no exit falls between two states.
@@ -824,7 +904,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 biased;
                 code = &mut exit => Probe::Exited(code),
                 () = asked_to_stop(&mut self.stop) => Probe::Stop,
-                () = probe(&*self.console, &game.ready_command) => Probe::Ready,
+                () = probe(&*game.console, &game.definition.ready_command) => Probe::Ready,
                 () = sleep_until(deadline) => Probe::TimedOut,
             };
             match probe {
@@ -863,7 +943,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// `STOP_GRACE` to exit. Then, or at once for a starting server, the container is killed.
     async fn stop_container(
         &mut self,
-        game: &GameDefinition,
+        game: &Game<K::Console>,
         container: &str,
         exit: &mut (impl Future<Output = Option<i64>> + Unpin),
         ready: bool,
@@ -875,7 +955,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         if ready {
             let quit = async {
                 // Whatever the console answers, the exit tells whether the server quit.
-                let _ = self.console.command(&game.quit_command).await;
+                let _ = game.console.command(&game.definition.quit_command).await;
                 pending::<()>().await;
             };
             let quit_in_time = tokio::select! {
@@ -1062,8 +1142,8 @@ fn new_server_id() -> String {
     id
 }
 
-/// SHA-256 of label, game, config, and each setting's name and value, as hex. Each part is prefixed with its length, so two different requests
-/// never hash the same bytes.
+/// SHA-256 of label, game, config, and each setting's name and value, as hex.
+/// Each part is prefixed with its length, so two different requests never hash the same bytes.
 fn request_digest(spawn: &Spawn) -> String {
     let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
     let mut add = |part: &str| {
@@ -1106,15 +1186,14 @@ fn unsaved(e: &io::Error) -> String {
     format!("cannot save the server record: {}", e.kind())
 }
 
-/// The refusal of a spawn whose settings the game does not take.
-fn setting_refused(refusal: SettingRefusal) -> ProtocolError {
-    let message = match refusal {
+/// The message of a server whose settings its package does not take.
+fn setting_refused(refusal: SettingRefusal) -> String {
+    match refusal {
         SettingRefusal::Unknown(name) => format!("the game has no setting {name}"),
         SettingRefusal::BadValue(name) => {
             format!("the game does not admit that value for the setting {name}")
         }
-    };
-    error(ErrorCode::SettingNotAllowed, message)
+    }
 }
 
 fn unknown_server() -> ProtocolError {

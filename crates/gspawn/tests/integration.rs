@@ -125,7 +125,7 @@ fn spawn_call(key: &str, config: &str) -> Call {
     Call::Spawn(Spawn {
         request_key: key.into(),
         label: "integration".into(),
-        game: "openarena".into(),
+        game: "gspawn-openarena:1".into(),
         config: config.into(),
         settings: BTreeMap::new(),
     })
@@ -454,8 +454,14 @@ async fn a_spawn_sets_a_startup_setting() {
         unreachable!();
     };
     refused.settings.insert("dedicated".into(), "3".into());
+    let ReplyBody::Spawn { server_id: refused } =
+        result(request(&broker, &agent, Call::Spawn(refused)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    let failed = wait_for_state(&mut events, &refused, ServerState::Failed, EVENT_WITHIN).await;
     assert_eq!(
-        error_code(request(&broker, &agent, Call::Spawn(refused)).await),
-        ErrorCode::SettingNotAllowed
+        failed.reason,
+        Some(gspawn_protocol::EndReason::SettingNotAllowed)
     );
 }

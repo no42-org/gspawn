@@ -16,9 +16,9 @@ use gspawn::agent::Agent;
 use gspawn::config::AgentConfig;
 use gspawn::console::Rcon;
 use gspawn::containers::{ContainerError, ContainerSpec, Containers, Image, Labelled};
-use gspawn::games::Games;
 use gspawn::host::HostFacts;
 use gspawn::link;
+use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
@@ -44,11 +44,6 @@ pub async fn start_broker() -> DevBroker {
     .unwrap()
 }
 
-/// The directory with the game definitions of this repository.
-pub fn games_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games")
-}
-
 /// The environment of an agent process that must not reach a Docker daemon,
 /// even when the host runs one.
 pub const NO_DOCKER: [(&str, &str); 1] = [("DOCKER_HOST", "unix:///nonexistent.sock")];
@@ -58,9 +53,6 @@ pub const NO_DOCKER: [(&str, &str); 1] = [("DOCKER_HOST", "unix:///nonexistent.s
 pub struct NoDocker;
 
 impl Containers for NoDocker {
-    async fn ensure_image(&self, _image: &str) -> Result<(), ContainerError> {
-        Err(ContainerError::Failed("no Docker in this test".into()))
-    }
     async fn image(&self, _name: &str) -> Result<Option<Image>, ContainerError> {
         Err(ContainerError::Failed("no Docker in this test".into()))
     }
@@ -94,8 +86,8 @@ impl Containers for NoDocker {
     }
 }
 
-/// An in-process agent for `config`, with no games, no Docker and its state in the
-/// returned directory.
+/// An in-process agent for `config`, with no trusted registry, no Docker and its state in
+/// the returned directory.
 pub async fn agent(config: &AgentConfig) -> (Agent<NoDocker, Rcon>, TempDir) {
     let state = tempfile::tempdir().unwrap();
     let options = ServersOptions {
@@ -106,7 +98,7 @@ pub async fn agent(config: &AgentConfig) -> (Agent<NoDocker, Rcon>, TempDir) {
     };
     let servers = Servers::open(
         options,
-        Games::load(&state.path().join("no-games")),
+        Registries::new(Vec::new()).unwrap(),
         Store::open(state.path()).unwrap(),
         NoDocker,
         Rcon,
@@ -183,7 +175,8 @@ async fn recv(events: &mut Receiver<BrokerEvent>) -> BrokerEvent {
     }
 }
 
-/// An enrolled `gspawn run` process with its own config, state and games directory.
+/// An enrolled `gspawn run` process with its own config and state, trusting
+/// `ghcr.io/no42-org`.
 /// Killed when dropped.
 pub struct AgentProcess {
     /// Holds the config file and the state directory.
@@ -201,7 +194,7 @@ impl AgentProcess {
     /// Enrolls with `broker` and starts `gspawn run` with `GSPAWN_LOG=<log>`.
     /// Returns once the agent is connected and answers requests.
     /// The state directory is below `GSPAWN_TEST_STATE_ROOT` when that is set,
-    /// else in a temporary directory. The games are those of this repository.
+    /// else in a temporary directory.
     pub async fn start(broker: &DevBroker, log: &str) -> AgentProcess {
         AgentProcess::start_with_env(broker, log, &[]).await
     }
@@ -269,8 +262,7 @@ impl AgentProcess {
             .arg(self.dir.path().join("agent.toml"))
             .arg("--state-dir")
             .arg(&self.state_dir)
-            .arg("--games-dir")
-            .arg(games_dir())
+            .args(["--registry", "ghcr.io/no42-org"])
             .env("GSPAWN_LOG", &self.log)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stderr(Stdio::piped())

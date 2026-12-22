@@ -68,7 +68,7 @@ pub struct Spawn {
     pub request_key: String,
     /// Free text, such as a match ID. The agent stores and returns it.
     pub label: String,
-    /// The package to run, as `repository:tag`. A plain game name is also accepted for now.
+    /// The package to run, as `repository:tag`.
     pub game: String,
     /// The text of the server config file.
     pub config: String,
@@ -171,8 +171,8 @@ impl Call {
                     "label must be at most 200 characters without control characters",
                 ),
                 (
-                    is_plain_game_name(&spawn.game) || is_package_name(&spawn.game),
-                    "game must be a package name, or 1 to 64 characters from a-z, 0-9, - and _",
+                    is_package_name(&spawn.game),
+                    "game must be a package name, as repository:tag",
                 ),
                 (
                     spawn.config.len() <= 65536 && !spawn.config.contains('\0'),
@@ -231,14 +231,6 @@ fn shown_type(kind: &str) -> String {
 }
 
 /// 1 to `max` bytes, each a printable ASCII character other than space.
-/// The 0.3 form of a game name. Task 4 removes it.
-fn is_plain_game_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
 fn visible_ascii(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -294,7 +286,7 @@ mod tests {
     /// A valid spawn with `id` 9 and `members` set on top of it.
     fn spawn_with(members: Value) -> Value {
         let mut frame = json!({"type": "spawn", "id": 9, "request_key": "match-7",
-                               "label": "Final", "game": "openarena", "config": "map oa_dm1\n"});
+                               "label": "Final", "game": "openarena:1", "config": "map oa_dm1\n"});
         for (name, value) in members.as_object().unwrap() {
             frame[name] = value.clone();
         }
@@ -337,14 +329,14 @@ mod tests {
         let call = Call::Spawn(Spawn {
             request_key: "match-7".into(),
             label: "Final".into(),
-            game: "openarena".into(),
+            game: "openarena:1".into(),
             config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
             settings: BTreeMap::new(),
         });
         assert_wire(
             request(1, call),
             json!({"type": "spawn", "id": 1, "request_key": "match-7", "label": "Final",
-                   "game": "openarena", "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"}),
+                   "game": "openarena:1", "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"}),
         );
     }
 
@@ -541,6 +533,8 @@ mod tests {
             spawn_with(json!({"game": "OpenArena"})),
             spawn_with(json!({"game": "open.arena"})),
             spawn_with(json!({"game": "mcl2k/arena:1"})),
+            spawn_with(json!({"game": "openarena"})),
+            spawn_with(json!({"game": format!("{}:1", "g".repeat(65))})),
             spawn_with(json!({"config": "c".repeat(65537)})),
             spawn_with(json!({"config": "map oa_dm1\u{0}"})),
             json!({"type": "stop", "id": 9, "server_id": ""}),
@@ -558,11 +552,10 @@ mod tests {
         let accepted = [
             spawn_with(
                 json!({"request_key": "k".repeat(128), "label": "é".repeat(200),
-                              "game": format!("{}-_09", "g".repeat(60)),
+                              "game": format!("{}-_09:{}", "g".repeat(60), "t".repeat(64)),
                               "config": "c".repeat(65536)}),
             ),
             spawn_with(json!({"label": "", "config": ""})),
-            spawn_with(json!({"game": "openarena"})),
             spawn_with(json!({"game": "arena:1"})),
             json!({"type": "stop", "id": 9, "server_id": "s".repeat(64)}),
             json!({"type": "command", "id": 9, "server_id": "s-1", "command": "c".repeat(1024)}),
@@ -571,6 +564,21 @@ mod tests {
             let result = BrokerMessage::parse(&frame.to_string());
             assert!(result.is_ok(), "{result:?}");
         }
+    }
+
+    #[test]
+    fn a_plain_game_name_is_refused() {
+        let reply = answer(&spawn_with(json!({"game": "openarena"})));
+        let Outcome::Error(error) = reply.outcome else {
+            panic!("expected an error");
+        };
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(
+            error.message,
+            "bad spawn request: game must be a package name, as repository:tag"
+        );
+        let frame = spawn_with(json!({"game": "arena:1"}));
+        assert!(BrokerMessage::parse(&frame.to_string()).is_ok());
     }
 
     #[test]

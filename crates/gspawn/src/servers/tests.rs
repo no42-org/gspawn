@@ -7,7 +7,7 @@ use super::fakes::{Call, FakeConsoles, FakeContainers, GAME};
 use super::retention::SWEEP_EVERY;
 use super::*;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
-use crate::store::Record;
+use crate::store::{Packaged, Record};
 use gspawn_protocol::{EndReason, ErrorCode, Player, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +18,9 @@ const KEEP: Duration = Duration::from_secs(4 * 60 * 60);
 /// Long enough after an end for the sweep to have dropped the server.
 const PAST_KEEP: Duration = Duration::from_secs(4 * 60 * 60 + 2 * 60);
 const CONFIG: &str = "seta sv_hostname \"Final\"\n";
+/// The image of the package `arena:1` below the trusted prefix `registry.test/games`.
+const IMAGE: &str = "registry.test/games/arena:1";
+const IMAGE_ID: &str = "sha256:arena1";
 
 type TestServers = Servers<FakeContainers, FakeConsoles>;
 
@@ -39,10 +42,8 @@ impl Rig {
 
     async fn with(max_servers: u32, port_free: fn(u16) -> bool) -> Rig {
         let root = tempfile::tempdir().unwrap();
-        let games_dir = root.path().join("games");
-        std::fs::create_dir(&games_dir).unwrap();
-        std::fs::write(games_dir.join("arena.toml"), GAME).unwrap();
         let containers = FakeContainers::new();
+        containers.add_image(IMAGE, IMAGE_ID, Some(GAME));
         let consoles = FakeConsoles::new();
         let fakes = (&containers, &consoles);
         let servers = open(root.path(), max_servers, port_free, fakes).await;
@@ -123,6 +124,12 @@ impl Rig {
     fn quiet(&mut self) -> bool {
         matches!(self.events.try_recv(), Err(TryRecvError::Empty))
     }
+
+    /// Takes the package's image off the box and offers it for a pull, so a spawn pulls it.
+    fn pull_needed(&self) {
+        self.containers.remove_image(IMAGE);
+        self.containers.offer(IMAGE, IMAGE_ID, Some(GAME));
+    }
 }
 
 async fn open(
@@ -139,7 +146,7 @@ async fn open(
     };
     Servers::with_port_check(
         options,
-        Games::load(&root.join("games")),
+        Registries::new(vec!["registry.test/games".into()]).unwrap(),
         Store::open(root).unwrap(),
         containers.clone(),
         consoles.clone(),
@@ -157,7 +164,7 @@ fn stored(state: ServerState, container_id: Option<&str>) -> Record {
         summary: ServerSummary {
             server_id: STORED_ID.into(),
             label: "match-7".into(),
-            game: "arena".into(),
+            game: "arena:1".into(),
             state,
             address: Some("192.0.2.10".into()),
             port: Some(27960),
@@ -172,7 +179,25 @@ fn stored(state: ServerState, container_id: Option<&str>) -> Record {
         password: STORED_PASSWORD.into(),
         container_id: container_id.map(Into::into),
         stop_requested: false,
+        package: Some(packaged()),
     }
+}
+
+/// What the record of a server keeps of the package `arena:1` once the server has left `fetching`.
+fn packaged() -> Packaged {
+    Packaged {
+        image: IMAGE.into(),
+        image_id: IMAGE_ID.into(),
+        definition: GAME.into(),
+    }
+}
+
+/// `record` with a definition this agent cannot parse, as after an upgrade that changed the contract.
+fn unreadable(mut record: Record) -> Record {
+    if let Some(package) = &mut record.package {
+        package.definition = "nonsense".into();
+    }
+    record
 }
 
 /// What the agent lists for a running container it has no record for.
@@ -196,7 +221,7 @@ fn request(key: &str) -> Spawn {
     Spawn {
         request_key: key.into(),
         label: "match-7".into(),
-        game: "arena".into(),
+        game: "arena:1".into(),
         config: CONFIG.into(),
         settings: BTreeMap::new(),
     }
@@ -229,6 +254,10 @@ fn is_remove(call: &Call) -> bool {
     matches!(call, Call::Remove(_))
 }
 
+fn is_pull(call: &Call) -> bool {
+    matches!(call, Call::Pull(_))
+}
+
 fn ended(state: &ServerState) -> bool {
     matches!(
         state,
@@ -249,18 +278,142 @@ async fn a_spawn_walks_from_fetching_to_ready() {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     );
-    for state in [
-        ServerState::Fetching,
-        ServerState::Starting,
-        ServerState::Ready,
+    for (state, port) in [
+        (ServerState::Fetching, None),
+        (ServerState::Starting, Some(27960)),
+        (ServerState::Ready, Some(27960)),
     ] {
         let summary = rig.next().await;
         assert_eq!(summary.server_id, server_id);
         assert_eq!(summary.state, state);
         assert_eq!(summary.label, "match-7");
         assert_eq!(summary.address.as_deref(), Some("192.0.2.10"));
-        assert_eq!(summary.port, Some(27960));
+        assert_eq!(summary.port, port);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spawn_is_accepted_before_the_image_is_known() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+    let fetching = rig.next().await;
+    assert_eq!(fetching.server_id, server_id);
+    assert_eq!(fetching.state, ServerState::Fetching);
+    assert_eq!(fetching.address.as_deref(), Some("192.0.2.10"));
+    assert_eq!(fetching.port, None);
+    settle(|| !rig.calls(is_pull).is_empty()).await;
+    assert!(rig.quiet(), "the server waits for the pull");
+    assert!(rig.consoles.opened().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_port_arrives_with_starting() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(request("k1")).await.unwrap();
+    assert_eq!(rig.next().await.port, None);
+    let starting = rig.next().await;
+    assert_eq!(starting.state, ServerState::Starting);
+    assert_eq!(starting.port, Some(27960));
+    let ready = rig.next().await;
+    assert_eq!(ready.state, ServerState::Ready);
+    assert_eq!(ready.port, Some(27960));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_package_ends_in_failed() {
+    let mut rig = Rig::new().await;
+    let mut spawn = request("k1");
+    spawn.game = "nope:1".into();
+    rig.servers.spawn(spawn).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.reason, Some(EndReason::ImagePullFailed));
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_without_a_definition_ends_in_failed() {
+    let mut rig = Rig::new().await;
+    rig.containers.add_image(IMAGE, IMAGE_ID, None);
+    rig.servers.spawn(request("k1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.reason, Some(EndReason::NoDefinition));
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("the image has no definition label")
+    );
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_port_range_ends_in_failed() {
+    let mut rig = Rig::with(4, |_| false).await;
+    rig.servers.spawn(request("k1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.reason, Some(EndReason::NoFreePort));
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("every port from 27960 to 27999 is taken")
+    );
+    assert_eq!(failed.port, None);
+    assert!(rig.calls(is_start).is_empty());
+    assert!(rig.consoles.opened().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_servers_do_not_share_the_last_port() {
+    let mut rig = Rig::new().await;
+    let one_port = GAME.replace("last = 27999", "last = 27960");
+    rig.containers.remove_image(IMAGE);
+    rig.containers.offer(IMAGE, IMAGE_ID, Some(&one_port));
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(request("k1")).await.unwrap();
+    rig.servers.spawn(request("k2")).await.unwrap();
+    settle(|| rig.calls(is_pull).len() == 2).await;
+    rig.containers.hold_pull(false);
+    let (mut ready, mut failed) = (Vec::new(), Vec::new());
+    while ready.len() + failed.len() < 2 {
+        let summary = rig.next().await;
+        match summary.state {
+            ServerState::Ready => ready.push(summary),
+            ServerState::Failed => failed.push(summary),
+            _ => {}
+        }
+    }
+    assert_eq!(ready.len(), 1, "{failed:?}");
+    assert_eq!(ready[0].port, Some(27960));
+    assert_eq!(failed[0].reason, Some(EndReason::NoFreePort));
+    assert_eq!(rig.calls(is_start).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_the_pull_runs_ends_stopped_and_holds_no_port() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    let server_id = rig.servers.spawn(request("k1")).await.unwrap();
+    settle(|| !rig.calls(is_pull).is_empty()).await;
+    rig.servers.stop(&server_id).await.unwrap();
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.port, None);
+    assert!(rig.calls(is_start).is_empty());
+    assert!(rig.consoles.opened().is_empty());
+    assert_eq!(rig.record(&server_id).summary, stopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_container_starts_from_the_image_id() {
+    let mut rig = Rig::new().await;
+    rig.ready("k1").await;
+    assert_eq!(rig.containers.started()[0].image, IMAGE_ID);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_record_keeps_the_definition_it_started_with() {
+    let mut rig = Rig::new().await;
+    let server_id = rig.ready("k1").await;
+    assert_eq!(rig.record(&server_id).package, Some(packaged()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -275,7 +428,7 @@ async fn the_container_gets_the_port_the_labels_and_both_mounts_and_no_password(
     assert_eq!(started.len(), 1);
     let spec = &started[0];
     assert_eq!(spec.name, format!("gspawn-{server_id}"));
-    assert_eq!(spec.image, "example/arena:2");
+    assert_eq!(spec.image, IMAGE_ID);
     assert_eq!(
         spec.command,
         [
@@ -333,8 +486,8 @@ async fn two_servers_get_two_ports() {
     let mut rig = Rig::new().await;
     rig.servers.spawn(request("k1")).await.unwrap();
     rig.servers.spawn(request("k2")).await.unwrap();
-    let first = rig.until(ServerState::Fetching).await;
-    let second = rig.until(ServerState::Fetching).await;
+    let first = rig.until(ServerState::Starting).await;
+    let second = rig.until(ServerState::Starting).await;
     assert_eq!((first.port, second.port), (Some(27960), Some(27961)));
 }
 
@@ -342,18 +495,7 @@ async fn two_servers_get_two_ports() {
 async fn a_port_taken_on_the_box_is_skipped() {
     let mut rig = Rig::with(4, |port| port != 27960).await;
     rig.servers.spawn(request("k1")).await.unwrap();
-    assert_eq!(rig.next().await.port, Some(27961));
-}
-
-#[tokio::test(start_paused = true)]
-async fn spawn_refuses_an_unknown_game() {
-    let rig = Rig::new().await;
-    let mut spawn = request("k1");
-    spawn.game = "doom".into();
-    assert_eq!(
-        error_code(rig.servers.spawn(spawn).await),
-        ErrorCode::UnknownGame
-    );
+    assert_eq!(rig.until(ServerState::Starting).await.port, Some(27961));
 }
 
 #[tokio::test(start_paused = true)]
@@ -363,22 +505,6 @@ async fn spawn_refuses_past_the_server_limit() {
     assert_eq!(
         error_code(rig.servers.spawn(request("k2")).await),
         ErrorCode::ServerLimit
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn spawn_refuses_when_no_port_is_free() {
-    let rig = Rig::new().await;
-    rig.servers.spawn(request("k1")).await.unwrap();
-    rig.servers.spawn(request("k2")).await.unwrap();
-    assert_eq!(
-        error_code(rig.servers.spawn(request("k3")).await),
-        ErrorCode::NoFreePort
-    );
-    let busy_box = Rig::with(4, |_| false).await;
-    assert_eq!(
-        error_code(busy_box.servers.spawn(request("k1")).await),
-        ErrorCode::NoFreePort
     );
 }
 
@@ -410,6 +536,7 @@ async fn the_same_key_with_other_parameters_is_a_conflict() {
 #[tokio::test(start_paused = true)]
 async fn a_key_whose_server_failed_is_free_again() {
     let mut rig = Rig::new().await;
+    rig.pull_needed();
     rig.containers.fail_pull(Some("pull access denied"));
     let failed = rig.servers.spawn(request("k1")).await.unwrap();
     rig.until(ServerState::Failed).await;
@@ -433,6 +560,7 @@ async fn two_racing_spawns_with_one_key_make_one_server() {
 #[tokio::test(start_paused = true)]
 async fn a_failed_pull_ends_in_failed() {
     let mut rig = Rig::new().await;
+    rig.pull_needed();
     rig.containers.fail_pull(Some("pull access denied"));
     rig.servers.spawn(request("k1")).await.unwrap();
     assert_eq!(rig.next().await.state, ServerState::Fetching);
@@ -563,6 +691,7 @@ async fn stop_kills_after_10_seconds() {
 #[tokio::test(start_paused = true)]
 async fn stop_while_fetching_cancels_without_a_container() {
     let mut rig = Rig::new().await;
+    rig.pull_needed();
     rig.containers.hold_pull(true);
     let server_id = rig.servers.spawn(request("k1")).await.unwrap();
     assert_eq!(rig.next().await.state, ServerState::Fetching);
@@ -655,7 +784,7 @@ async fn a_task_that_panics_before_ready_ends_its_server_as_failed() {
     rig.containers.fail_start(None);
     rig.containers.panic_on("nothing");
     rig.servers.spawn(request("k2")).await.unwrap();
-    assert_eq!(rig.next().await.port, Some(27960));
+    assert_eq!(rig.until(ServerState::Starting).await.port, Some(27960));
 }
 
 #[tokio::test(start_paused = true)]
@@ -805,7 +934,7 @@ async fn an_ended_server_frees_its_port_and_its_slot() {
     rig.containers.exit("c1", 0);
     rig.until(ServerState::Crashed).await;
     rig.servers.spawn(request("k2")).await.unwrap();
-    let second = rig.next().await;
+    let second = rig.until(ServerState::Starting).await;
     assert_ne!(second.server_id, first);
     assert_eq!(second.port, Some(27960));
 }
@@ -1171,11 +1300,10 @@ async fn an_ended_server_is_kept_while_docker_cannot_remove_its_container() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_whose_game_is_missing_stays_listed_when_it_ends_and_is_dropped_later() {
+async fn a_server_whose_definition_is_unreadable_stays_listed_when_it_ends_and_is_dropped_later() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED_ID));
-    rig.save(&stored(ServerState::Ready, Some(&container)));
-    rig.uninstall();
+    rig.save(&unreadable(stored(ServerState::Ready, Some(&container))));
     rig.reopen().await;
     rig.servers.stop(STORED_ID).await.unwrap();
     let stopped = rig.next().await;
@@ -1190,13 +1318,13 @@ async fn a_server_whose_game_is_missing_stays_listed_when_it_ends_and_is_dropped
 #[tokio::test(start_paused = true)]
 async fn ended_servers_are_listed_after_a_restart() {
     let mut rig = Rig::new().await;
+    rig.pull_needed();
     rig.containers.fail_pull(Some("pull access denied"));
     rig.servers.spawn(request("k1")).await.unwrap();
     let failed = rig.until(ServerState::Failed).await;
     let fakes = (&rig.containers, &rig.consoles);
     let again = open(rig.root.path(), 4, |_| true, fakes).await;
     assert_eq!(again.attach().0, [failed]);
-    assert_eq!(again.games()[0], "arena");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1233,9 +1361,12 @@ async fn a_stop_of_a_ready_server_waits_30_seconds_past_the_grace() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fetching_server_fails_with_agent_restarted() {
+async fn a_fetching_server_without_a_port_ends_as_agent_restarted() {
     let mut rig = Rig::new().await;
-    rig.save(&stored(ServerState::Fetching, None));
+    let mut record = stored(ServerState::Fetching, None);
+    record.summary.port = None;
+    record.package = None;
+    rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].state, ServerState::Failed);
@@ -1665,35 +1796,27 @@ async fn a_container_without_an_id_is_not_listed() {
     assert!(rig.reopen().await.is_empty());
 }
 
-impl Rig {
-    /// Removes the game definition, as an operator with a typo in it would.
-    fn uninstall(&self) {
-        std::fs::remove_file(self.root.path().join("games").join("arena.toml")).unwrap();
-    }
-
-    fn install(&self) {
-        std::fs::write(self.root.path().join("games").join("arena.toml"), GAME).unwrap();
-    }
-}
-
-/// What the agent lists for the stored server while its game definition is missing.
+/// What the agent lists for the stored server while it cannot read its definition.
 fn orphaned(container_id: &str) -> ServerSummary {
     let mut summary = unmanaged(STORED_ID, container_id);
     summary.label = "match-7".into();
-    summary.game = "arena".into();
+    summary.game = "arena:1".into();
     summary
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_running_server_whose_game_is_missing_is_listed_as_unmanaged_under_its_own_id() {
+async fn a_record_whose_definition_no_longer_parses_is_unmanaged() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED_ID));
-    let record = stored(ServerState::Ready, Some(&container));
-    rig.save(&record);
-    rig.uninstall();
-    let list = rig.reopen().await;
-    assert_eq!(list, [orphaned(&container)]);
-    assert!(rig.record(STORED_ID) == record, "the record is untouched");
+    let unparsed = unreadable(stored(ServerState::Ready, Some(&container)));
+    let mut without = stored(ServerState::Ready, Some(&container));
+    without.package = None;
+    for record in [unparsed, without] {
+        rig.save(&record);
+        let list = rig.reopen().await;
+        assert_eq!(list, [orphaned(&container)]);
+        assert!(rig.record(STORED_ID) == record, "the record is untouched");
+    }
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert!(rig.quiet());
     assert!(
@@ -1703,14 +1826,13 @@ async fn a_running_server_whose_game_is_missing_is_listed_as_unmanaged_under_its
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_restored_game_definition_brings_the_server_back() {
+async fn a_record_whose_definition_parses_again_brings_the_server_back() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED_ID));
     let record = stored(ServerState::Ready, Some(&container));
-    rig.save(&record);
-    rig.uninstall();
+    rig.save(&unreadable(record.clone()));
     rig.reopen().await;
-    rig.install();
+    rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list, std::slice::from_ref(&record.summary));
     rig.containers.exit(&container, 139);
@@ -1720,12 +1842,11 @@ async fn a_restored_game_definition_brings_the_server_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_whose_game_is_missing_is_kept_while_docker_cannot_list() {
+async fn a_server_whose_definition_is_unreadable_is_kept_while_docker_cannot_list() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED_ID));
-    let record = stored(ServerState::Ready, Some(&container));
+    let record = unreadable(stored(ServerState::Ready, Some(&container)));
     rig.save(&record);
-    rig.uninstall();
     rig.containers.fail_lists(usize::MAX);
     let list = rig.reopen().await;
     assert_eq!(list, [orphaned(&container)]);
@@ -1733,11 +1854,10 @@ async fn a_server_whose_game_is_missing_is_kept_while_docker_cannot_list() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stopping_a_server_whose_game_is_missing_saves_it_as_stopped() {
+async fn stopping_a_server_whose_definition_is_unreadable_saves_it_as_stopped() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED_ID));
-    rig.save(&stored(ServerState::Ready, Some(&container)));
-    rig.uninstall();
+    rig.save(&unreadable(stored(ServerState::Ready, Some(&container))));
     rig.reopen().await;
     rig.servers.stop(STORED_ID).await.unwrap();
     let saved = rig.record(STORED_ID).summary;
@@ -1753,17 +1873,16 @@ async fn stopping_a_server_whose_game_is_missing_saves_it_as_stopped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_whose_game_is_missing_and_whose_container_exited_is_crashed() {
+async fn a_server_whose_definition_is_unreadable_and_whose_container_exited_is_crashed() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED_ID));
     rig.containers.exit(&container, 1);
-    rig.save(&stored(ServerState::Ready, Some(&container)));
-    rig.uninstall();
+    rig.save(&unreadable(stored(ServerState::Ready, Some(&container))));
     let list = rig.reopen().await;
     assert_eq!(list[0].state, ServerState::Crashed);
     assert_eq!(
         list[0].message.as_deref(),
-        Some("the game is not installed")
+        Some("the agent cannot read the server's definition")
     );
     assert_eq!(rig.record(STORED_ID).summary, list[0]);
     assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
@@ -1816,10 +1935,9 @@ async fn a_starting_server_whose_container_is_gone_fails_once_docker_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_whose_game_is_missing_and_whose_container_is_gone_is_saved_as_crashed() {
+async fn a_server_whose_definition_is_unreadable_and_whose_container_is_gone_is_saved_as_crashed() {
     let mut rig = Rig::new().await;
-    rig.save(&stored(ServerState::Ready, Some("c9")));
-    rig.uninstall();
+    rig.save(&unreadable(stored(ServerState::Ready, Some("c9"))));
     assert_eq!(rig.reopen().await, [orphaned("c9")]);
     let crashed = rig.next().await;
     assert_eq!(crashed.state, ServerState::Crashed);
@@ -1827,20 +1945,12 @@ async fn a_server_whose_game_is_missing_and_whose_container_is_gone_is_saved_as_
     assert_eq!(rig.servers.attach().0, [crashed]);
 }
 
-/// The text of every record on disk.
-fn records_text(rig: &Rig) -> String {
-    std::fs::read_dir(rig.root.path().join("meta"))
-        .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect()
-}
-
 #[test]
 fn a_spawn_without_settings_keeps_its_digest() {
     // What an earlier agent saved for this request. A saved key must still find its server.
     assert_eq!(
         request_digest(&request("k1")),
-        "3ce08491a58da8a9943f1201f9081c398e58d97a0d17de2836b4a0e48190d236"
+        "e390bd76e6a1540a17e102da29eb31f83c3988391757ee0c74b7579ec0a7ebc2"
     );
 }
 
@@ -1874,36 +1984,43 @@ async fn the_container_starts_with_the_settings_of_the_spawn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_setting_the_game_does_not_declare_refuses_the_spawn() {
+async fn a_setting_the_package_does_not_take_ends_in_failed() {
     let mut rig = Rig::new().await;
-    let refused = rig
-        .servers
-        .spawn(with_setting("k1", "nosuch", "1"))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, ErrorCode::SettingNotAllowed);
-    assert_eq!(refused.message, "the game has no setting nosuch");
-    assert!(rig.quiet() && rig.servers.attach().0.is_empty());
-    assert!(records_text(&rig).is_empty());
+    let spawned = rig.servers.spawn(with_setting("k1", "nosuch", "1")).await;
+    assert!(spawned.is_ok(), "{spawned:?}");
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.reason, Some(EndReason::SettingNotAllowed));
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("the game has no setting nosuch")
+    );
+    assert_eq!(failed.port, None);
+    assert!(rig.calls(is_start).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_setting_value_the_game_does_not_admit_refuses_the_spawn() {
+async fn a_setting_value_the_package_does_not_admit_ends_in_failed() {
     let mut rig = Rig::new().await;
-    for (name, value) in [("mode", "+quit"), ("mode", "ctf"), ("mod", "a+b")] {
-        let refused = rig
-            .servers
-            .spawn(with_setting("k1", name, value))
+    let cases = [
+        ("k1", "mode", "+quit"),
+        ("k2", "mode", "ctf"),
+        ("k3", "mod", "a+b"),
+    ];
+    for (key, name, value) in cases {
+        rig.servers
+            .spawn(with_setting(key, name, value))
             .await
-            .unwrap_err();
-        assert_eq!(refused.code, ErrorCode::SettingNotAllowed);
+            .unwrap();
+        let failed = rig.until(ServerState::Failed).await;
+        assert_eq!(failed.reason, Some(EndReason::SettingNotAllowed));
         assert_eq!(
-            refused.message,
-            format!("the game does not admit that value for the setting {name}")
+            failed.message,
+            Some(format!(
+                "the game does not admit that value for the setting {name}"
+            ))
         );
     }
-    assert!(rig.quiet() && rig.servers.attach().0.is_empty());
-    assert!(records_text(&rig).is_empty());
+    assert!(rig.calls(is_start).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1941,6 +2058,75 @@ fn a_spawn_with_a_setting_keeps_its_digest() {
     let spawn = with_setting("k1", "mode", "duel");
     assert_eq!(
         request_digest(&spawn),
-        "76ddc74f150fdc4a9314305874e054d1fb8828f02a5e341264ba591b9049c0f3"
+        "1ac8d3a60ae93a1b7143cdc929f729c49b34e7048b04f7ad9ba33f0af2c381c8"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_needs_no_image_to_handle_a_ready_server() {
+    let mut rig = Rig::new().await;
+    rig.containers.remove_image(IMAGE);
+    let container = rig.containers.place(Some(STORED_ID));
+    rig.save(&stored(ServerState::Ready, Some(&container)));
+    let list = rig.reopen().await;
+    assert_eq!(list[0].state, ServerState::Ready);
+    rig.consoles.script("status", Ok("map oa_dm1\n".into()));
+    let output = rig.servers.command(STORED_ID, "status").await;
+    assert_eq!(output.unwrap(), "map oa_dm1\n");
+    assert!(
+        rig.calls(|c| matches!(c, Call::Image(_) | Call::Pull(_)))
+            .is_empty()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_while_docker_is_down_keeps_a_ready_server() {
+    let mut rig = Rig::new().await;
+    rig.containers.remove_image(IMAGE);
+    let container = rig.containers.place(Some(STORED_ID));
+    rig.save(&stored(ServerState::Ready, Some(&container)));
+    rig.containers.fail_lists(1);
+    let list = rig.reopen().await;
+    assert_eq!(list[0].state, ServerState::Ready);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(rig.quiet());
+    rig.consoles.script("status", Ok("map oa_dm1\n".into()));
+    let output = rig.servers.command(STORED_ID, "status").await;
+    assert_eq!(output.unwrap(), "map oa_dm1\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_tag_does_not_change_a_running_server() {
+    let mut rig = Rig::new().await;
+    let moved = GAME.replace("quit_command = \"quit\"", "quit_command = \"killserver\"");
+    assert_ne!(moved, GAME);
+    rig.containers
+        .add_image(IMAGE, "sha256:moved", Some(&moved));
+    let container = rig.containers.place(Some(STORED_ID));
+    rig.save(&stored(ServerState::Ready, Some(&container)));
+    rig.reopen().await;
+    rig.servers.stop(STORED_ID).await.unwrap();
+    let commands = rig.consoles.commands();
+    assert!(commands.contains(&"quit".to_string()), "{commands:?}");
+    assert!(
+        !commands.contains(&"killserver".to_string()),
+        "{commands:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn packages_lists_what_the_box_holds_below_a_trusted_prefix() {
+    let rig = Rig::new().await;
+    let containers = &rig.containers;
+    containers.add_image("registry.test/games/broken:1", "sha256:b", Some("nonsense"));
+    containers.add_image("other.test/x/arena:1", "sha256:o", Some(GAME));
+    containers.add_image("<none>:<none>", "sha256:n", Some(GAME));
+    assert_eq!(rig.servers.packages().await, ["arena:1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn packages_is_empty_when_docker_does_not_answer() {
+    let rig = Rig::new().await;
+    rig.containers.fail_images(1);
+    assert!(rig.servers.packages().await.is_empty());
 }

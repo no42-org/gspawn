@@ -13,9 +13,9 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
-use gspawn::games::Games;
 use gspawn::host::HostFacts;
 use gspawn::link;
+use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
@@ -61,9 +61,9 @@ enum Command {
         /// Where the agent keeps its server records and server directories
         #[arg(long, default_value = "/var/lib/gspawn")]
         state_dir: PathBuf,
-        /// The directory with one game definition file per game
-        #[arg(long, default_value = "/etc/gspawn/games")]
-        games_dir: PathBuf,
+        /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more.
+        #[arg(long = "registry")]
+        registry: Vec<String>,
         /// The address players use to reach this box, default is the local address of
         /// the route to the broker
         #[arg(long)]
@@ -113,7 +113,7 @@ async fn main() -> ExitCode {
         Command::Run {
             config,
             state_dir,
-            games_dir,
+            registry,
             advertise_addr,
             keep_ended_hours,
         } => {
@@ -121,8 +121,12 @@ async fn main() -> ExitCode {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
+            let registries = match Registries::new(registry) {
+                Ok(registries) => registries,
+                Err(reason) => return fail(2, format!("invalid --registry: {reason}")),
+            };
             let keep_ended = Duration::from_secs(u64::from(keep_ended_hours) * 60 * 60);
-            match run(config, &state_dir, &games_dir, advertise_addr, keep_ended).await {
+            match run(config, &state_dir, registries, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(1, e),
             }
@@ -166,7 +170,7 @@ fn fail(status: u8, error: impl std::fmt::Display) -> ExitCode {
 async fn run(
     config: AgentConfig,
     state_dir: &Path,
-    games_dir: &Path,
+    registries: Registries,
     advertise_addr: Option<String>,
     keep_ended: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -195,8 +199,7 @@ async fn run(
         address,
         keep_ended,
     };
-    let games = Games::load(games_dir);
-    let servers = Servers::open(options, games, store, Docker::local(), Rcon).await;
+    let servers = Servers::open(options, registries, store, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));
     tokio::select! {
         never = link::run(&config, &trust, agent) => match never {},

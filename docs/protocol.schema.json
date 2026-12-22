@@ -183,28 +183,13 @@
           "type": "string"
         },
         {
-          "const": "unknown_game",
-          "description": "`spawn` names a game that is not installed on this agent.",
-          "type": "string"
-        },
-        {
           "const": "server_limit",
           "description": "The agent already runs as many servers as it may.",
           "type": "string"
         },
         {
-          "const": "no_free_port",
-          "description": "Every port in the game's range is taken.",
-          "type": "string"
-        },
-        {
           "const": "request_key_conflict",
           "description": "The `request_key` of a `spawn` is bound to a server with other parameters.",
-          "type": "string"
-        },
-        {
-          "const": "setting_not_allowed",
-          "description": "The game has no such setting, or does not admit the value.",
           "type": "string"
         },
         {
@@ -602,7 +587,7 @@
       "oneOf": [
         {
           "const": "fetching",
-          "description": "Pulling the image and downloading content.",
+          "description": "Finding or pulling the image, reading its definition, checking the settings and\npicking the port.",
           "type": "string"
         },
         {
@@ -637,7 +622,7 @@
         },
         {
           "const": "unmanaged",
-          "description": "A running container that the agent cannot manage: one with this agent's label and no\nlive record, or the container of a server whose game definition is missing.",
+          "description": "A running container that the agent cannot manage: one with this agent's label and no\nlive record, or the container of a server whose definition the agent cannot read.",
           "type": "string"
         },
         {
@@ -712,7 +697,7 @@
           ]
         },
         "game": {
-          "description": "The name of the game definition, as listed in `hello.packages`.",
+          "description": "The package of the spawn, as `repository:tag`, as `hello.packages` lists it.",
           "type": "string"
         },
         "label": {
@@ -737,7 +722,7 @@
           ]
         },
         "port": {
-          "description": "The UDP game port. Absent for `unmanaged`.",
+          "description": "The UDP game port. Absent for `unmanaged`, and for `fetching`, which picks it.\nA server that ended before it had one has none.",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
@@ -782,7 +767,7 @@
           "type": "string"
         },
         "game": {
-          "description": "The package to run, as `repository:tag`. A plain game name is also accepted for now.",
+          "description": "The package to run, as `repository:tag`.",
           "type": "string"
         },
         "label": {

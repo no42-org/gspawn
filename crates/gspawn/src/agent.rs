@@ -22,7 +22,7 @@ pub fn max_servers(config: &AgentConfig, host: &HostFacts) -> u32 {
 
 /// The agent: its game servers, and what it tells the broker about itself.
 pub struct Agent<C: Containers, K: Consoles> {
-    /// The hello without games and servers, which `attach` fills in.
+    /// The hello without packages and servers, which `attach` fills in.
     hello: Hello,
     servers: Servers<C, K>,
 }
@@ -47,10 +47,12 @@ impl<C: Containers, K: Consoles> Agent<C, K> {
 }
 
 impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
-    fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
+    async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
+        // Asked before the servers and the events, which are taken together.
+        let packages = self.servers.packages().await;
         let (servers, events) = self.servers.attach();
         let hello = Hello {
-            packages: self.servers.games(),
+            packages,
             servers,
             ..self.hello.clone()
         };
@@ -87,14 +89,14 @@ mod tests {
 
     use super::*;
     use crate::config::BrokerUrl;
-    use crate::games::Games;
+    use crate::packages::Registries;
     use crate::servers::fakes::{FakeConsoles, FakeContainers, GAME};
     use crate::servers::{Servers, ServersOptions};
     use crate::store::Store;
 
     type TestAgent = Agent<FakeContainers, FakeConsoles>;
 
-    /// An agent with fakes, the game `arena` and an empty state directory.
+    /// An agent with fakes, the package `arena:1` on the box and an empty state directory.
     async fn agent(root: &std::path::Path) -> TestAgent {
         let config = AgentConfig {
             broker: BrokerUrl::parse("http://unused", true).unwrap(),
@@ -109,9 +111,8 @@ mod tests {
             cores: 8,
             memory_bytes: 1 << 30,
         };
-        let games = root.join("games");
-        std::fs::create_dir(&games).unwrap();
-        std::fs::write(games.join("arena.toml"), GAME).unwrap();
+        let containers = FakeContainers::new();
+        containers.add_image("registry.test/games/arena:1", "sha256:a1", Some(GAME));
         let options = ServersOptions {
             agent_id: config.agent_id.clone(),
             max_servers: max_servers(&config, &host),
@@ -120,9 +121,9 @@ mod tests {
         };
         let servers = Servers::with_port_check(
             options,
-            Games::load(&games),
+            Registries::new(vec!["registry.test/games".into()]).unwrap(),
             Store::open(&root.join("state")).unwrap(),
-            FakeContainers::new(),
+            containers,
             FakeConsoles::new(),
             |_| true,
         )
@@ -134,7 +135,7 @@ mod tests {
         let call = Call::Spawn(Spawn {
             request_key: "match-7".into(),
             label: "Final".into(),
-            game: "arena".into(),
+            game: "arena:1".into(),
             config: "map q3dm17\n".into(),
             settings: Default::default(),
         });
@@ -164,10 +165,10 @@ mod tests {
         let Outcome::Result(ReplyBody::Spawn { server_id }) = spawn(&agent).await else {
             panic!("expected a spawn reply");
         };
-        let (hello, _) = agent.attach();
+        let (hello, _) = agent.attach().await;
         assert_eq!(hello.agent_id, "agent-1");
         assert_eq!((hello.cores, hello.max_servers), (8, 3));
-        assert_eq!(hello.packages, ["arena"]);
+        assert_eq!(hello.packages, ["arena:1"]);
         assert_eq!(hello.servers.len(), 1);
         assert_eq!(hello.servers[0].server_id, server_id);
         assert_ne!(hello.servers[0].state, ServerState::Unmanaged);

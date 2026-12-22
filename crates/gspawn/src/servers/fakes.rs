@@ -16,13 +16,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// A game definition for tests, named `arena`, with ports 27960 and 27961.
+/// A package definition for tests, with ports 27960 to 27999.
 pub const GAME: &str = r#"
-name = "arena"
-version = "2"
-image = "example/arena:2"
 console = "quake3"
-ports = { first = 27960, last = 27961 }
+ports = { first = 27960, last = 27999 }
 user = "1:1"
 data_dir = "/data"
 config_path = "cfg/server.cfg"
@@ -44,7 +41,6 @@ free = true
 /// One call to `FakeContainers`, with its container ID or image.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
-    EnsureImage(String),
     Image(String),
     Pull(String),
     Packaged,
@@ -181,6 +177,11 @@ impl FakeContainers {
             .insert(name.into(), image(id, definition));
     }
 
+    /// Takes the image `name` off the box.
+    pub fn remove_image(&self, name: &str) {
+        self.lock().images.remove(name);
+    }
+
     /// Makes a pull of `name` succeed and put the image on the box.
     pub fn offer(&self, name: &str, id: &str, definition: Option<&str>) {
         self.lock()
@@ -188,12 +189,12 @@ impl FakeContainers {
             .insert(name.into(), image(id, definition));
     }
 
-    /// The next `count` calls of `image` fail as if the daemon were down.
+    /// The next `count` calls of `image` or `packaged` fail as if the daemon were down.
     pub fn fail_images(&self, count: usize) {
         self.lock().failed_images = count;
     }
 
-    /// Every later `ensure_image` or `pull` fails with `message`, or succeeds for `None`.
+    /// Every later `pull` fails with `message`, or succeeds for `None`.
     pub fn fail_pull(&self, message: Option<&str>) {
         self.lock().pull.fails_with = message.map(Into::into);
     }
@@ -203,7 +204,7 @@ impl FakeContainers {
         self.lock().start.fails_with = message.map(Into::into);
     }
 
-    /// `ensure_image` and `pull` wait while `held` is true.
+    /// `pull` waits while `held` is true.
     pub fn hold_pull(&self, held: bool) {
         self.lock().pull.held.send_replace(held);
     }
@@ -317,11 +318,6 @@ impl ContainersState {
 }
 
 impl Containers for FakeContainers {
-    async fn ensure_image(&self, image: &str) -> Result<(), ContainerError> {
-        self.lock().calls.push(Call::EnsureImage(image.into()));
-        self.step(|s| &s.pull).await
-    }
-
     async fn image(&self, name: &str) -> Result<Option<Image>, ContainerError> {
         let mut state = self.lock();
         state.calls.push(Call::Image(name.into()));
@@ -350,6 +346,10 @@ impl Containers for FakeContainers {
     async fn packaged(&self) -> Result<Vec<(String, String)>, ContainerError> {
         let mut state = self.lock();
         state.calls.push(Call::Packaged);
+        if state.failed_images > 0 {
+            state.failed_images -= 1;
+            return Err(ContainerError::Failed("the daemon is down".into()));
+        }
         Ok(state
             .images
             .iter()

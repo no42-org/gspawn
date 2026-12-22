@@ -57,7 +57,7 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub trait LinkPeer: Send + Sync + 'static {
     /// The hello for a new connection and every event after it, taken in one step.
     /// No state change falls between the two, and none is in both.
-    fn attach(&self) -> (Hello, broadcast::Receiver<Event>);
+    fn attach(&self) -> impl Future<Output = (Hello, broadcast::Receiver<Event>)> + Send;
     /// Answers one request. Runs to completion even if the link drops meanwhile.
     /// The reply is discarded when the connection the request arrived on is gone.
     /// A panic becomes an `internal` reply and leaves the link up.
@@ -139,7 +139,7 @@ async fn connect_and_serve(
         Err(_) => return Ended::before_welcome("connecting timed out"),
     };
     // Attached only now, so events cannot pile up while the socket opens.
-    let (hello, events) = peer.attach();
+    let (hello, events) = peer.attach().await;
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, greet(&mut socket, hello)).await {
         Ok(Ok(())) => {}
         Ok(Err(reason)) => return Ended::before_welcome(reason),
@@ -389,7 +389,7 @@ mod tests {
     }
 
     impl LinkPeer for Scripted {
-        fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
+        async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
             (self.hello.clone(), self.events.subscribe())
         }
         async fn handle(&self, request: Request) -> Outcome {

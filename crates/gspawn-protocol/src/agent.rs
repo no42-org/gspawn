@@ -108,16 +108,10 @@ pub enum ErrorCode {
     Internal,
     /// The agent handles too many requests at once. Try again later.
     Busy,
-    /// `spawn` names a game that is not installed on this agent.
-    UnknownGame,
     /// The agent already runs as many servers as it may.
     ServerLimit,
-    /// Every port in the game's range is taken.
-    NoFreePort,
     /// The `request_key` of a `spawn` is bound to a server with other parameters.
     RequestKeyConflict,
-    /// The game has no such setting, or does not admit the value.
-    SettingNotAllowed,
     /// The agent has no server with this `server_id`.
     UnknownServer,
     /// The server is not in a state that takes this request. The message names the state.
@@ -268,11 +262,8 @@ mod tests {
             (ErrorCode::BadRequest, "bad_request"),
             (ErrorCode::Internal, "internal"),
             (ErrorCode::Busy, "busy"),
-            (ErrorCode::UnknownGame, "unknown_game"),
             (ErrorCode::ServerLimit, "server_limit"),
-            (ErrorCode::NoFreePort, "no_free_port"),
             (ErrorCode::RequestKeyConflict, "request_key_conflict"),
-            (ErrorCode::SettingNotAllowed, "setting_not_allowed"),
             (ErrorCode::UnknownServer, "unknown_server"),
             (ErrorCode::NotReady, "not_ready"),
             (ErrorCode::Timeout, "timeout"),

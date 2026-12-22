@@ -42,6 +42,7 @@ pub struct Image {
 pub struct ContainerSpec {
     /// `gspawn-<server_id>`.
     pub name: String,
+    /// The image ID, so the container runs exactly the image whose definition was read.
     pub image: String,
     /// Replaces the image's command. The entrypoint stays.
     pub command: Vec<String>,
@@ -85,8 +86,6 @@ pub enum ContainerError {
 /// The container runtime, as far as the agent needs it.
 /// Display of `ContainerError` is safe to send to the broker.
 pub trait Containers: Send + Sync + 'static {
-    /// Makes the image available. Pulls only when the box does not have it.
-    fn ensure_image(&self, image: &str) -> impl Future<Output = Result<(), ContainerError>> + Send;
     /// The image of that name or ID on the box. `None` when the box has none.
     /// Any other failure is an error.
     fn image(
@@ -149,33 +148,6 @@ impl Docker {
 }
 
 impl Containers for Docker {
-    async fn ensure_image(&self, image: &str) -> Result<(), ContainerError> {
-        let docker = self.client()?;
-        match docker
-            .inspect_image(image, None::<InspectImageOptions>)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(e) if status(&e) != Some(404) => return Err(failed(e)),
-            Err(_) => {}
-        }
-        // Docker pulls every tag of a name without one, so name the tag the CLI would.
-        let tagged = image.contains('@')
-            || image
-                .rsplit('/')
-                .next()
-                .is_some_and(|last| last.contains(':'));
-        let mut options = CreateImageOptionsBuilder::new().from_image(image);
-        if !tagged {
-            options = options.tag("latest");
-        }
-        docker
-            .create_image(Some(options.build()), None, None)
-            .try_for_each(|_| async { Ok(()) })
-            .await
-            .map_err(failed)
-    }
-
     async fn image(&self, name: &str) -> Result<Option<Image>, ContainerError> {
         let docker = self.client()?;
         match docker

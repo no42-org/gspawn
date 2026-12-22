@@ -1177,6 +1177,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         end.write_into(&mut self.record.server.status);
         self.shared.forget_secrets(&mut self.record);
         // `commit` logs a failed save, and an end is published all the same.
+        // When a server ends in `fetching` and the save fails, the disk keeps the `fetching`
+        // record with its config. The broker was told `failed`, and the next restart carries
+        // on with the server.
         let _ = self.shared.commit(&self.record);
         if let Some(container) = &self.record.container_id
             && let Err(e) = self.shared.containers.remove(container).await

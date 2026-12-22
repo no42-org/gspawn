@@ -7,7 +7,7 @@ This repository also holds the wire protocol and a small broker for development.
 ## State of the project
 
 This is milestone 4 of 6.
-Milestone 4 is packages and the server spec, and this repository holds its first half.
+Milestone 4 is packages and the server spec, and it is complete.
 Milestone 5 is artifacts and housekeeping, and milestone 6 is bootstrap and release.
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
@@ -16,14 +16,17 @@ The agent does this today:
 
 - enrolls with a one-time token
 - keeps a reconnecting WebSocket link with ping and silence detection, over TLS with the system roots or a private CA
-- starts, stops and watches game servers from packages, and reports each state change as an event
+- starts, stops and watches game servers from packages, each under a name the broker picks, and reports each state change as an event
 - runs console commands and reads the status of a ready server
-- finds its servers again after an agent restart
+- finds its servers again after an agent restart, and carries on with a server that was still fetching its image
 - runs the Docker images below the registry prefixes the operator trusts, and reads the definition of a game from the image's label
 - lists the packages on the box in its `hello`
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
 
 A package is a Docker image that carries its definition as a label.
+A server name is 1 to 63 characters from `a-z`, `0-9` and `-`.
+It starts and ends with a letter or digit.
+Sending the same spec again is safe, so the name is the retry key.
 [Packages](docs/packages.md) says how to build one.
 
 ## Crates
@@ -114,31 +117,41 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    Expected output in the broker terminal:
 
    ```text
-   connected agent-1 (agent 0.1.0, protocol 0.4, x86_64, 8 cores, 16777216000 bytes of memory)
+   connected agent-1 (agent 0.1.0, protocol 0.4, x86_64, 2 cores, 4112908288 bytes of memory)
    ```
 
 6. Spawn a server.
+   The broker picks the server's name, here `demo`.
    Type at the broker's prompt in the first terminal.
 
    ```text
-   spawn agent-1 gspawn-openarena:1 /tmp/oa.cfg Demo
+   spawn agent-1 demo gspawn-openarena:1 /tmp/oa.cfg
    ```
 
-   Expected output, with another server ID.
+   Expected output.
    The server is ready after a few seconds.
    The server has no port while it is `fetching`.
 
    ```text
-   agent-1: s-tgngfl18eisf is fetching
+   agent-1: demo is fetching
      address: 127.0.0.1
    {
      "kind": "spawn",
-     "server_id": "s-tgngfl18eisf"
+     "server": {
+       "spec": {
+         "name": "demo",
+         "package": "gspawn-openarena:1"
+       },
+       "status": {
+         "state": "fetching",
+         "address": "127.0.0.1"
+       }
+     }
    }
-   agent-1: s-tgngfl18eisf is starting
+   agent-1: demo is starting
      address: 127.0.0.1
      port: 27960
-   agent-1: s-tgngfl18eisf is ready
+   agent-1: demo is ready
      address: 127.0.0.1
      port: 27960
    ```
@@ -148,13 +161,15 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    The reply and the first events can arrive in either order.
    The address is the local address of the route to the broker.
    Pass `--advertise-addr <address>` to `gspawn run` to give players another one.
+   Send the same `spawn` again and the agent answers with the server as it is now.
+   Send the name with another config and it answers `name_conflict`.
 
 7. Run a console command, read the status and stop the server.
 
    ```text
-   cmd agent-1 s-tgngfl18eisf echo hello
-   status agent-1 s-tgngfl18eisf
-   stop agent-1 s-tgngfl18eisf
+   cmd agent-1 demo echo hello
+   status agent-1 demo
+   stop agent-1 demo
    ```
 
    Expected output:
@@ -171,10 +186,10 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
      "max_players": 8,
      "players": []
    }
-   agent-1: s-tgngfl18eisf is stopping
+   agent-1: demo is stopping
      address: 127.0.0.1
      port: 27960
-   agent-1: s-tgngfl18eisf is stopped
+   agent-1: demo is stopped
      address: 127.0.0.1
      port: 27960
      reason: requested
@@ -204,10 +219,10 @@ After you stop the agent and start it again, it finds the running servers again 
 | --- | --- |
 | `agents` | List the connected agents. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
-| `spawn <agent_id> <game> <config-file> [label] [--set <name> <value>]...` | Start a server. `game` names a package, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. |
-| `stop <agent_id> <server_id>` | Stop a server. |
-| `cmd <agent_id> <server_id> <command...>` | Run a console command on a ready server. |
-| `status <agent_id> <server_id>` | Ask a ready server what it reports about itself. |
+| `spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]...` | Start a server named `<name>`. `package` is a package name, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. |
+| `stop <agent_id> <name>` | Stop a server. |
+| `cmd <agent_id> <name> <command...>` | Run a console command on a ready server. |
+| `status <agent_id> <name>` | Ask a ready server what it reports about itself. |
 | `help` | Show the commands. |
 
 ### Options

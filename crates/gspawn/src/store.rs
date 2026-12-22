@@ -29,8 +29,8 @@ pub struct Record {
     #[serde(default)]
     pub package: Option<Packaged>,
     /// The broker's config text, which may hold a join password. Kept from the spawn until
-    /// the server reaches `starting`, so a restart in `fetching` can start it. `None` from then on, and when the server
-    /// ends in `fetching`.
+    /// the server reaches `starting`, so a restart in `fetching` can start it. `None` from then on,
+    /// and when the server ends in `fetching`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
 }

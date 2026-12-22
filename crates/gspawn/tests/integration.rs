@@ -289,6 +289,72 @@ async fn a_server_is_spawned_used_and_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_spec_names_its_server() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let mut events = broker.events();
+
+    let ReplyBody::Spawn { server } =
+        result(request(&broker, &agent, spawn_call("it-spec", CONFIG)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    assert_eq!(server.spec.name, "it-spec");
+    assert_eq!(server.spec.package, "gspawn-openarena:1");
+    assert!(
+        matches!(
+            server.status.state,
+            ServerState::Fetching | ServerState::Starting | ServerState::Ready
+        ),
+        "{server:?}"
+    );
+    let ready = wait_for_state(&mut events, "it-spec", ServerState::Ready, READY_WITHIN).await;
+
+    // The same spawn again answers the server as it is now.
+    let ReplyBody::Spawn { server: again } =
+        result(request(&broker, &agent, spawn_call("it-spec", CONFIG)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    assert_eq!(again.status.state, ServerState::Ready);
+    assert_eq!(again.status.port, ready.status.port);
+
+    let other = spawn_call("it-spec", "map oa_dm2\n");
+    assert_eq!(
+        error_code(request(&broker, &agent, other).await),
+        ErrorCode::NameConflict
+    );
+
+    let container = container_of(&agent, "it-spec");
+    let found = inspect("gspawn-it-spec")
+        .await
+        .expect("the container exists");
+    assert_eq!(found.id.as_deref(), Some(container.as_str()));
+
+    let call = Call::Command {
+        name: "it-spec".into(),
+        command: "echo hello".into(),
+    };
+    let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
+        panic!("expected a command reply");
+    };
+    assert_eq!(output, "hello\n");
+
+    let stop = Call::Stop {
+        name: "it-spec".into(),
+    };
+    assert_eq!(
+        result(request(&broker, &agent, stop).await),
+        ReplyBody::Stop
+    );
+    let stopped = wait_for_state(&mut events, "it-spec", ServerState::Stopped, EVENT_WITHIN).await;
+    assert_eq!(
+        stopped.status.reason,
+        Some(gspawn_protocol::EndReason::Requested)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_killed_container_is_reported_as_crashed() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &[]).await;

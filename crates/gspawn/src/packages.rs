@@ -6,8 +6,9 @@
 //! The contract of a game package: the definition its image carries, the names a package
 //! goes by and the registries an agent trusts.
 
-use crate::containers::{ContainerError, Containers};
+use crate::containers::{ContainerError, Containers, Image};
 use crate::printable::printable;
+use crate::store::Packaged;
 use gspawn_protocol::is_package_name;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -360,11 +361,8 @@ impl Registries {
 
 /// A package on the box: its image and the definition the image carries.
 pub struct Package {
-    /// The full image name, prefix included.
-    pub image: String,
-    pub image_id: String,
-    /// The label's text, as the image carries it.
-    pub definition_text: String,
+    /// The image and the definition text, as a server's record keeps them.
+    pub packaged: Packaged,
     pub definition: Definition,
 }
 
@@ -420,16 +418,18 @@ pub async fn resolve(
 }
 
 /// The package that `image`, found under `name`, makes.
-fn with_definition(name: &str, image: crate::containers::Image) -> Result<Package, ResolveError> {
+fn with_definition(name: &str, image: Image) -> Result<Package, ResolveError> {
     let text = image
         .definition
         .ok_or_else(|| ResolveError::NoDefinition("the image has no definition label".into()))?;
     let definition = Definition::parse(&text)
         .map_err(|reason| ResolveError::NoDefinition(format!("the definition {reason}")))?;
     Ok(Package {
-        image: name.into(),
-        image_id: image.id,
-        definition_text: text,
+        packaged: Packaged {
+            image: name.into(),
+            image_id: image.id,
+            definition: text,
+        },
         definition,
     })
 }
@@ -868,7 +868,7 @@ free = true
     async fn an_image_on_the_box_is_used_without_a_pull() {
         let c = FakeContainers::new();
         c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
-        let package = resolve(&c, &two(), "arena:1").await.ok().unwrap();
+        let package = resolve(&c, &two(), "arena:1").await.ok().unwrap().packaged;
         assert_eq!(
             (package.image.as_str(), package.image_id.as_str()),
             ("b.example/y/arena:1", "sha256:b1")
@@ -882,14 +882,24 @@ free = true
         c.add_image("a.example/x/arena:1", "sha256:a1", Some(DEF));
         c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
         assert_eq!(
-            resolve(&c, &two(), "arena:1").await.ok().unwrap().image_id,
+            resolve(&c, &two(), "arena:1")
+                .await
+                .ok()
+                .unwrap()
+                .packaged
+                .image_id,
             "sha256:a1"
         );
 
         let c = FakeContainers::new();
         c.offer("b.example/y/arena:1", "sha256:b1", Some(DEF));
         assert_eq!(
-            resolve(&c, &two(), "arena:1").await.ok().unwrap().image,
+            resolve(&c, &two(), "arena:1")
+                .await
+                .ok()
+                .unwrap()
+                .packaged
+                .image,
             "b.example/y/arena:1"
         );
         let pulls: Vec<_> = (c.calls().into_iter())

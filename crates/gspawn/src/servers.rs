@@ -15,7 +15,7 @@ use crate::containers::{
 };
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
-use crate::store::{Packaged, Record, Store};
+use crate::store::{Record, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
     EndReason, ErrorCode, Event, ProtocolError, ServerState, ServerStatus, ServerSummary, Spawn,
@@ -422,8 +422,8 @@ struct Shared<C: Containers, K: Consoles> {
 struct Entry<T> {
     /// The record as last committed. The server's task owns the working copy.
     record: Record,
-    /// The port a server in `fetching` has claimed and not yet committed with `starting`.
-    /// No other server takes it.
+    /// The port the server claimed, set once and kept for the server's life.
+    /// No other live server takes it.
     claimed_port: Option<u16>,
     /// The console of a managed server once it has a port.
     console: Option<Arc<T>>,
@@ -814,13 +814,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             return End::failed(EndReason::NoFreePort, message, None);
         };
         let command = command.on(port);
-        let image = package.image_id.clone();
+        let image = package.packaged.image_id.clone();
         self.record.summary.port = Some(port);
-        self.record.package = Some(Packaged {
-            image: package.image,
-            image_id: package.image_id,
-            definition: package.definition_text,
-        });
+        self.record.package = Some(package.packaged);
         self.record.summary.state = ServerState::Starting;
         if let Err(e) = self.shared.commit(&self.record) {
             // Nothing showed the port or the package, so the end shows neither.

@@ -88,7 +88,7 @@ async fn a_connected_agent_is_listed_and_answers_list() {
         cores: 2,
         memory_bytes: 1 << 30,
         max_servers: 1,
-        games: vec![],
+        packages: vec![],
         servers: vec![],
     });
     socket

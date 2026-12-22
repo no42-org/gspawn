@@ -15,7 +15,7 @@ pub struct ServerSummary {
     /// Free text chosen by the broker at spawn, such as a match ID.
     /// The agent stores and returns it and never interprets it.
     pub label: String,
-    /// The name of the game definition, as listed in `hello.games[].name`.
+    /// The name of the game definition, as listed in `hello.packages`.
     pub game: String,
     /// Where the server is in its life.
     pub state: ServerState,
@@ -90,10 +90,12 @@ pub enum EndReason {
     ExitedBeforeReady,
     /// The agent restarted while the server was being set up, and cannot resume it.
     AgentRestarted,
-    /// A file the spawn named could not be downloaded.
-    FetchFailed,
-    /// A file the spawn named was downloaded and has another SHA-256.
-    ChecksumMismatch,
+    /// The agent has no definition for the game of the spawn.
+    NoDefinition,
+    /// The game has no such setting, or does not admit the value.
+    SettingNotAllowed,
+    /// Every port in the game's range is taken.
+    NoFreePort,
     /// A reason this version of the protocol does not know. Never sent.
     /// A receiver reads any value a newer peer adds as this one.
     #[serde(other)]
@@ -155,8 +157,9 @@ mod tests {
             (EndReason::StartTimeout, "start_timeout"),
             (EndReason::ExitedBeforeReady, "exited_before_ready"),
             (EndReason::AgentRestarted, "agent_restarted"),
-            (EndReason::FetchFailed, "fetch_failed"),
-            (EndReason::ChecksumMismatch, "checksum_mismatch"),
+            (EndReason::NoDefinition, "no_definition"),
+            (EndReason::SettingNotAllowed, "setting_not_allowed"),
+            (EndReason::NoFreePort, "no_free_port"),
         ];
         for (reason, wire) in reasons {
             assert_eq!(serde_json::to_value(&reason).unwrap(), json!(wire));

@@ -12,12 +12,10 @@ use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use gspawn::agent::Agent;
 use gspawn::config::AgentConfig;
 use gspawn::console::Rcon;
 use gspawn::containers::{ContainerError, ContainerSpec, Containers, Image, Labelled};
-use gspawn::content::{Body, Cache, FetchFailure, Source};
 use gspawn::games::Games;
 use gspawn::host::HostFacts;
 use gspawn::link;
@@ -96,15 +94,6 @@ impl Containers for NoDocker {
     }
 }
 
-/// A source of files that has none.
-pub struct NoSource;
-
-impl Source for NoSource {
-    fn open<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<Box<dyn Body>, FetchFailure>> {
-        Box::pin(async { Err(FetchFailure::Download) })
-    }
-}
-
 /// An in-process agent for `config`, with no games, no Docker and its state in the
 /// returned directory.
 pub async fn agent(config: &AgentConfig) -> (Agent<NoDocker, Rcon>, TempDir) {
@@ -119,7 +108,6 @@ pub async fn agent(config: &AgentConfig) -> (Agent<NoDocker, Rcon>, TempDir) {
         options,
         Games::load(&state.path().join("no-games")),
         Store::open(state.path()).unwrap(),
-        Cache::open(&state.path().join("cache"), std::sync::Arc::new(NoSource)).unwrap(),
         NoDocker,
         Rcon,
     )

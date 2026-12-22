@@ -13,14 +13,12 @@ use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
-use crate::content::{Cache, FetchError, FetchFailure};
-use crate::games::{FileRefusal, GameDefinition, Games, SettingRefusal};
+use crate::games::{GameDefinition, Games, SettingRefusal};
 use crate::printable::printable;
 use crate::store::{Record, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
-    EndReason, ErrorCode, Event, GameInfo, ProtocolError, ServerState, ServerStatus, ServerSummary,
-    Spawn, SpawnFile,
+    EndReason, ErrorCode, Event, ProtocolError, ServerState, ServerStatus, ServerSummary, Spawn,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -29,7 +27,7 @@ use std::future::{Future, pending};
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -95,15 +93,11 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         options: ServersOptions,
         games: Games,
         store: Store,
-        cache: Cache,
         containers: C,
         consoles: K,
     ) -> Servers<C, K> {
         let port_free = udp_port_free;
-        Self::with_port_check(
-            options, games, store, cache, containers, consoles, port_free,
-        )
-        .await
+        Self::with_port_check(options, games, store, containers, consoles, port_free).await
     }
 
     /// `open`, with `port_free` in place of the UDP bind that tells whether a port is free on the box.
@@ -111,7 +105,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         options: ServersOptions,
         games: Games,
         store: Store,
-        cache: Cache,
         containers: C,
         consoles: K,
         port_free: fn(u16) -> bool,
@@ -131,7 +124,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             options,
             games,
             store,
-            cache,
             containers,
             consoles,
             port_free,
@@ -187,7 +179,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         game,
                         config: String::new(),
                         command: Vec::new(),
-                        files: Vec::new(),
                         console: Arc::clone(&console),
                         stop: stop_asked,
                     };
@@ -264,8 +255,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 .games
                 .get(&spawn.game)
                 .ok_or_else(|| error(ErrorCode::UnknownGame, "no such game on this agent"))?;
-            game.check_files(spawn.files.iter().map(|file| file.path.as_str()))
-                .map_err(file_refused)?;
             let live: Vec<&Entry<_>> = table
                 .values()
                 .filter(|e| !ended(&e.record.summary.state))
@@ -337,7 +326,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 game,
                 config: spawn.config,
                 command,
-                files: spawn.files,
                 console,
                 stop: stop_asked,
             }
@@ -397,9 +385,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         (servers, self.shared.events.subscribe())
     }
 
-    /// Name and version of each installed game, sorted by name.
-    pub fn games(&self) -> Vec<GameInfo> {
-        self.shared.games.info()
+    /// Name of each installed game, sorted by name.
+    pub fn games(&self) -> Vec<String> {
+        self.shared.games.names()
     }
 }
 
@@ -408,7 +396,6 @@ struct Shared<C: Containers, K: Consoles> {
     options: ServersOptions,
     games: Games,
     store: Store,
-    cache: Cache,
     containers: C,
     consoles: K,
     port_free: fn(u16) -> bool,
@@ -570,9 +557,6 @@ struct Life<C: Containers, K: Consoles> {
     /// Taken by `prepare`. Empty for a server found again after a restart, which is
     /// never started a second time.
     command: Vec<String>,
-    /// The files the broker named, with their URLs. Taken by `start`, which drops them
-    /// once they are fetched. Never saved.
-    files: Vec<SpawnFile>,
     console: Arc<K::Console>,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
     stop: watch::Receiver<bool>,
@@ -735,34 +719,21 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         self.end(end).await;
     }
 
-    /// Pulls the image, fetches the files, starts the container and watches it until the
-    /// server ends.
+    /// Pulls the image, starts the container and watches it until the server ends.
     async fn start(&mut self, game: &GameDefinition) -> End {
         let shared = Arc::clone(&self.shared);
-        // The URLs are secrets. They live in this block only, and what leaves it is each
-        // file's path in the content directory and its place on the box.
-        let fetched = {
-            let files = std::mem::take(&mut self.files);
-            let fetch = async {
-                let pulled = shared.containers.ensure_image(&game.image).await;
-                pulled.map_err(|e| End::failed(EndReason::ImagePullFailed, e.to_string(), None))?;
-                let on_box = shared.cache.fetch(&files).await.map_err(fetch_failed)?;
-                let paths = files.iter().map(|file| file.path.clone());
-                Ok::<Vec<(String, PathBuf)>, End>(paths.zip(on_box).collect())
-            };
-            tokio::select! {
-                biased;
-                () = asked_to_stop(&mut self.stop) => None,
-                fetched = fetch => Some(fetched),
-            }
+        let pulled = tokio::select! {
+            biased;
+            () = asked_to_stop(&mut self.stop) => None,
+            pulled = shared.containers.ensure_image(&game.image) => Some(pulled),
         };
-        let content = match fetched {
-            Some(Ok(content)) => content,
-            Some(Err(end)) => return end,
-            // No container exists yet, so dropping the pull and the downloads is the whole stop.
+        match pulled {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return End::failed(EndReason::ImagePullFailed, e.to_string(), None),
+            // No container exists yet, so dropping the pull is the whole stop.
             None => return self.stopped_before_start(),
-        };
-        // A stop may have arrived while the fetch finished, and the start below is not
+        }
+        // A stop may have arrived while the pull finished, and the start below is not
         // raced against one.
         if *self.stop.borrow() {
             return self.stopped_before_start();
@@ -771,7 +742,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         if let Err(e) = self.shared.commit(&self.record) {
             return End::failed(EndReason::StartFailed, unsaved(&e), None);
         }
-        let spec = match self.prepare(game, content) {
+        let spec = match self.prepare(game) {
             Ok(spec) => spec,
             Err(message) => return End::failed(EndReason::StartFailed, message, None),
         };
@@ -799,13 +770,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     }
 
     /// Writes the server directory, the broker's config and the agent's secret file,
-    /// and describes the container. `content` is each fetched file: its path in the game's
-    /// content directory and where it is on the box. The error is a message for the broker.
-    fn prepare(
-        &mut self,
-        game: &GameDefinition,
-        content: Vec<(String, PathBuf)>,
-    ) -> Result<ContainerSpec, String> {
+    /// and describes the container.
+    /// The error is a message for the broker.
+    fn prepare(&mut self, game: &GameDefinition) -> Result<ContainerSpec, String> {
         let server_id = &self.record.summary.server_id;
         let (user, owner) = run_as(game.user);
         let store = &self.shared.store;
@@ -819,13 +786,6 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         let secret = store
             .write_secret(server_id, &game.agent_config(&self.record.password), owner)
             .map_err(|e| format!("cannot write the console password file: {}", e.kind()))?;
-        // A game that takes files has a content directory. `spawn` checked the paths.
-        let content_dir = game.content_dir.as_deref().unwrap_or_default();
-        let content = content.into_iter().map(|(path, host)| Mount {
-            host,
-            container: format!("{content_dir}/{path}"),
-            read_only: true,
-        });
         Ok(ContainerSpec {
             name: container_name(server_id),
             image: game.image.clone(),
@@ -846,10 +806,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                     container: game.agent_config_mount.clone(),
                     read_only: true,
                 },
-            ]
-            .into_iter()
-            .chain(content)
-            .collect(),
+            ],
         })
     }
 
@@ -1105,11 +1062,8 @@ fn new_server_id() -> String {
     id
 }
 
-/// SHA-256 of label, game, config, each file's path and checksum, and each setting's name
-/// and value, as hex. Each part is prefixed with its length, so two different requests
+/// SHA-256 of label, game, config, and each setting's name and value, as hex. Each part is prefixed with its length, so two different requests
 /// never hash the same bytes.
-/// No URL is part of it: a retry may carry fresh ones and is still the same request.
-/// A spawn without files and settings hashes what it did before either existed.
 fn request_digest(spawn: &Spawn) -> String {
     let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
     let mut add = |part: &str| {
@@ -1119,13 +1073,9 @@ fn request_digest(spawn: &Spawn) -> String {
     for part in [&spawn.label, &spawn.game, &spawn.config] {
         add(part);
     }
-    for file in &spawn.files {
-        add(&file.path);
-        add(&file.sha256);
-    }
     for (name, value) in &spawn.settings {
-        // An empty part goes before each setting. The protocol refuses an empty file
-        // path, so a setting never reads as a file.
+        // An empty part goes before each setting. It keeps the digests that earlier
+        // versions stored valid.
         add("");
         add(name);
         add(value);
@@ -1156,15 +1106,6 @@ fn unsaved(e: &io::Error) -> String {
     format!("cannot save the server record: {}", e.kind())
 }
 
-/// The end of a server whose files could not be fetched.
-fn fetch_failed(e: FetchError) -> End {
-    let reason = match e.why {
-        FetchFailure::Checksum => EndReason::ChecksumMismatch,
-        _ => EndReason::FetchFailed,
-    };
-    End::failed(reason, e.to_string(), None)
-}
-
 /// The refusal of a spawn whose settings the game does not take.
 fn setting_refused(refusal: SettingRefusal) -> ProtocolError {
     let message = match refusal {
@@ -1174,24 +1115,6 @@ fn setting_refused(refusal: SettingRefusal) -> ProtocolError {
         }
     };
     error(ErrorCode::SettingNotAllowed, message)
-}
-
-/// The refusal of a spawn whose files the game does not take.
-fn file_refused(refusal: FileRefusal) -> ProtocolError {
-    match refusal {
-        FileRefusal::Missing(path) => error(
-            ErrorCode::MissingFile,
-            format!("the game requires the file {path}"),
-        ),
-        FileRefusal::NotAllowed(path) => error(
-            ErrorCode::FileNotAllowed,
-            format!("the game does not admit the file {path}"),
-        ),
-        FileRefusal::Twice(path) => error(
-            ErrorCode::FileNotAllowed,
-            format!("the file {path} is named twice"),
-        ),
-    }
 }
 
 fn unknown_server() -> ProtocolError {

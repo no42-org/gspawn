@@ -94,13 +94,18 @@
           "type": "string"
         },
         {
-          "const": "fetch_failed",
-          "description": "A file the spawn named could not be downloaded.",
+          "const": "no_definition",
+          "description": "The agent has no definition for the game of the spawn.",
           "type": "string"
         },
         {
-          "const": "checksum_mismatch",
-          "description": "A file the spawn named was downloaded and has another SHA-256.",
+          "const": "setting_not_allowed",
+          "description": "The game has no such setting, or does not admit the value.",
+          "type": "string"
+        },
+        {
+          "const": "no_free_port",
+          "description": "Every port in the game's range is taken.",
           "type": "string"
         },
         {
@@ -198,16 +203,6 @@
           "type": "string"
         },
         {
-          "const": "missing_file",
-          "description": "The game requires a file that the spawn does not name.",
-          "type": "string"
-        },
-        {
-          "const": "file_not_allowed",
-          "description": "The game does not admit a file's path, or the spawn names a path twice.",
-          "type": "string"
-        },
-        {
           "const": "setting_not_allowed",
           "description": "The game has no such setting, or does not admit the value.",
           "type": "string"
@@ -261,24 +256,6 @@
         }
       ]
     },
-    "GameInfo": {
-      "description": "One game an agent can run.",
-      "properties": {
-        "name": {
-          "description": "The game's name, such as \"valheim\".",
-          "type": "string"
-        },
-        "version": {
-          "description": "The version of the game definition installed on the box.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "version"
-      ],
-      "type": "object"
-    },
     "Hello": {
       "description": "What an agent tells the broker about itself when a connection opens.",
       "properties": {
@@ -300,13 +277,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "games": {
-          "description": "The games this agent can run.",
-          "items": {
-            "$ref": "#/$defs/GameInfo"
-          },
-          "type": "array"
-        },
         "max_servers": {
           "description": "The most game servers the agent runs at once.",
           "format": "uint32",
@@ -318,6 +288,13 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "packages": {
+          "description": "The packages this agent has on the box, as `repository:tag`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "protocol": {
           "$ref": "#/$defs/ProtocolVersion",
@@ -339,7 +316,7 @@
         "cores",
         "memory_bytes",
         "max_servers",
-        "games",
+        "packages",
         "servers"
       ],
       "type": "object"
@@ -735,7 +712,7 @@
           ]
         },
         "game": {
-          "description": "The name of the game definition, as listed in `hello.games[].name`.",
+          "description": "The name of the game definition, as listed in `hello.packages`.",
           "type": "string"
         },
         "label": {
@@ -804,15 +781,8 @@
           "description": "The text of the server config file.",
           "type": "string"
         },
-        "files": {
-          "description": "The files the server needs beyond its image. The agent fetches each one, checks\nits SHA-256 and mounts it read-only at `path`.",
-          "items": {
-            "$ref": "#/$defs/SpawnFile"
-          },
-          "type": "array"
-        },
         "game": {
-          "description": "The name of an installed game definition.",
+          "description": "The package to run, as `repository:tag`. A plain game name is also accepted for now.",
           "type": "string"
         },
         "label": {
@@ -839,29 +809,6 @@
       ],
       "type": "object"
     },
-    "SpawnFile": {
-      "description": "One file a server needs. Debug redacts `url`.",
-      "properties": {
-        "path": {
-          "description": "Where the game finds the file, relative to the game's content directory.",
-          "type": "string"
-        },
-        "sha256": {
-          "description": "The SHA-256 of the file, as 64 lowercase hexadecimal digits.",
-          "type": "string"
-        },
-        "url": {
-          "description": "Where the agent downloads it, over HTTP or HTTPS. A secret: it may carry its own\nauthorisation, so the agent never logs or stores it.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "path",
-        "url",
-        "sha256"
-      ],
-      "type": "object"
-    },
     "Welcome": {
       "description": "The broker's answer to an accepted hello.",
       "properties": {
@@ -882,5 +829,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.3"
+  "x-protocol-version": "0.4"
 }

@@ -9,7 +9,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 /// The protocol version this build speaks.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 3 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 4 };
 
 /// Serialises as the string "MAJOR.MINOR".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn version_round_trip() {
         let json = serde_json::to_string(&PROTOCOL_VERSION).unwrap();
-        assert_eq!(json, "\"0.3\"");
+        assert_eq!(json, "\"0.4\"");
         assert_eq!(
             serde_json::from_str::<ProtocolVersion>(&json).unwrap(),
             PROTOCOL_VERSION

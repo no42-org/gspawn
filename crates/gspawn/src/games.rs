@@ -6,9 +6,8 @@
 //! The games installed on this box, one TOML file each.
 
 use crate::printable::printable;
-use gspawn_protocol::GameInfo;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -62,15 +61,9 @@ impl Games {
         self.by_name.iter().find(|g| g.name == name).cloned()
     }
 
-    /// Name and version of each game, sorted by name, for `hello`.
-    pub fn info(&self) -> Vec<GameInfo> {
-        self.by_name
-            .iter()
-            .map(|g| GameInfo {
-                name: g.name.clone(),
-                version: g.version.clone(),
-            })
-            .collect()
+    /// The name of each game, sorted, for `hello`.
+    pub fn names(&self) -> Vec<String> {
+        self.by_name.iter().map(|g| g.name.clone()).collect()
     }
 }
 
@@ -91,16 +84,9 @@ pub struct GameDefinition {
     pub agent_config_mount: String,
     pub ready_command: String,
     pub quit_command: String,
-    /// Absolute path in the container that the `path` of a spawn's file is relative to.
-    /// `None`: the game takes no files.
-    pub content_dir: Option<String>,
     /// The container's arguments, each as the pieces it is put together from.
     command: Vec<Vec<Piece>>,
     password_line: String,
-    /// Paths every spawn must name.
-    required_files: Vec<String>,
-    /// Patterns for the other paths a spawn may name.
-    allowed_files: Vec<String>,
     /// The startup settings a spawn may set, by name. The command names each as `{name}`.
     settings: BTreeMap<String, Setting>,
 }
@@ -139,46 +125,7 @@ pub enum SettingRefusal {
     BadValue(String),
 }
 
-/// Why a game does not take the files of a spawn. Each holds the path in question.
-#[derive(Debug, PartialEq)]
-pub enum FileRefusal {
-    /// A required file the spawn does not name.
-    Missing(String),
-    /// A path that is not a plain relative path, or that no rule of the game admits.
-    NotAllowed(String),
-    /// A path the spawn names twice.
-    Twice(String),
-}
-
 impl GameDefinition {
-    /// Checks the paths of a spawn's files against this definition: each is a plain
-    /// relative path that is required or matches an allowed pattern, none appears twice,
-    /// and every required file is among them.
-    pub fn check_files<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), FileRefusal> {
-        let mut named = BTreeSet::new();
-        for path in paths {
-            let admitted = self.required_files.iter().any(|r| r == path)
-                || self.allowed_files.iter().any(|p| matches(p, path));
-            if !plain_relative(path) || !admitted {
-                return Err(FileRefusal::NotAllowed(path.into()));
-            }
-            if !named.insert(path) {
-                return Err(FileRefusal::Twice(path.into()));
-            }
-        }
-        match self
-            .required_files
-            .iter()
-            .find(|r| !named.contains(r.as_str()))
-        {
-            Some(missing) => Err(FileRefusal::Missing(missing.clone())),
-            None => Ok(()),
-        }
-    }
-
     /// The container's argument list for a server on `port` with the spawn's `settings`.
     /// A setting the spawn leaves out takes its default.
     pub fn command(
@@ -235,11 +182,6 @@ struct Raw {
     quit_command: String,
     password_line: String,
     command: Vec<String>,
-    content_dir: Option<String>,
-    #[serde(default)]
-    required_files: Vec<RawRequired>,
-    #[serde(default)]
-    allowed_files: Vec<String>,
     #[serde(default)]
     settings: BTreeMap<String, RawSetting>,
 }
@@ -250,15 +192,6 @@ struct RawSetting {
     default: String,
     values: Option<Vec<String>>,
     free: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRequired {
-    path: String,
-    /// For the operator who reads the file. The agent does not use it.
-    #[serde(rename = "description")]
-    _description: String,
 }
 
 #[derive(Deserialize)]
@@ -381,23 +314,6 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
     if raw.password_line.matches("{password}").count() != 1 {
         return Err("needs exactly one {password} in password_line".into());
     }
-    let required_files: Vec<String> = raw.required_files.into_iter().map(|r| r.path).collect();
-    match &raw.content_dir {
-        Some(dir) if !dir.starts_with('/') => {
-            return Err("has a content_dir that is not absolute".into());
-        }
-        None if !required_files.is_empty() || !raw.allowed_files.is_empty() => {
-            return Err("names files but has no content_dir".into());
-        }
-        _ => {}
-    }
-    if !required_files
-        .iter()
-        .chain(&raw.allowed_files)
-        .all(|path| plain_relative(path))
-    {
-        return Err("has a file path or pattern that is not a plain relative path".into());
-    }
     Ok(GameDefinition {
         name: raw.name,
         version: raw.version,
@@ -410,11 +326,8 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
         agent_config_mount: raw.agent_config_mount,
         ready_command: raw.ready_command,
         quit_command: raw.quit_command,
-        content_dir: raw.content_dir,
         command,
         password_line: raw.password_line,
-        required_files,
-        allowed_files: raw.allowed_files,
         settings,
     })
 }
@@ -449,39 +362,6 @@ fn allowed_value(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
-
-/// True for a relative path whose components are all names: none is empty, `.` or `..`.
-/// So the path stays below the directory it is joined to, and has one spelling.
-fn plain_relative(path: &str) -> bool {
-    path.split('/')
-        .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-/// True when `path` matches `pattern`, component by component.
-/// A `*` in the pattern matches any run of characters inside one component.
-fn matches(pattern: &str, path: &str) -> bool {
-    let (mut patterns, mut parts) = (pattern.split('/'), path.split('/'));
-    loop {
-        match (patterns.next(), parts.next()) {
-            (Some(pattern), Some(part)) if matches_component(pattern, part) => {}
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
-
-fn matches_component(pattern: &str, part: &str) -> bool {
-    let Some((before, after)) = pattern.split_once('*') else {
-        return pattern == part;
-    };
-    let Some(rest) = part.strip_prefix(before) else {
-        return false;
-    };
-    // The star takes any run, so try every place the rest of the pattern could start.
-    (0..=rest.len())
-        .filter(|&at| rest.is_char_boundary(at))
-        .any(|at| matches_component(after, &rest[at..]))
 }
 
 #[cfg(test)]
@@ -533,62 +413,6 @@ command = ["/bin/arena", "--port", "{port}"]
         assert_eq!(game.ports, 27960..=27999);
     }
 
-    fn shipped(name: &str) -> Arc<GameDefinition> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games");
-        Games::load(&dir).get(name).expect("the game is shipped")
-    }
-
-    /// The nine files of a patched Quake 3, as a spawn names them.
-    fn quake3_paks() -> Vec<String> {
-        (0..=8).map(|n| format!("baseq3/pak{n}.pk3")).collect()
-    }
-
-    #[test]
-    fn the_shipped_quake3_definition_loads() {
-        let game = shipped("quake3");
-        assert_eq!(game.console, gcon::Game::Quake3);
-        assert_eq!(game.content_dir.as_deref(), Some("/usr/lib/ioquake3"));
-    }
-
-    #[test]
-    fn the_quake3_command_takes_fs_game_and_dedicated() {
-        let game = shipped("quake3");
-        let command = game.command(27960, &BTreeMap::new()).unwrap().join(" ");
-        assert!(command.contains("+set fs_game baseq3"), "{command}");
-        assert!(command.contains("+set dedicated 1"), "{command}");
-        let chosen = BTreeMap::from([
-            ("fs_game".to_string(), "cpma".to_string()),
-            ("dedicated".to_string(), "2".to_string()),
-        ]);
-        let command = game.command(27960, &chosen).unwrap().join(" ");
-        assert!(command.contains("+set fs_game cpma"), "{command}");
-        assert!(command.contains("+set dedicated 2"), "{command}");
-        let outside = BTreeMap::from([("fs_game".to_string(), "../x".to_string())]);
-        assert_eq!(
-            game.command(27960, &outside),
-            Err(SettingRefusal::BadValue("fs_game".into()))
-        );
-    }
-
-    #[test]
-    fn quake3_requires_its_game_data_and_admits_pk3_only() {
-        let game = shipped("quake3");
-        let paks = quake3_paks();
-        let with = |extra: &'static str| paks.iter().map(String::as_str).chain([extra]);
-        assert_eq!(
-            game.check_files(paks[1..].iter().map(String::as_str)),
-            Err(FileRefusal::Missing("baseq3/pak0.pk3".into()))
-        );
-        assert_eq!(game.check_files(paks.iter().map(String::as_str)), Ok(()));
-        assert_eq!(game.check_files(with("cpma/z-cpma-pak150.pk3")), Ok(()));
-        for refused in ["cpma/qagamex86_64.so", "baseq3/server.cfg", "extra.pk3"] {
-            assert_eq!(
-                game.check_files(with(refused)),
-                Err(FileRefusal::NotAllowed(refused.into()))
-            );
-        }
-    }
-
     #[test]
     fn the_command_carries_the_port_twice_and_no_password() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games");
@@ -608,7 +432,7 @@ command = ["/bin/arena", "--port", "{port}"]
             ("b.toml", VALID),
             ("c.toml", &unknown),
         ]);
-        assert_eq!(games.info().len(), 1);
+        assert_eq!(games.names().len(), 1);
         assert!(games.get("arena").is_some());
     }
 
@@ -675,7 +499,7 @@ command = ["/bin/arena", "--port", "{port}"]
         ];
         for (what, text) in &cases {
             assert!(load(&[("g.toml", text)]).get("arena").is_none(), "{what}");
-            assert!(load(&[("g.toml", text)]).info().is_empty(), "{what}");
+            assert!(load(&[("g.toml", text)]).names().is_empty(), "{what}");
         }
         // The unchanged base is valid, so each case above fails for its own reason.
         assert!(load(&[("g.toml", VALID)]).get("arena").is_some());
@@ -706,149 +530,17 @@ command = ["/bin/arena", "--port", "{port}"]
     #[test]
     fn a_missing_directory_gives_no_games() {
         let games = Games::load(Path::new("/nonexistent/gspawn-games"));
-        assert!(games.info().is_empty());
+        assert!(games.names().is_empty());
     }
 
     #[test]
-    fn info_is_sorted_by_name() {
+    fn names_are_sorted() {
         let b = VALID.replace("name = \"arena\"", "name = \"b-game\"");
         let a = VALID.replace("name = \"arena\"", "name = \"a-game\"");
         let games = load(&[("1.toml", &b), ("2.toml", &a)]);
-        let names: Vec<_> = games.info().into_iter().map(|g| g.name).collect();
-        assert_eq!(names, ["a-game", "b-game"]);
+        assert_eq!(games.names(), ["a-game", "b-game"]);
     }
 
-    const CONTENT: &str = r#"
-content_dir = "/content"
-required_files = [{ path = "baseq3/pak0.pk3", description = "the game data" }]
-allowed_files = ["*/*.pk3"]
-"#;
-
-    fn with_content() -> GameDefinition {
-        parse(&format!("{VALID}{CONTENT}")).unwrap()
-    }
-
-    #[test]
-    fn a_definition_without_content_keys_loads_and_takes_no_files() {
-        let game = parse(VALID).unwrap();
-        assert_eq!(game.content_dir, None);
-        assert_eq!(game.check_files([]), Ok(()));
-        assert_eq!(
-            game.check_files(["baseoa/a.pk3"]),
-            Err(FileRefusal::NotAllowed("baseoa/a.pk3".into()))
-        );
-    }
-
-    #[test]
-    fn a_definition_with_files_needs_a_content_dir() {
-        for keys in [
-            "allowed_files = [\"*/*.pk3\"]\n",
-            "required_files = [{ path = \"a/b.pk3\", description = \"d\" }]\n",
-        ] {
-            let reason = parse(&format!("{VALID}{keys}")).err().expect("a refusal");
-            assert_eq!(reason, "names files but has no content_dir");
-        }
-    }
-
-    #[test]
-    fn a_content_dir_must_be_absolute() {
-        let reason = parse(&format!("{VALID}content_dir = \"content\"\n")).err();
-        assert_eq!(reason.unwrap(), "has a content_dir that is not absolute");
-    }
-
-    #[test]
-    fn a_required_path_or_a_pattern_that_leaves_the_directory_is_refused() {
-        let content = "content_dir = \"/content\"\n";
-        for keys in [
-            "required_files = [{ path = \"../pak0.pk3\", description = \"d\" }]\n",
-            "required_files = [{ path = \"/pak0.pk3\", description = \"d\" }]\n",
-            "required_files = [{ path = \"\", description = \"d\" }]\n",
-            "allowed_files = [\"../*.pk3\"]\n",
-            "allowed_files = [\"/*/*.pk3\"]\n",
-            "allowed_files = [\"a//*.pk3\"]\n",
-            "allowed_files = [\"./*.pk3\"]\n",
-        ] {
-            let reason = parse(&format!("{VALID}{content}{keys}")).err();
-            assert_eq!(
-                reason.as_deref(),
-                Some("has a file path or pattern that is not a plain relative path"),
-                "{keys}"
-            );
-        }
-    }
-
-    #[test]
-    fn required_and_allowed_files_pass() {
-        let game = with_content();
-        assert_eq!(game.content_dir.as_deref(), Some("/content"));
-        assert_eq!(
-            game.check_files(["baseq3/pak0.pk3", "cpma/z-cpma.pk3"]),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn a_missing_required_file_is_named() {
-        assert_eq!(
-            with_content().check_files(["cpma/z-cpma.pk3"]),
-            Err(FileRefusal::Missing("baseq3/pak0.pk3".into()))
-        );
-    }
-
-    #[test]
-    fn a_path_that_no_rule_admits_is_refused() {
-        let game = with_content();
-        for path in [
-            "/etc/passwd",
-            "../x.pk3",
-            "baseq3/../x.pk3",
-            "baseq3//pak0.pk3",
-            "./baseq3/pak0.pk3",
-            "baseq3/lib.so",
-            "a/b/c.pk3",
-            "pak0.pk3",
-            "baseq3/pak0.pk3/",
-            "",
-        ] {
-            assert_eq!(
-                game.check_files(["baseq3/pak0.pk3", path]),
-                Err(FileRefusal::NotAllowed(path.into())),
-                "{path}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_path_named_twice_is_refused() {
-        assert_eq!(
-            with_content().check_files(["baseq3/pak0.pk3", "baseq3/pak0.pk3"]),
-            Err(FileRefusal::Twice("baseq3/pak0.pk3".into()))
-        );
-    }
-
-    #[test]
-    fn a_star_matches_inside_one_component_only() {
-        let game = parse(&format!(
-            "{VALID}content_dir = \"/c\"\nallowed_files = [\"base/map-*.pk3\"]\n"
-        ))
-        .unwrap();
-        assert_eq!(
-            game.check_files(["base/map-dm1.pk3", "base/map-.pk3"]),
-            Ok(())
-        );
-        for path in [
-            "base/dm1.pk3",
-            "base/map-a/b.pk3",
-            "other/map-a.pk3",
-            "base/map-a.pk3x",
-        ] {
-            assert_eq!(
-                game.check_files([path]),
-                Err(FileRefusal::NotAllowed(path.into())),
-                "{path}"
-            );
-        }
-    }
     const SETTINGS_COMMAND: &str = r#"command = ["/bin/arena", "--port", "{port}", "+set", "dedicated", "{dedicated}", "+set", "fs_game", "{fs_game}"]"#;
 
     const SETTINGS: &str = r#"

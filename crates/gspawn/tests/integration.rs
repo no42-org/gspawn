@@ -20,8 +20,7 @@ use bollard::query_parameters::{
 };
 use gspawn::containers::LABEL_AGENT;
 use gspawn_devbroker::DevBroker;
-use gspawn_protocol::{Call, ErrorCode, Outcome, ReplyBody, ServerState, Spawn, SpawnFile};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use gspawn_protocol::{Call, ErrorCode, Outcome, ReplyBody, ServerState, Spawn};
 
 mod common;
 use common::{AgentProcess, NO_DOCKER, next_hello, start_broker, wait_for_state};
@@ -128,7 +127,6 @@ fn spawn_call(key: &str, config: &str) -> Call {
         label: "integration".into(),
         game: "openarena".into(),
         config: config.into(),
-        files: Vec::new(),
         settings: BTreeMap::new(),
     })
 }
@@ -409,159 +407,6 @@ async fn a_spawn_without_docker_fails_cleanly() {
         panic!("expected a list reply");
     };
     assert!(servers.iter().any(|s| s.server_id == server_id));
-}
-
-/// A `.pk3` that holds the one file `gspawn-test.txt`: a zip archive without compression.
-/// The engine skips an archive with no file in it.
-const TEST_PK3: &[u8] =
-    b"\x50\x4b\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x21\x5c\x31\x73\x96\x6e\x07\x00\
-    \x00\x00\x07\x00\x00\x00\x0f\x00\x00\x00\x67\x73\x70\x61\x77\x6e\x2d\x74\x65\x73\
-    \x74\x2e\x74\x78\x74\x67\x73\x70\x61\x77\x6e\x0a\x50\x4b\x01\x02\x14\x03\x14\x00\
-    \x00\x00\x00\x00\x00\x00\x21\x5c\x31\x73\x96\x6e\x07\x00\x00\x00\x07\x00\x00\x00\
-    \x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xa4\x01\x00\x00\x00\x00\x67\x73\
-    \x70\x61\x77\x6e\x2d\x74\x65\x73\x74\x2e\x74\x78\x74\x50\x4b\x05\x06\x00\x00\x00\
-    \x00\x01\x00\x01\x00\x3d\x00\x00\x00\x34\x00\x00\x00\x00\x00";
-
-/// Serves `TEST_PK3` to every request on 127.0.0.1 and returns the URL of a file there.
-/// The path holds a word that must never show up in the agent's log.
-async fn serve_pk3() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/presigned-s3cret/zz.pk3",
-        listener.local_addr().unwrap()
-    );
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut read = Vec::new();
-            while !read.windows(4).any(|w| w == b"\r\n\r\n") {
-                let mut buffer = [0u8; 1024];
-                match socket.read(&mut buffer).await {
-                    Ok(n) if n > 0 => read.extend_from_slice(&buffer[..n]),
-                    _ => break,
-                }
-            }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                TEST_PK3.len()
-            );
-            let _ = socket.write_all(head.as_bytes()).await;
-            let _ = socket.write_all(TEST_PK3).await;
-        }
-    });
-    url
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// A spawn of `CONFIG` with the one file `baseoa/zz-gspawn-test.pk3`.
-fn spawn_with_file(key: &str, url: &str, sha256: String) -> Call {
-    let Call::Spawn(mut spawn) = spawn_call(key, CONFIG) else {
-        unreachable!();
-    };
-    spawn.files = vec![SpawnFile {
-        path: "baseoa/zz-gspawn-test.pk3".into(),
-        url: url.into(),
-        sha256,
-    }];
-    Call::Spawn(spawn)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_spawn_fetches_a_file_and_mounts_it_read_only() {
-    let broker = start_broker().await;
-    let mut agent = agent(&broker, "trace", &[]).await;
-    let mut events = broker.events();
-    let url = serve_pk3().await;
-
-    let call = spawn_with_file("k-file", &url, sha256_hex(TEST_PK3));
-    let ReplyBody::Spawn { server_id } = result(request(&broker, &agent, call).await) else {
-        panic!("expected a spawn reply");
-    };
-    wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
-
-    let container = container_of(&agent, &server_id);
-    let found = inspect(&container).await.expect("the container exists");
-    let mount = found
-        .mounts
-        .unwrap_or_default()
-        .into_iter()
-        .find(|m| {
-            m.destination.as_deref() == Some("/usr/lib/openarena-server/baseoa/zz-gspawn-test.pk3")
-        })
-        .expect("the file is mounted");
-    assert_eq!(mount.rw, Some(false));
-    assert!(
-        mount
-            .source
-            .is_some_and(|s| s.ends_with(&format!("/cache/{}", sha256_hex(TEST_PK3))))
-    );
-    // The engine found the file in its game directory.
-    let call = Call::Command {
-        server_id: server_id.clone(),
-        command: "path".into(),
-    };
-    let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
-        panic!("expected a command reply");
-    };
-    assert!(
-        output.contains("baseoa/zz-gspawn-test.pk3 (1 files)"),
-        "{output}"
-    );
-
-    let stop = Call::Stop {
-        server_id: server_id.clone(),
-    };
-    assert_eq!(
-        result(request(&broker, &agent, stop).await),
-        ReplyBody::Stop
-    );
-    let stderr = agent.terminate().await;
-    assert!(!stderr.contains("s3cret"), "the URL is in the log");
-    let authority = url
-        .strip_prefix("http://")
-        .unwrap()
-        .split('/')
-        .next()
-        .unwrap();
-    let port = authority.rsplit(':').next().unwrap();
-    assert!(
-        !stderr.contains(authority) && !stderr.contains(&format!("port={port}")),
-        "the host of the URL is in the log"
-    );
-    assert!(!record(&agent, &server_id).to_string().contains("s3cret"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_spawn_with_a_wrong_checksum_fails() {
-    let broker = start_broker().await;
-    let agent = agent(&broker, "info", &[]).await;
-    let mut events = broker.events();
-    let url = serve_pk3().await;
-
-    let call = spawn_with_file("k-bad-sum", &url, sha256_hex(b"another file"));
-    let ReplyBody::Spawn { server_id } = result(request(&broker, &agent, call).await) else {
-        panic!("expected a spawn reply");
-    };
-    let failed = wait_for_state(&mut events, &server_id, ServerState::Failed, EVENT_WITHIN).await;
-    assert_eq!(
-        failed.reason,
-        Some(gspawn_protocol::EndReason::ChecksumMismatch)
-    );
-    assert_eq!(
-        failed.message.as_deref(),
-        Some("cannot fetch baseoa/zz-gspawn-test.pk3: the checksum does not match")
-    );
-    assert_eq!(
-        record(&agent, &server_id)["container_id"],
-        serde_json::Value::Null
-    );
 }
 
 /// The value the engine reports for the cvar `dedicated`.

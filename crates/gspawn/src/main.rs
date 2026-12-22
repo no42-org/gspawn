@@ -13,7 +13,6 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
-use gspawn::content::{Cache, Http};
 use gspawn::games::Games;
 use gspawn::host::HostFacts;
 use gspawn::link;
@@ -22,11 +21,7 @@ use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::Level;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(version, about = "The gspawn agent")]
@@ -82,16 +77,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_env("GSPAWN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    // The HTTP connection code logs the host and port of every URL at debug. The URL of
-    // a file is a secret, so that code never logs below info, whatever GSPAWN_LOG says.
-    // A directive added to the filter cannot do this: a longer target in GSPAWN_LOG wins.
-    let no_url =
-        filter_fn(|meta| !meta.target().starts_with("hyper_util") || *meta.level() <= Level::INFO);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        .finish()
-        .with(no_url)
         .init();
     match Cli::parse().command {
         Command::Up {
@@ -208,11 +196,7 @@ async fn run(
         keep_ended,
     };
     let games = Games::load(games_dir);
-    let cache_dir = state_dir.join("cache");
-    let cache = Http::new()
-        .and_then(|http| Cache::open(&cache_dir, Arc::new(http)))
-        .map_err(|e| format!("cannot open the file cache {}: {e}", cache_dir.display()))?;
-    let servers = Servers::open(options, games, store, cache, Docker::local(), Rcon).await;
+    let servers = Servers::open(options, games, store, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));
     tokio::select! {
         never = link::run(&config, &trust, agent) => match never {},

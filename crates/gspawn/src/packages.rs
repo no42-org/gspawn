@@ -353,11 +353,25 @@ impl Registries {
     }
 
     /// The package name of `image`, when `image` is a package under one of the prefixes.
+    /// `image` is a name as Docker lists it on the box.
     pub fn package_of<'a>(&self, image: &'a str) -> Option<&'a str> {
-        self.prefixes
-            .iter()
-            .filter_map(|prefix| image.strip_prefix(prefix.as_str())?.strip_prefix('/'))
-            .find(|package| is_package_name(package))
+        // An official image of Docker Hub is listed without a path.
+        let (path, package) = image.rsplit_once('/').unwrap_or(("", image));
+        let trusted = self.prefixes.iter().any(|prefix| listed(prefix) == path);
+        (trusted && is_package_name(package)).then_some(package)
+    }
+}
+
+/// `prefix` as Docker spells it in the name of an image on the box.
+/// Docker leaves the host of Docker Hub out of such a name, and `library` after that host.
+fn listed(prefix: &str) -> &str {
+    let hub = ["docker.io", "index.docker.io"]
+        .iter()
+        .find_map(|host| prefix.strip_prefix(host));
+    match hub {
+        Some("" | "/library") => "",
+        Some(path) if path.starts_with('/') => &path[1..],
+        _ => prefix,
     }
 }
 
@@ -577,6 +591,28 @@ command = ["/bin/arena", "--port", "{port}"]
             registries.package_of("code.no42.org/mcl2k/quake3-ioq3"),
             None
         );
+    }
+
+    #[test]
+    fn a_docker_hub_package_is_known_by_the_name_docker_lists() {
+        for (prefix, listed) in [
+            ("docker.io/mcl2k", "mcl2k/arena:1"),
+            ("index.docker.io/mcl2k", "mcl2k/arena:1"),
+            ("docker.io/library", "arena:1"),
+            ("docker.io", "arena:1"),
+        ] {
+            let registries = Registries::new(vec![prefix.into()]).unwrap();
+            assert_eq!(registries.package_of(listed), Some("arena:1"), "{prefix}");
+            assert_eq!(registries.package_of("other/arena:1"), None, "{prefix}");
+        }
+        // A host that only starts like Docker Hub keeps its name on the box.
+        let other = Registries::new(vec!["docker.io.example/mcl2k".into()]).unwrap();
+        assert_eq!(other.package_of("mcl2k/arena:1"), None);
+        assert_eq!(
+            other.package_of("docker.io.example/mcl2k/arena:1"),
+            Some("arena:1")
+        );
+        assert_eq!(two().package_of("arena:1"), None);
     }
 
     #[test]

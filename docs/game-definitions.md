@@ -83,16 +83,18 @@ free = true
 | **`free`** | boolean | `true`: the setting takes any value the rule below admits. |
 
 A setting has either `values` or `free = true`, never both.
+`free = false` is refused: leave the key out.
 Its name is 1 to 64 characters from `a-z`, `0-9` and `_`, and it is not `port`.
 The command must name every setting as `{name}` at least once.
 
-Every value follows one rule: 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, and the first is not a dot.
+Every value follows one rule: 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, and the first is neither a dot nor a dash.
 The rule holds for a `default`, for each entry in `values` and for a free value in a `spawn`.
 A definition that breaks it does not load.
 The rule is fixed and not a pattern in the definition, so a definition cannot get it wrong.
 ioquake3 joins its arguments with spaces and starts a new command at every `+`.
 A value without a space and without a `+` stays one word of one command.
 A value that names a directory, such as `fs_game`, cannot be `.` or `..`.
+A value never reads as an option of the engine, because it does not start with a dash.
 
 The agent refuses a `spawn` with a setting the definition does not declare, or with a value the setting does not take, with `setting_not_allowed`.
 

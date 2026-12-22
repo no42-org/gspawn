@@ -94,7 +94,8 @@ pub struct GameDefinition {
     /// Absolute path in the container that the `path` of a spawn's file is relative to.
     /// `None`: the game takes no files.
     pub content_dir: Option<String>,
-    command: Vec<String>,
+    /// The container's arguments, each as the pieces it is put together from.
+    command: Vec<Vec<Piece>>,
     password_line: String,
     /// Paths every spawn must name.
     required_files: Vec<String>,
@@ -102,6 +103,15 @@ pub struct GameDefinition {
     allowed_files: Vec<String>,
     /// The startup settings a spawn may set, by name. The command names each as `{name}`.
     settings: BTreeMap<String, Setting>,
+}
+
+/// One piece of a command argument.
+enum Piece {
+    Text(String),
+    /// `{port}`: the server's port.
+    Port,
+    /// `{name}`: the value of the setting `name`.
+    Setting(String),
 }
 
 /// One startup setting of a game.
@@ -185,14 +195,19 @@ impl GameDefinition {
             }
         }
         let port = port.to_string();
-        let filled = |arg: &String| {
-            // No value holds a brace, so one replacement never feeds the next.
-            let mut arg = arg.replace("{port}", &port);
-            for (name, setting) in &self.settings {
-                let value = settings.get(name).unwrap_or(&setting.default);
-                arg = arg.replace(&placeholder(name), value);
+        let filled = |arg: &Vec<Piece>| {
+            let mut filled = String::new();
+            for piece in arg {
+                filled.push_str(match piece {
+                    Piece::Text(text) => text,
+                    Piece::Port => &port,
+                    // `parse` keeps only pieces that name a declared setting.
+                    Piece::Setting(name) => {
+                        settings.get(name).unwrap_or(&self.settings[name].default)
+                    }
+                });
             }
-            arg
+            filled
         };
         Ok(self.command.iter().map(filled).collect())
     }
@@ -344,31 +359,24 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
         };
         // A listed value follows the rule of a free one, so no definition can admit a
         // value that starts a second command on the engine's command line.
-        let listed = setting.values.iter().flatten();
-        if !listed.chain([&setting.default]).all(|v| allowed_value(v))
-            || !setting.admits(&setting.default)
-        {
+        let mut listed = setting.values.iter().flatten();
+        if !listed.all(|v| allowed_value(v)) || !setting.admits(&setting.default) {
             return Err("has a setting with a default or value that is not allowed".into());
-        }
-        if !raw
-            .command
-            .iter()
-            .any(|arg| arg.contains(&placeholder(&name)))
-        {
-            return Err("has a setting the command does not use".into());
         }
         settings.insert(name, setting);
     }
-    // `{port}` and the name of each setting are the placeholders of a command argument.
-    let known_placeholders = |arg: &String| {
-        let mut rest = arg.replace("{port}", "");
-        for name in settings.keys() {
-            rest = rest.replace(&placeholder(name), "");
-        }
-        !rest.contains(['{', '}'])
-    };
-    if raw.command.is_empty() || !raw.command.iter().all(known_placeholders) {
+    let command: Option<Vec<Vec<Piece>>> = (raw.command.iter())
+        .map(|arg| pieces(arg, &settings))
+        .collect();
+    let Some(command) = command.filter(|command| !command.is_empty()) else {
         return Err("has an empty command or an unknown placeholder in it".into());
+    };
+    let used = |name: &String| {
+        let names = |piece: &Piece| matches!(piece, Piece::Setting(n) if n == name);
+        command.iter().flatten().any(names)
+    };
+    if !settings.keys().all(used) {
+        return Err("has a setting the command does not use".into());
     }
     if raw.password_line.matches("{password}").count() != 1 {
         return Err("needs exactly one {password} in password_line".into());
@@ -403,7 +411,7 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
         ready_command: raw.ready_command,
         quit_command: raw.quit_command,
         content_dir: raw.content_dir,
-        command: raw.command,
+        command,
         password_line: raw.password_line,
         required_files,
         allowed_files: raw.allowed_files,
@@ -411,17 +419,33 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
     })
 }
 
-/// How a command argument names the setting `name`.
-fn placeholder(name: &str) -> String {
-    format!("{{{name}}}")
+/// Splits a command argument at its placeholders: `{port}` and `{name}` for each of
+/// `settings`. `None` when a `{` or `}` is not part of one of those.
+fn pieces(arg: &str, settings: &BTreeMap<String, Setting>) -> Option<Vec<Piece>> {
+    let mut pieces = Vec::new();
+    let mut rest = arg;
+    while let Some((text, after)) = rest.split_once('{') {
+        let (name, after) = after.split_once('}')?;
+        pieces.push(Piece::Text(text.into()));
+        pieces.push(match name {
+            "port" => Piece::Port,
+            name if settings.contains_key(name) => Piece::Setting(name.into()),
+            _ => return None,
+        });
+        rest = after;
+    }
+    pieces.push(Piece::Text(rest.into()));
+    let stray = |piece: &Piece| matches!(piece, Piece::Text(text) if text.contains('}'));
+    (!pieces.iter().any(stray)).then_some(pieces)
 }
 
 /// The one rule for the value of a setting: 1 to 64 characters from `A-Z a-z 0-9 _ - .`,
-/// and the first is not a dot. Such a value is one word to the engine. It cannot start a
-/// second command, and as a directory name it stays where it is.
+/// and the first is a letter, a digit or `_`. Such a value is one word to the engine. It
+/// cannot start a second command, it does not read as an option, and as a directory name
+/// it stays where it is.
 fn allowed_value(value: &str) -> bool {
     (1..=64).contains(&value.len())
-        && !value.starts_with('.')
+        && !value.starts_with(['.', '-'])
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -835,7 +859,7 @@ free = true
     fn a_free_value_follows_the_fixed_rule() {
         let game = with_settings();
         let longest = "v".repeat(64);
-        for value in ["cpma", "osp-1.03", "A_b.c", "-x", &longest] {
+        for value in ["cpma", "osp-1.03", "A_b.c", "x-", &longest] {
             let command = game.command(105, &settings(&[("fs_game", value)]));
             assert_eq!(command.unwrap().last().unwrap(), value);
         }
@@ -850,6 +874,33 @@ free = true
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_free_value_does_not_start_with_a_dash() {
+        let refusal = with_settings().command(105, &settings(&[("fs_game", "--option")]));
+        assert_eq!(refusal, Err(SettingRefusal::BadValue("fs_game".into())));
+    }
+
+    #[test]
+    fn a_placeholder_inside_a_placeholder_is_refused() {
+        let tables = "[settings.a]\ndefault = \"1\"\nfree = true\n\
+                      [settings.b]\ndefault = \"1\"\nfree = true\n";
+        for nested in ["X{b{a}}", "Y{a{port}}", "{a", "a}", "{}", "}{a}{"] {
+            let command =
+                format!(r#"command = ["/bin/arena", "{{port}}", "{{a}}", "{{b}}", "{nested}"]"#);
+            let reason = parse(&format!("{}\n{tables}", with("command", &command))).err();
+            assert_eq!(
+                reason.as_deref(),
+                Some("has an empty command or an unknown placeholder in it"),
+                "{nested}"
+            );
+        }
+        // Two placeholders and text in one argument are fine.
+        let command = r#"command = ["/bin/arena", "{port}:{a}-{b}.{a}"]"#;
+        let game = parse(&format!("{}\n{tables}", with("command", command))).unwrap();
+        let command = game.command(105, &settings(&[("a", "x")])).unwrap();
+        assert_eq!(command[1], "105:x-1.x");
     }
 
     #[test]

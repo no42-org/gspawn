@@ -202,8 +202,13 @@ fn error_code(outcome: Outcome) -> ErrorCode {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_is_spawned_used_and_stopped() {
     let broker = start_broker().await;
-    let mut agent = agent(&broker, "trace", &[]).await;
     let mut events = broker.events();
+    let mut agent = agent(&broker, "trace", &[]).await;
+    let hello = next_hello(&mut events, EVENT_WITHIN).await;
+    assert!(
+        hello.packages.iter().any(|p| p == "gspawn-openarena:1"),
+        "{hello:?}"
+    );
 
     let server_id = spawn(&broker, &agent, "k-used").await;
     let ready = wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
@@ -525,6 +530,11 @@ async fn a_server_is_found_again_without_its_image_tag() {
     assert_eq!(
         listed.map(|s| &s.state),
         Some(&ServerState::Ready),
+        "{hello:?}"
+    );
+    // The image has no tag left, so it names no package.
+    assert!(
+        !hello.packages.iter().any(|p| p == "gspawn-openarena:1"),
         "{hello:?}"
     );
     let call = Call::Command {

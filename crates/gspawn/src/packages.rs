@@ -324,18 +324,20 @@ impl Registries {
     /// Checks each prefix.
     /// A prefix starts with a registry host: its first `/`-separated component holds a `.`
     /// or a `:`, or is `localhost`.
-    /// A prefix is not empty, does not end in `/` and holds no whitespace or uppercase letter.
+    /// A prefix is not empty, does not end in `/`, holds no `//` and holds no whitespace or
+    /// uppercase letter.
     /// No prefix at all is valid: the agent then trusts no registry.
+    /// A refusal names the prefix, made printable.
     pub fn new(prefixes: Vec<String>) -> Result<Registries, String> {
         for prefix in &prefixes {
             let host = prefix.split('/').next().unwrap_or_default();
             let has_host = host.contains(['.', ':']) || host == "localhost";
-            let plain = !prefix.ends_with('/')
+            let plain = !prefix.split('/').any(str::is_empty)
                 && !prefix.contains(|c: char| c.is_whitespace() || c.is_uppercase());
             if !has_host || !plain {
                 return Err(format!(
-                    "the registry prefix {} must be lowercase text without whitespace, \
-                     must not end in /, and must start with a registry host",
+                    "the registry prefix \"{}\" must be lowercase text without whitespace, \
+                     must not end in / or hold //, and must start with a registry host",
                     printable(prefix)
                 ));
             }
@@ -529,12 +531,12 @@ command = ["/bin/arena", "--port", "{port}"]
             "code.no42.org/mcl2k/",
             "Code.no42.org/mcl2k",
             "code.no42.org/ mcl2k",
+            "ghcr.io//x",
+            "Ghcr.io/\u{1b}[2J",
         ] {
             let reason = Registries::new(vec![bad.into()]).err().unwrap();
-            assert!(
-                reason.contains("registry host") || reason.contains("prefix"),
-                "{bad}: {reason}"
-            );
+            let named = format!("the registry prefix \"{}\" ", printable(bad));
+            assert!(reason.starts_with(&named), "{bad:?}: {reason}");
         }
     }
 

@@ -399,6 +399,10 @@ fn run_refuses_a_prefix_without_a_registry_host() {
             .code(2);
         let stderr = stderr(&out);
         assert!(stderr.contains("invalid --registry"), "{prefix}: {stderr}");
+        assert!(
+            stderr.contains(&format!("\"{prefix}\"")),
+            "{prefix}: {stderr}"
+        );
     }
 }
 

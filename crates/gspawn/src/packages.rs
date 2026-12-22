@@ -367,11 +367,18 @@ pub enum ResolveError {
 /// The images on the box come first. Only when none is there does it pull each prefix in turn.
 /// The first image found is final: its label decides, and no later prefix is tried.
 /// A failed lookup ends the call without a pull.
+/// A `package` that is not a package name is not found, and Docker is not asked.
 pub async fn resolve(
     containers: &impl Containers,
     registries: &Registries,
     package: &str,
 ) -> Result<Package, ResolveError> {
+    if !is_package_name(package) {
+        return Err(ResolveError::NotFound(format!(
+            "{} is not a package name",
+            printable(package)
+        )));
+    }
     let names = registries.images(package);
     if names.is_empty() {
         return Err(ResolveError::NotFound("no trusted registry is set".into()));
@@ -879,6 +886,24 @@ free = true
             panic!()
         };
         assert_eq!(message, "no trusted registry is set");
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_no_package_name_asks_docker_nothing() {
+        for name in ["../x:1", "a/b:1", "arena"] {
+            let c = FakeContainers::new();
+            assert!(
+                matches!(
+                    resolve(&c, &two(), name).await,
+                    Err(ResolveError::NotFound(_))
+                ),
+                "{name}"
+            );
+            assert!(
+                (c.calls().iter()).all(|call| !matches!(call, Call::Image(_) | Call::Pull(_))),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

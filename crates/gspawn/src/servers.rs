@@ -514,6 +514,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             package: None,
             config: Some(spawn.config.clone()),
         };
+        // After `drop_ended`, a failed save leaves the name free and sends no event for the
+        // dropped server.
         self.store.save(&record).map_err(|e| {
             let message = format!("cannot save the server record: {}", e.kind());
             error(ErrorCode::Internal, message)

@@ -109,7 +109,9 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             continue;
         }
         // A pull cut short by the restart is run again. Not with a container of the name left
-        // over, because the start would meet it.
+        // over, because the start would meet it. When Docker cannot list containers, there is
+        // no container to see: the agent carries on blind, and a leftover container then fails
+        // the start.
         if record.server.status.state == ServerState::Fetching
             && record.config.is_some()
             && !record.stop_requested

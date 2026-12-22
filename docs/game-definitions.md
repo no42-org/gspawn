@@ -122,6 +122,9 @@ user = "10001:10001"
 data_dir = "/data"
 config_path = "baseoa/server.cfg"
 agent_config_mount = "/usr/lib/openarena-server/baseoa/gspawn.cfg"
+# The engine's base path. A broker may add .pk3 files to the game directory, such as maps.
+content_dir = "/usr/lib/openarena-server"
+allowed_files = ["baseoa/*.pk3"]
 ready_command = "echo gspawn-ready"
 quit_command = "quit"
 password_line = "set rconpassword \"{password}\""
@@ -147,6 +150,10 @@ The broker's config lands in `/data/baseoa/server.cfg`.
 The command runs it first and the password file `gspawn.cfg` second, so the agent's password wins.
 The port comes from the command line.
 `make images` builds the image from `images/openarena/Dockerfile`.
+
+`games/quake3.toml` is the definition for Quake 3 Arena on ioquake3.
+Its image holds the engine only, and it requires the licensed game data as files of every spawn.
+[Run Quake 3](quake3.md) has the steps.
 
 ## What a config must not do
 

@@ -533,6 +533,62 @@ command = ["/bin/arena", "--port", "{port}"]
         assert_eq!(game.ports, 27960..=27999);
     }
 
+    fn shipped(name: &str) -> Arc<GameDefinition> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games");
+        Games::load(&dir).get(name).expect("the game is shipped")
+    }
+
+    /// The nine files of a patched Quake 3, as a spawn names them.
+    fn quake3_paks() -> Vec<String> {
+        (0..=8).map(|n| format!("baseq3/pak{n}.pk3")).collect()
+    }
+
+    #[test]
+    fn the_shipped_quake3_definition_loads() {
+        let game = shipped("quake3");
+        assert_eq!(game.console, gcon::Game::Quake3);
+        assert_eq!(game.content_dir.as_deref(), Some("/usr/lib/ioquake3"));
+    }
+
+    #[test]
+    fn the_quake3_command_takes_fs_game_and_dedicated() {
+        let game = shipped("quake3");
+        let command = game.command(27960, &BTreeMap::new()).unwrap().join(" ");
+        assert!(command.contains("+set fs_game baseq3"), "{command}");
+        assert!(command.contains("+set dedicated 1"), "{command}");
+        let chosen = BTreeMap::from([
+            ("fs_game".to_string(), "cpma".to_string()),
+            ("dedicated".to_string(), "2".to_string()),
+        ]);
+        let command = game.command(27960, &chosen).unwrap().join(" ");
+        assert!(command.contains("+set fs_game cpma"), "{command}");
+        assert!(command.contains("+set dedicated 2"), "{command}");
+        let outside = BTreeMap::from([("fs_game".to_string(), "../x".to_string())]);
+        assert_eq!(
+            game.command(27960, &outside),
+            Err(SettingRefusal::BadValue("fs_game".into()))
+        );
+    }
+
+    #[test]
+    fn quake3_requires_its_game_data_and_admits_pk3_only() {
+        let game = shipped("quake3");
+        let paks = quake3_paks();
+        let with = |extra: &'static str| paks.iter().map(String::as_str).chain([extra]);
+        assert_eq!(
+            game.check_files(paks[1..].iter().map(String::as_str)),
+            Err(FileRefusal::Missing("baseq3/pak0.pk3".into()))
+        );
+        assert_eq!(game.check_files(paks.iter().map(String::as_str)), Ok(()));
+        assert_eq!(game.check_files(with("cpma/z-cpma-pak150.pk3")), Ok(()));
+        for refused in ["cpma/qagamex86_64.so", "baseq3/server.cfg", "extra.pk3"] {
+            assert_eq!(
+                game.check_files(with(refused)),
+                Err(FileRefusal::NotAllowed(refused.into()))
+            );
+        }
+    }
+
     #[test]
     fn the_command_carries_the_port_twice_and_no_password() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games");

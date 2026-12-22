@@ -14,7 +14,7 @@ use crate::{BrokerEvent, DevBroker};
 const HELP: &str = "commands:
   agents             list the connected agents
   list <agent_id>    ask an agent for its servers
-  spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]...
+  spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]... [--set <name> <value>]...
                      start a server with the text of the config file,
                      and with each file fetched from its URL
   stop <agent_id> <server_id>
@@ -135,10 +135,11 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
         ["spawn", agent_id, game, path, rest @ ..] => {
             let label_len = rest
                 .iter()
-                .position(|a| *a == "--file")
+                .position(|a| matches!(*a, "--file" | "--set"))
                 .unwrap_or(rest.len());
-            let (label, files) = rest.split_at(label_len);
-            let Some(files) = spawn_files(files).filter(|_| label.len() <= 1) else {
+            let (label, options) = rest.split_at(label_len);
+            let Some((files, settings)) = spawn_options(options).filter(|_| label.len() <= 1)
+            else {
                 return HELP.into();
             };
             let config = match std::fs::read_to_string(path) {
@@ -151,7 +152,7 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                 game: (*game).into(),
                 config,
                 files,
-                settings: BTreeMap::new(),
+                settings,
             };
             ask(broker, agent_id, Call::Spawn(spawn)).await
         }
@@ -191,17 +192,27 @@ fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).expect("protocol values serialise")
 }
 
-/// The files named by `--file <path> <sha256> <url>` groups. `None` when a group is
-/// incomplete or something else stands between them.
-fn spawn_files(args: &[&str]) -> Option<Vec<SpawnFile>> {
-    args.chunks(4)
-        .map(|group| match group {
-            ["--file", path, sha256, url] => Some(SpawnFile {
-                path: (*path).into(),
-                url: (*url).into(),
-                sha256: (*sha256).into(),
-            }),
-            _ => None,
-        })
-        .collect()
+/// The files and settings named by `--file <path> <sha256> <url>` and
+/// `--set <name> <value>` groups, in any order. `None` when a group is incomplete or
+/// something else stands between them.
+fn spawn_options(mut args: &[&str]) -> Option<(Vec<SpawnFile>, BTreeMap<String, String>)> {
+    let (mut files, mut settings) = (Vec::new(), BTreeMap::new());
+    while !args.is_empty() {
+        args = match args {
+            ["--file", path, sha256, url, rest @ ..] => {
+                files.push(SpawnFile {
+                    path: (*path).into(),
+                    url: (*url).into(),
+                    sha256: (*sha256).into(),
+                });
+                rest
+            }
+            ["--set", name, value, rest @ ..] => {
+                settings.insert((*name).into(), (*value).into());
+                rest
+            }
+            _ => return None,
+        };
+    }
+    Some((files, settings))
 }

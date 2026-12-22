@@ -719,6 +719,72 @@ async fn the_prompt_spawns_with_files() {
 }
 
 #[tokio::test]
+async fn the_prompt_spawns_with_settings() {
+    let broker = start().await;
+    let (id, credential) = enrolled(broker.addr()).await;
+    let mut socket = welcomed(broker.addr(), &id, &credential).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.cfg");
+    std::fs::write(&path, "map oa_dm1\n").unwrap();
+    let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let url = "http://127.0.0.1:1/s3cret/zz.pk3";
+
+    // With a label and without one. Settings and files in any order.
+    for label in ["match-7 ", ""] {
+        let line = format!(
+            "spawn agent-1 openarena {} {label}--set dedicated 2 --file baseoa/zz.pk3 {sha} {url} --set fs_game cpma",
+            path.display()
+        );
+        let (out, spawn) = tokio::join!(command(&broker, &line), async {
+            let BrokerMessage::Request(Request {
+                id,
+                call: Call::Spawn(spawn),
+            }) = next_broker_message(&mut socket).await
+            else {
+                panic!("expected spawn");
+            };
+            let reply = AgentMessage::Reply(Reply {
+                id,
+                outcome: Outcome::Result(ReplyBody::Spawn {
+                    server_id: "srv-1".into(),
+                }),
+            });
+            socket
+                .send(Message::text(serde_json::to_string(&reply).unwrap()))
+                .await
+                .unwrap();
+            spawn
+        });
+        assert!(out.contains("srv-1"), "{out}");
+        assert_eq!(spawn.label, label.trim());
+        assert_eq!(spawn.files.len(), 1);
+        let settings: Vec<(&str, &str)> = spawn
+            .settings
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(settings, [("dedicated", "2"), ("fs_game", "cpma")]);
+    }
+}
+
+#[tokio::test]
+async fn a_set_argument_with_a_missing_value_shows_the_help() {
+    let broker = start().await;
+    for tail in [
+        "--set dedicated",
+        "--set",
+        "match-7 extra --set dedicated 2",
+    ] {
+        let out = command(
+            &broker,
+            &format!("spawn agent-1 openarena /nonexistent {tail}"),
+        )
+        .await;
+        assert!(out.starts_with("commands:"), "{tail}: {out}");
+    }
+}
+
+#[tokio::test]
 async fn a_file_argument_with_a_missing_value_shows_the_help() {
     let broker = start().await;
     let dir = tempfile::tempdir().unwrap();

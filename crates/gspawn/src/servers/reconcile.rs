@@ -203,7 +203,8 @@ pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found
         (ServerState::Starting, Some(container)) => Ok(Found::Starting(container)),
         (ServerState::Ready, Some(container)) => Ok(Found::Ready(container)),
         (ServerState::Ready, None) => Err(End::crashed(None)),
-        // `fetching`, or `starting` without a container. The agent keeps no URLs to resume with.
+        // `fetching`, or `starting` without a container. The record holds no `config` text,
+        // so the agent cannot start the server again.
         _ => Err(restarted()),
     }
 }

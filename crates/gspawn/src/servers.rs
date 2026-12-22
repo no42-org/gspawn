@@ -821,7 +821,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         Ok(ContainerSpec {
             name: container_name(server_id),
             image: game.image.clone(),
-            command: game.command(port),
+            command: game
+                .command(port, &BTreeMap::new())
+                .map_err(|_| "the game needs a setting".to_string())?,
             user,
             labels: vec![
                 (LABEL_AGENT.into(), self.shared.options.agent_id.clone()),

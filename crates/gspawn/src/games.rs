@@ -8,7 +8,7 @@
 use crate::printable::printable;
 use gspawn_protocol::GameInfo;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -100,6 +100,33 @@ pub struct GameDefinition {
     required_files: Vec<String>,
     /// Patterns for the other paths a spawn may name.
     allowed_files: Vec<String>,
+    /// The startup settings a spawn may set, by name. The command names each as `{name}`.
+    settings: BTreeMap<String, Setting>,
+}
+
+/// One startup setting of a game.
+struct Setting {
+    default: String,
+    /// The values the setting takes. `None`: any value `allowed_value` admits.
+    values: Option<Vec<String>>,
+}
+
+impl Setting {
+    fn admits(&self, value: &str) -> bool {
+        match &self.values {
+            Some(values) => values.iter().any(|v| v == value),
+            None => allowed_value(value),
+        }
+    }
+}
+
+/// Why a game does not take the settings of a spawn. Each holds the setting's name.
+#[derive(Debug, PartialEq)]
+pub enum SettingRefusal {
+    /// A setting the game does not declare.
+    Unknown(String),
+    /// A value the setting's rule does not admit.
+    BadValue(String),
 }
 
 /// Why a game does not take the files of a spawn. Each holds the path in question.
@@ -142,13 +169,32 @@ impl GameDefinition {
         }
     }
 
-    /// The container's argument list for a server on `port`.
-    pub fn command(&self, port: u16) -> Vec<String> {
+    /// The container's argument list for a server on `port` with the spawn's `settings`.
+    /// A setting the spawn leaves out takes its default.
+    pub fn command(
+        &self,
+        port: u16,
+        settings: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, SettingRefusal> {
+        for (name, value) in settings {
+            let Some(setting) = self.settings.get(name) else {
+                return Err(SettingRefusal::Unknown(name.clone()));
+            };
+            if !setting.admits(value) {
+                return Err(SettingRefusal::BadValue(name.clone()));
+            }
+        }
         let port = port.to_string();
-        self.command
-            .iter()
-            .map(|arg| arg.replace("{port}", &port))
-            .collect()
+        let filled = |arg: &String| {
+            // No value holds a brace, so one replacement never feeds the next.
+            let mut arg = arg.replace("{port}", &port);
+            for (name, setting) in &self.settings {
+                let value = settings.get(name).unwrap_or(&setting.default);
+                arg = arg.replace(&placeholder(name), value);
+            }
+            arg
+        };
+        Ok(self.command.iter().map(filled).collect())
     }
 
     /// The text of the agent's own config file. Holds the password.
@@ -179,6 +225,16 @@ struct Raw {
     required_files: Vec<RawRequired>,
     #[serde(default)]
     allowed_files: Vec<String>,
+    #[serde(default)]
+    settings: BTreeMap<String, RawSetting>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSetting {
+    default: String,
+    values: Option<Vec<String>>,
+    free: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -267,9 +323,51 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
     if !raw.data_dir.starts_with('/') || !raw.agent_config_mount.starts_with('/') {
         return Err("has a data_dir or agent_config_mount that is not absolute".into());
     }
-    // Only `{port}` is a placeholder in a command argument.
-    let only_port = |arg: &String| !arg.replace("{port}", "").contains(['{', '}']);
-    if raw.command.is_empty() || !raw.command.iter().all(only_port) {
+    let mut settings = BTreeMap::new();
+    for (name, setting) in raw.settings {
+        let name_ok = (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+        // `{port}` is the agent's own placeholder.
+        if !name_ok || name == "port" {
+            return Err("has an invalid setting name".into());
+        }
+        let values = match (setting.values, setting.free) {
+            (Some(values), None) if !values.is_empty() => Some(values),
+            (None, Some(true)) => None,
+            _ => return Err("has a setting that needs either values or free = true".into()),
+        };
+        let setting = Setting {
+            default: setting.default,
+            values,
+        };
+        // A listed value follows the rule of a free one, so no definition can admit a
+        // value that starts a second command on the engine's command line.
+        let listed = setting.values.iter().flatten();
+        if !listed.chain([&setting.default]).all(|v| allowed_value(v))
+            || !setting.admits(&setting.default)
+        {
+            return Err("has a setting with a default or value that is not allowed".into());
+        }
+        if !raw
+            .command
+            .iter()
+            .any(|arg| arg.contains(&placeholder(&name)))
+        {
+            return Err("has a setting the command does not use".into());
+        }
+        settings.insert(name, setting);
+    }
+    // `{port}` and the name of each setting are the placeholders of a command argument.
+    let known_placeholders = |arg: &String| {
+        let mut rest = arg.replace("{port}", "");
+        for name in settings.keys() {
+            rest = rest.replace(&placeholder(name), "");
+        }
+        !rest.contains(['{', '}'])
+    };
+    if raw.command.is_empty() || !raw.command.iter().all(known_placeholders) {
         return Err("has an empty command or an unknown placeholder in it".into());
     }
     if raw.password_line.matches("{password}").count() != 1 {
@@ -309,7 +407,24 @@ fn parse(text: &str) -> Result<GameDefinition, String> {
         password_line: raw.password_line,
         required_files,
         allowed_files: raw.allowed_files,
+        settings,
     })
+}
+
+/// How a command argument names the setting `name`.
+fn placeholder(name: &str) -> String {
+    format!("{{{name}}}")
+}
+
+/// The one rule for the value of a setting: 1 to 64 characters from `A-Z a-z 0-9 _ - .`,
+/// and the first is not a dot. Such a value is one word to the engine. It cannot start a
+/// second command, and as a directory name it stays where it is.
+fn allowed_value(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// True for a relative path whose components are all names: none is empty, `.` or `..`.
@@ -399,7 +514,7 @@ command = ["/bin/arena", "--port", "{port}"]
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../games");
         let games = Games::load(&dir);
         let game = games.get("openarena").unwrap();
-        let command = game.command(27961);
+        let command = game.command(27961, &BTreeMap::new()).unwrap();
         assert_eq!(command.iter().filter(|a| *a == "27961").count(), 2);
         assert!(!command.iter().any(|a| a.contains("Xy12")));
         assert_eq!(game.agent_config("Xy12"), "set rconpassword \"Xy12\"\n");
@@ -653,5 +768,165 @@ allowed_files = ["*/*.pk3"]
                 "{path}"
             );
         }
+    }
+    const SETTINGS_COMMAND: &str = r#"command = ["/bin/arena", "--port", "{port}", "+set", "dedicated", "{dedicated}", "+set", "fs_game", "{fs_game}"]"#;
+
+    const SETTINGS: &str = r#"
+[settings.dedicated]
+default = "1"
+values = ["1", "2"]
+
+[settings.fs_game]
+default = "baseq3"
+free = true
+"#;
+
+    /// `VALID` with a command that names `dedicated` and `fs_game`, and `tables` after it.
+    fn with_tables(tables: &str) -> Result<GameDefinition, String> {
+        parse(&format!("{}\n{tables}", with("command", SETTINGS_COMMAND)))
+    }
+
+    fn with_settings() -> GameDefinition {
+        with_tables(SETTINGS).unwrap()
+    }
+
+    fn settings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_takes_each_setting_or_its_default() {
+        let game = with_settings();
+        let tail = |command: Vec<String>| command[1..].join(" ");
+        assert_eq!(
+            tail(game.command(105, &settings(&[])).unwrap()),
+            "--port 105 +set dedicated 1 +set fs_game baseq3"
+        );
+        assert_eq!(
+            tail(game.command(105, &settings(&[("dedicated", "2")])).unwrap()),
+            "--port 105 +set dedicated 2 +set fs_game baseq3"
+        );
+        let both = settings(&[("dedicated", "2"), ("fs_game", "cpma")]);
+        assert_eq!(
+            tail(game.command(105, &both).unwrap()),
+            "--port 105 +set dedicated 2 +set fs_game cpma"
+        );
+    }
+
+    #[test]
+    fn a_setting_the_game_does_not_declare_is_refused() {
+        let refusal = with_settings().command(105, &settings(&[("sv_pure", "0")]));
+        assert_eq!(refusal, Err(SettingRefusal::Unknown("sv_pure".into())));
+        // `port` is a placeholder of the command, and still no setting.
+        let refusal = with_settings().command(105, &settings(&[("port", "1")]));
+        assert_eq!(refusal, Err(SettingRefusal::Unknown("port".into())));
+    }
+
+    #[test]
+    fn a_value_outside_the_list_is_refused() {
+        let refusal = with_settings().command(105, &settings(&[("dedicated", "3")]));
+        assert_eq!(refusal, Err(SettingRefusal::BadValue("dedicated".into())));
+    }
+
+    #[test]
+    fn a_free_value_follows_the_fixed_rule() {
+        let game = with_settings();
+        let longest = "v".repeat(64);
+        for value in ["cpma", "osp-1.03", "A_b.c", "-x", &longest] {
+            let command = game.command(105, &settings(&[("fs_game", value)]));
+            assert_eq!(command.unwrap().last().unwrap(), value);
+        }
+        let too_long = "v".repeat(65);
+        for value in [
+            "", &too_long, "+quit", "a+b", "a b", "a;b", "a/b", "a\"b", "a\nb", ".", "..",
+            ".hidden", "ä", "{port}",
+        ] {
+            assert_eq!(
+                game.command(105, &settings(&[("fs_game", value)])),
+                Err(SettingRefusal::BadValue("fs_game".into())),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_without_settings_loads_as_before() {
+        let game = parse(VALID).unwrap();
+        assert_eq!(
+            game.command(105, &settings(&[])).unwrap(),
+            ["/bin/arena", "--port", "105"]
+        );
+        assert_eq!(
+            game.command(105, &settings(&[("dedicated", "2")])),
+            Err(SettingRefusal::Unknown("dedicated".into()))
+        );
+    }
+
+    #[test]
+    fn a_definition_with_a_broken_setting_does_not_load() {
+        let fs_game = "[settings.fs_game]\ndefault = \"baseq3\"\nfree = true\n";
+        let dedicated = |body: &str| format!("{fs_game}[settings.dedicated]\n{body}");
+        let either = "has a setting that needs either values or free = true";
+        let value = "has a setting with a default or value that is not allowed";
+        let long_name = format!(
+            "[settings.{}]\ndefault = \"1\"\nfree = true\n",
+            "n".repeat(65)
+        );
+        let cases = [
+            (
+                dedicated("default = \"1\"\nvalues = [\"1\"]\nfree = true\n"),
+                either,
+            ),
+            (dedicated("default = \"1\"\n"), either),
+            (dedicated("default = \"1\"\nfree = false\n"), either),
+            (dedicated("default = \"1\"\nvalues = []\n"), either),
+            (
+                dedicated("default = \"3\"\nvalues = [\"1\", \"2\"]\n"),
+                value,
+            ),
+            (
+                dedicated("default = \"1\"\nvalues = [\"1\", \"+quit\"]\n"),
+                value,
+            ),
+            (dedicated("default = \"a b\"\nfree = true\n"), value),
+            (dedicated("default = \"\"\nfree = true\n"), value),
+            (
+                format!("{SETTINGS}[settings.port]\ndefault = \"1\"\nfree = true\n"),
+                "has an invalid setting name",
+            ),
+            (
+                format!("{SETTINGS}[settings.Dedicated]\ndefault = \"1\"\nfree = true\n"),
+                "has an invalid setting name",
+            ),
+            (
+                format!("{SETTINGS}[settings.fs-game]\ndefault = \"1\"\nfree = true\n"),
+                "has an invalid setting name",
+            ),
+            (
+                format!("{SETTINGS}{long_name}"),
+                "has an invalid setting name",
+            ),
+            (
+                format!("{SETTINGS}[settings.sv_pure]\ndefault = \"1\"\nfree = true\n"),
+                "has a setting the command does not use",
+            ),
+            (
+                fs_game.to_string(),
+                "has an empty command or an unknown placeholder in it",
+            ),
+        ];
+        for (tables, reason) in cases {
+            assert_eq!(
+                with_tables(&tables).err().as_deref(),
+                Some(reason),
+                "{tables}"
+            );
+        }
+        let unknown_key = dedicated("default = \"1\"\nfree = true\npattern = \".*\"\n");
+        let reason = with_tables(&unknown_key).err().expect("a refusal");
+        assert!(reason.starts_with("is not valid TOML"), "{reason}");
     }
 }

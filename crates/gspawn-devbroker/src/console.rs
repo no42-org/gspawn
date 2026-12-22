@@ -7,6 +7,7 @@
 
 use gspawn_protocol::{Call, Event, Outcome, ServerSummary, Spawn, SpawnFile};
 use rand::distr::{Alphanumeric, SampleString};
+use std::collections::BTreeMap;
 
 use crate::{BrokerEvent, DevBroker};
 
@@ -150,6 +151,7 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                 game: (*game).into(),
                 config,
                 files,
+                settings: BTreeMap::new(),
             };
             ask(broker, agent_id, Call::Spawn(spawn)).await
         }

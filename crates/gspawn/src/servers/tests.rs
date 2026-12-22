@@ -208,6 +208,7 @@ fn request(key: &str) -> Spawn {
         game: "arena".into(),
         config: CONFIG.into(),
         files: Vec::new(),
+        settings: BTreeMap::new(),
     }
 }
 

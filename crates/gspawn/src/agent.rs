@@ -140,6 +140,7 @@ mod tests {
             game: "arena".into(),
             config: "map q3dm17\n".into(),
             files: Vec::new(),
+            settings: Default::default(),
         });
         agent.handle(Request { id: 1, call }).await
     }

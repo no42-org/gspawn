@@ -7,6 +7,7 @@
 //! Needs the image from `make images` and host networking, so a Linux Docker.
 //! Run with `make integration`, or `make integration-linux` on other hosts.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
@@ -128,6 +129,7 @@ fn spawn_call(key: &str, config: &str) -> Call {
         game: "openarena".into(),
         config: config.into(),
         files: Vec::new(),
+        settings: BTreeMap::new(),
     })
 }
 

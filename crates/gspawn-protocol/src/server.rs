@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,59 @@ pub struct ServerSummary {
     /// The Docker container ID. Present for `unmanaged`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
+}
+
+/// What a broker asked for: the server's name, its package and its settings.
+/// The `config` text of a spawn is not part of it and is never sent back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerSpec {
+    /// The server's name. Unique on one agent.
+    pub name: String,
+    /// The package, as `repository:tag`, as `hello.packages` lists it.
+    pub package: String,
+    /// The game settings the broker chose. Left out when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+}
+
+/// Where a game server is in its life.
+/// The members after `state` are its state detail. Each is left out when it does not apply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerStatus {
+    /// Where the server is in its life.
+    pub state: ServerState,
+    /// The address players connect to. Absent for `unmanaged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The UDP game port. Absent for `unmanaged`, and for `fetching`, which picks it.
+    /// A server that ended before it had one has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Why the server ended. Present for `stopped` and `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EndReason>,
+    /// What went wrong, for people to read. Present for `failed`, and for `crashed` when
+    /// the agent lost the server instead of seeing its container exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The container's exit code, when Docker gave one.
+    /// Only for `crashed`, and for `failed` when a container ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    /// At most the last 50 lines of the server's log, oldest first.
+    /// Present with `exit_code`, except for a server that ended while it was `unmanaged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<Vec<String>>,
+    /// The Docker container ID. Present for `unmanaged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+}
+
+/// One game server as the agent reports it to the broker: what was asked and where it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Server {
+    pub spec: ServerSpec,
+    pub status: ServerStatus,
 }
 
 /// Lifecycle state of a game server.
@@ -195,5 +250,40 @@ mod tests {
             serde_json::from_value::<ServerSummary>(wire).unwrap(),
             summary
         );
+    }
+
+    #[test]
+    fn a_server_is_its_spec_and_its_status() {
+        let server = Server {
+            spec: ServerSpec {
+                name: "match-1".into(),
+                package: "arena:1".into(),
+                settings: BTreeMap::new(),
+            },
+            status: ServerStatus {
+                state: ServerState::Fetching,
+                address: Some("192.0.2.10".into()),
+                port: None,
+                reason: None,
+                message: None,
+                exit_code: None,
+                log_tail: None,
+                container_id: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&server).unwrap(),
+            json!({
+                "spec": {"name": "match-1", "package": "arena:1"},
+                "status": {"state": "fetching", "address": "192.0.2.10"}
+            })
+        );
+        let read: Server = serde_json::from_value(json!({
+            "spec": {"name": "m", "package": "arena:1", "settings": {"dedicated": "1"}},
+            "status": {"state": "ready", "port": 27960}
+        }))
+        .unwrap();
+        assert_eq!(read.spec.settings["dedicated"], "1");
+        assert_eq!(read.status.port, Some(27960));
     }
 }

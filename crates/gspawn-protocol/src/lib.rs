@@ -12,6 +12,7 @@ mod agent;
 mod broker;
 mod close;
 mod enroll;
+mod name;
 mod package;
 mod schema;
 mod server;
@@ -21,7 +22,10 @@ pub use agent::{AgentMessage, ErrorCode, Event, Hello, Outcome, ProtocolError, R
 pub use broker::{BrokerMessage, Call, Request, Spawn, Unreadable, Welcome};
 pub use close::CloseReason;
 pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};
+pub use name::{is_server_name, is_server_ref, unmanaged_name};
 pub use package::is_package_name;
 pub use schema::schema;
-pub use server::{EndReason, GameStatus, Player, ServerState, ServerSummary};
+pub use server::{
+    EndReason, GameStatus, Player, Server, ServerSpec, ServerState, ServerStatus, ServerSummary,
+};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

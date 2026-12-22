@@ -48,6 +48,8 @@ pub(super) enum Plan {
         definition: Box<Definition>,
         port: u16,
     },
+    /// A server that starts again from the top of `fetching`, with the config its record holds.
+    Fetching { record: Record },
     /// A running `container` that no live server can manage. `record` is a stand-in, never
     /// saved. `kept` is the saved record of a server whose definition this agent cannot read.
     /// It stays on disk as it is, so an agent that reads the definition brings the server back.
@@ -104,6 +106,16 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
                 container: container.to_owned(),
                 kept: Some(Box::new(record)),
             });
+            continue;
+        }
+        // A pull cut short by the restart is run again. Not with a container of the name left
+        // over, because the start would meet it.
+        if record.server.status.state == ServerState::Fetching
+            && record.config.is_some()
+            && !record.stop_requested
+            && container.is_none()
+        {
+            plans.push(Plan::Fetching { record });
             continue;
         }
         // A server that may hold a match is not ended on the word of a Docker that is down.
@@ -202,8 +214,8 @@ pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found
         (ServerState::Starting, Some(container)) => Ok(Found::Starting(container)),
         (ServerState::Ready, Some(container)) => Ok(Found::Ready(container)),
         (ServerState::Ready, None) => Err(End::crashed(None)),
-        // `fetching`, or `starting` without a container. The record holds no `config` text,
-        // so the agent cannot start the server again.
+        // `starting` without a container, whose record holds no `config` text any more,
+        // or `fetching` that `plan` does not start again.
         _ => Err(restarted()),
     }
 }
@@ -255,5 +267,6 @@ fn unmanaged(name: String, container_id: &str) -> Record {
         container_id: Some(container_id.into()),
         stop_requested: false,
         package: None,
+        config: None,
     }
 }

@@ -91,6 +91,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// is left as it is. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
     /// evidence. Its task asks Docker again until it gets an answer.
+    /// A server that was in `fetching` starts again from there when its record still holds the
+    /// broker's config. The server limit is not checked again for it.
     /// A server that carries on is saved with the current address.
     /// A server found again is handled by the definition its record holds, so it needs
     /// neither the image nor Docker's answer about it.
@@ -137,12 +139,21 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             events: broadcast::channel(EVENT_BACKLOG).0,
         });
         // Tasks start once the table is whole, so none publishes while `open` runs.
-        let (mut removals, mut lives, mut unmanaged) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut removals, mut lives, mut fetches, mut unmanaged) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         // A failed save leaves the old state on disk. The next start plans from it again.
         let save = |record: &Record| {
             if let Err(e) = shared.store.save(record) {
                 let name = &record.server.spec.name;
                 tracing::error!(server = %name, error = %e.kind(), "cannot save the server record");
+            }
+        };
+        // `--advertise-addr` may have changed. That is no state change, so no event.
+        let readdress = |record: &mut Record| {
+            let address = Some(shared.options.address.clone());
+            if record.server.status.address != address {
+                record.server.status.address = address;
+                save(record);
             }
         };
         for plan in reconcile::plan(records, listing.as_deref()) {
@@ -153,9 +164,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     remove,
                 } => {
                     // The server ended while the agent was away, or an earlier agent
-                    // left the password in place.
-                    if !record.password.is_empty() {
-                        shared.forget_password(&mut record);
+                    // left a secret in place.
+                    if !record.password.is_empty() || record.config.is_some() {
+                        shared.forget_secrets(&mut record);
                         changed = true;
                     }
                     if changed {
@@ -170,12 +181,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     definition,
                     port,
                 } => {
-                    // `--advertise-addr` may have changed. That is no state change, so no event.
-                    let address = Some(shared.options.address.clone());
-                    if record.server.status.address != address {
-                        record.server.status.address = address;
-                        save(&record);
-                    }
+                    readdress(&mut record);
                     let console = shared
                         .consoles
                         .open(definition.console, port, &record.password);
@@ -184,7 +190,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     let life = Life {
                         shared: Arc::clone(&shared),
                         record: record.clone(),
-                        config: String::new(),
                         stop: stop_asked,
                     };
                     let game = Game {
@@ -193,6 +198,16 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     };
                     lives.push((life, found, game));
                     (record, Some(console), stop)
+                }
+                Plan::Fetching { mut record } => {
+                    readdress(&mut record);
+                    let (stop, stop_asked) = watch::channel(false);
+                    fetches.push(Life {
+                        shared: Arc::clone(&shared),
+                        record: record.clone(),
+                        stop: stop_asked,
+                    });
+                    (record, None, stop)
                 }
                 Plan::Unmanaged {
                     record,
@@ -225,6 +240,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         }
         for (life, found, game) in lives {
             life.launch(|life| life.resume(found, game));
+        }
+        for life in fetches {
+            life.launch(Life::run);
         }
         for (name, container, stop, kept) in unmanaged {
             let shared = Arc::clone(&shared);
@@ -282,7 +300,6 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         let life = Life {
             shared: Arc::clone(shared),
             record,
-            config: spawn.config,
             stop,
         };
         life.launch(Life::run);
@@ -495,6 +512,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             container_id: None,
             stop_requested: false,
             package: None,
+            config: Some(spawn.config.clone()),
         };
         self.store.save(&record).map_err(|e| {
             let message = format!("cannot save the server record: {}", e.kind());
@@ -588,10 +606,12 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         Some((port, console))
     }
 
-    /// Makes the agent forget the console password of a server that has ended: empties it in
-    /// `record` and deletes the server's secret file. The caller saves the record.
-    fn forget_password(&self, record: &mut Record) {
+    /// Makes the agent forget the secrets of a server that has ended: empties the console
+    /// password and drops the broker's config in `record`, and deletes the server's secret
+    /// file. The caller saves the record.
+    fn forget_secrets(&self, record: &mut Record) {
         record.password.clear();
+        record.config = None;
         let name = &record.server.spec.name;
         if let Err(e) = self.store.remove_secret(name) {
             tracing::warn!(server = %name, error = %e.kind(), "cannot delete the secret file");
@@ -614,7 +634,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         kill(&self.containers, &container, name, &mut exit).await;
         let message = "the agent failed while it ran the server";
         End::lost(&record.server.status.state, message).write_into(&mut record.server.status);
-        self.forget_password(&mut record);
+        self.forget_secrets(&mut record);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.commit(&record);
     }
@@ -674,7 +694,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         if let Some(mut record) = kept {
             end.write_into(&mut record.server.status);
             record.server.status.exit_code = exit_code;
-            self.forget_password(&mut record);
+            self.forget_secrets(&mut record);
             // `commit` logs a failed save, and an end is published all the same.
             let _ = self.commit(&record);
         } else if let Some(entry) = self.lock().remove(name) {
@@ -690,9 +710,6 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 struct Life<C: Containers, K: Consoles> {
     shared: Arc<Shared<C, K>>,
     record: Record,
-    /// The broker's config text. Written into the server directory when the server starts.
-    /// Empty for a server found again after a restart, which is never started a second time.
-    config: String,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
     stop: watch::Receiver<bool>,
 }
@@ -946,6 +963,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         self.record.server.status.port = Some(port);
         self.record.package = Some(package.packaged);
         self.record.server.status.state = ServerState::Starting;
+        // The config may hold a join password. From `starting` on a restart never starts the
+        // server again, so only this task holds the text, until it is written.
+        let config = self.record.config.take().unwrap_or_default();
         if let Err(e) = self.shared.commit(&self.record) {
             // Nothing showed the port or the package, so the end shows neither.
             self.record.server.status.port = None;
@@ -956,7 +976,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             definition,
             console,
         };
-        let spec = match self.prepare(&game.definition, image, command) {
+        let spec = match self.prepare(&game.definition, config, image, command) {
             Ok(spec) => spec,
             Err(message) => return End::failed(EndReason::StartFailed, message, None),
         };
@@ -983,12 +1003,13 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         End::stopped()
     }
 
-    /// Writes the server directory, the broker's config and the agent's secret file,
+    /// Writes the server directory, the broker's `config` and the agent's secret file,
     /// and describes the container, which runs `command` from the image with the ID `image`.
     /// The error is a message for the broker.
     fn prepare(
-        &mut self,
+        &self,
         definition: &Definition,
+        config: String,
         image: String,
         command: Vec<String>,
     ) -> Result<ContainerSpec, String> {
@@ -998,8 +1019,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         let dir = store
             .server_dir(name, owner)
             .map_err(|e| format!("cannot create the server directory: {}", e.kind()))?;
-        // The config text is a secret, so it is dropped once it is written.
-        let config = std::mem::take(&mut self.config);
+        // `config` is taken by value, so the secret text is dropped once it is written.
         write_config(&dir, &definition.config_path, &config, owner)
             .map_err(|e| format!("cannot write the server config: {}", e.kind()))?;
         let secret = store
@@ -1153,7 +1173,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
     async fn end(mut self, end: End) {
         end.write_into(&mut self.record.server.status);
-        self.shared.forget_password(&mut self.record);
+        self.shared.forget_secrets(&mut self.record);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.shared.commit(&self.record);
         if let Some(container) = &self.record.container_id

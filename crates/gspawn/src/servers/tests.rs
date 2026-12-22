@@ -204,6 +204,7 @@ fn stored(name: &str, state: ServerState, container_id: Option<&str>) -> Record 
         container_id: container_id.map(Into::into),
         stop_requested: false,
         package: Some(packaged()),
+        config: None,
     }
 }
 
@@ -1716,19 +1717,88 @@ async fn a_stop_of_a_ready_server_waits_30_seconds_past_the_grace() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fetching_server_without_a_port_ends_as_agent_restarted() {
+async fn a_spawn_keeps_the_config_in_its_record_while_it_fetches() {
+    let rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("match-1")).await.unwrap();
+    settle(|| rig.calls(is_pull).len() == 1).await;
+    assert_eq!(rig.record("match-1").config.as_deref(), Some(CONFIG));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_server_carries_on_after_a_restart() {
+    // Review Focus 4. The record is what an agent leaves that went away during the pull.
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.server.status.port = None;
+    record.package = None;
+    record.config = Some(CONFIG.into());
+    // The agent ran with another `--advertise-addr` before.
+    record.server.status.address = Some("198.51.100.7".into());
+    rig.save(&record);
+    let listed = rig.reopen().await;
+    assert_eq!(listed[0].status.state, ServerState::Fetching);
+    assert_eq!(listed[0].status.address.as_deref(), Some("192.0.2.10"));
+    assert!(rig.quiet());
+    settle(|| rig.calls(is_pull).len() == 1).await;
+    rig.containers.hold_pull(false);
+    let ready = rig.until(ServerState::Ready).await;
+    assert_eq!(ready.spec.name, "match-1");
+    assert_eq!(ready.status.address.as_deref(), Some("192.0.2.10"));
+    let written = std::fs::read_to_string(rig.config_file("match-1")).unwrap();
+    assert_eq!(written, CONFIG);
+    assert_eq!(rig.record("match-1").config, None);
+    assert_eq!(rig.calls(is_start).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ends_in_fetching_keeps_no_config() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.fail_pull(Some("pull access denied"));
+    rig.servers.spawn(spec("match-1")).await.unwrap();
+    rig.until(ServerState::Failed).await;
+    assert_eq!(rig.record("match-1").config, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_server_with_a_stop_asked_for_ends_stopped_at_a_restart() {
+    let mut rig = Rig::new().await;
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.config = Some(CONFIG.into());
+    record.stop_requested = true;
+    rig.save(&record);
+    let listed = rig.reopen().await;
+    assert_eq!(listed[0].status.state, ServerState::Stopped);
+    assert_eq!(listed[0].status.reason, Some(EndReason::Requested));
+    assert_eq!(rig.record("match-1").config, None);
+    assert!(rig.calls(is_pull).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_record_without_a_config_ends_as_agent_restarted() {
     let mut rig = Rig::new().await;
     let mut record = stored(STORED, ServerState::Fetching, None);
     record.server.status.port = None;
     record.package = None;
     rig.save(&record);
-    let list = rig.reopen().await;
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].status.state, ServerState::Failed);
-    assert_eq!(list[0].status.reason, Some(EndReason::AgentRestarted));
-    assert!(list[0].status.message.is_some());
-    assert_eq!(rig.record(STORED).server, list[0]);
+    let listed = rig.reopen().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status.state, ServerState::Failed);
+    assert_eq!(listed[0].status.reason, Some(EndReason::AgentRestarted));
+    assert!(listed[0].status.message.is_some());
+    assert_eq!(rig.record(STORED).server, listed[0]);
     assert!(rig.quiet());
+}
+
+#[test]
+fn the_debug_form_of_a_record_hides_the_config() {
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.config = Some("set g_password \"secret\"\n".into());
+    assert!(!format!("{record:?}").contains("secret"));
 }
 
 #[tokio::test(start_paused = true)]

@@ -28,6 +28,10 @@ pub struct Record {
     /// The package the server runs. `None` until the server leaves `fetching`.
     #[serde(default)]
     pub package: Option<Packaged>,
+    /// The broker's config text, which may hold a join password. Kept from the spawn until
+    /// the server reaches `starting`, so a restart in `fetching` can start it. `None` from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
 }
 
 /// The package a server started from, as its record keeps it.
@@ -51,6 +55,7 @@ impl fmt::Debug for Record {
             .field("container_id", &self.container_id)
             .field("stop_requested", &self.stop_requested)
             .field("package", &self.package)
+            .field("config", &self.config.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -227,6 +232,7 @@ mod tests {
                 image_id: "sha256:0a".into(),
                 definition: "password_line = \"set rconpassword {password}\"\n".into(),
             }),
+            config: None,
         }
     }
 
@@ -372,6 +378,21 @@ mod tests {
         let (records, unreadable) = store.load();
         assert!(unreadable.is_empty());
         assert_eq!(records[0].package, None);
+    }
+
+    #[test]
+    fn the_config_is_saved_only_while_a_record_holds_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-none")).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("meta/s-none.json")).unwrap();
+        assert!(!saved.contains("config"), "{saved}");
+        let mut held = record("s-held");
+        held.config = Some("set g_password \"secret\"\n".into());
+        store.save(&held).unwrap();
+        let (mut records, _) = store.load();
+        records.sort_by(|a, b| a.server.spec.name.cmp(&b.server.spec.name));
+        assert_eq!(records, vec![held, record("s-none")]);
     }
 
     #[test]

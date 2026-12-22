@@ -787,7 +787,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             None => return self.stopped_before_start(),
         };
         // A stop may have arrived while the pull finished, and the start below is not
-        // raced against one.
+        // raced against one. Only a runtime with several threads gets here with a stop.
         if *self.stop.borrow() {
             return self.stopped_before_start();
         }

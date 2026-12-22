@@ -415,6 +415,29 @@ async fn a_spawn_without_docker_fails_cleanly() {
     assert!(servers.iter().any(|s| s.server_id == server_id));
 }
 
+#[tokio::test]
+async fn a_package_the_box_lacks_is_pulled() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let mut events = broker.events();
+    let Call::Spawn(mut absent) = spawn_call("k-absent", CONFIG) else {
+        unreachable!()
+    };
+    absent.game = "gspawn-absent:0".into();
+    let server_id = match request(&broker, &agent, Call::Spawn(absent)).await {
+        Outcome::Result(ReplyBody::Spawn { server_id }) => server_id,
+        other => panic!("expected a spawn reply, got {other:?}"),
+    };
+    let failed = wait_for_state(&mut events, &server_id, ServerState::Failed, EVENT_WITHIN).await;
+    assert_eq!(
+        failed.reason,
+        Some(gspawn_protocol::EndReason::ImagePullFailed)
+    );
+    // Docker's answer to the lookup is "No such image". The message is the pull's failure.
+    let message = failed.message.unwrap();
+    assert!(!message.contains("No such image"), "{message}");
+}
+
 /// The value the engine reports for the cvar `dedicated`.
 async fn dedicated_of(broker: &DevBroker, agent: &AgentProcess, server_id: &str) -> String {
     let call = Call::Command {

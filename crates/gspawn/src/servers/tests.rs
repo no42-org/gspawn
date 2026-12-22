@@ -492,6 +492,15 @@ async fn two_servers_get_two_ports() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_server_found_after_a_restart_keeps_its_port() {
+    let mut rig = Rig::new().await;
+    rig.ready("k1").await;
+    rig.reopen().await;
+    rig.servers.spawn(request("k2")).await.unwrap();
+    assert_eq!(rig.until(ServerState::Starting).await.port, Some(27961));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_port_taken_on_the_box_is_skipped() {
     let mut rig = Rig::with(4, |port| port != 27960).await;
     rig.servers.spawn(request("k1")).await.unwrap();
@@ -997,6 +1006,23 @@ async fn a_failed_first_save_answers_internal_and_creates_nothing() {
     assert!(rig.quiet());
     assert!(rig.servers.attach().0.is_empty());
     assert!(rig.calls(|c| !matches!(c, Call::List)).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_of_starting_ends_failed_without_a_port() {
+    let mut rig = Rig::new().await;
+    rig.containers.remove_image(IMAGE);
+    rig.containers.offer(IMAGE, IMAGE_ID, Some(GAME));
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(request("k1")).await.unwrap();
+    assert_eq!(rig.next().await.state, ServerState::Fetching);
+    settle(|| rig.calls(is_pull).len() == 1).await;
+    rig.break_saves();
+    rig.containers.hold_pull(false);
+    let failed = rig.next().await;
+    assert_eq!(failed.state, ServerState::Failed, "no starting event");
+    assert_eq!(failed.reason, Some(EndReason::StartFailed));
+    assert_eq!(failed.port, None);
 }
 
 #[tokio::test(start_paused = true)]

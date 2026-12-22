@@ -26,14 +26,14 @@ schema:
 	mv docs/protocol.schema.json.tmp docs/protocol.schema.json
 
 IMAGE_OPENARENA := ghcr.io/no42-org/gspawn-openarena:1
-IMAGE_QUAKE3 := ghcr.io/no42-org/gspawn-quake3:1
 # Pinned by digest, because a tag can move. Dependabot does not read this file, so the
 # digest is updated by hand together with the version.
 IMAGE_RUST := rust:1.99.1@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 
 images:
-	docker build -t $(IMAGE_OPENARENA) images/openarena
-	docker build -t $(IMAGE_QUAKE3) images/quake3
+	docker build -t $(IMAGE_OPENARENA) \
+		--label "org.no42.gspawn.definition=$$(cat packages/openarena/gspawn.toml)" \
+		packages/openarena
 
 # Needs Docker with host networking, so Linux. See integration-linux for other hosts.
 integration: images

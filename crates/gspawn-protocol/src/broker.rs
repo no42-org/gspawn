@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ErrorCode, Outcome, ProtocolError, ProtocolVersion, Reply};
+use crate::{ErrorCode, Outcome, ProtocolError, ProtocolVersion, Reply, is_package_name};
 
 /// A message the broker sends to the agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -68,40 +68,14 @@ pub struct Spawn {
     pub request_key: String,
     /// Free text, such as a match ID. The agent stores and returns it.
     pub label: String,
-    /// The name of an installed game definition.
+    /// The package to run, as `repository:tag`.
     pub game: String,
     /// The text of the server config file.
     pub config: String,
-    /// The files the server needs beyond its image. The agent fetches each one, checks
-    /// its SHA-256 and mounts it read-only at `path`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<SpawnFile>,
     /// Startup settings of the game, by name. The game's definition says which exist
     /// and what values each takes. A setting left out takes the game's default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
-}
-
-/// One file a server needs. Debug redacts `url`.
-#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct SpawnFile {
-    /// Where the game finds the file, relative to the game's content directory.
-    pub path: String,
-    /// Where the agent downloads it, over HTTP or HTTPS. A secret: it may carry its own
-    /// authorisation, so the agent never logs or stores it.
-    pub url: String,
-    /// The SHA-256 of the file, as 64 lowercase hexadecimal digits.
-    pub sha256: String,
-}
-
-impl fmt::Debug for SpawnFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SpawnFile")
-            .field("path", &self.path)
-            .field("url", &"<redacted>")
-            .field("sha256", &self.sha256)
-            .finish()
-    }
 }
 
 impl fmt::Debug for Spawn {
@@ -111,7 +85,6 @@ impl fmt::Debug for Spawn {
             .field("label", &self.label)
             .field("game", &self.game)
             .field("config", &"<redacted>")
-            .field("files", &self.files)
             .field("settings", &self.settings)
             .finish()
     }
@@ -198,39 +171,12 @@ impl Call {
                     "label must be at most 200 characters without control characters",
                 ),
                 (
-                    (1..=64).contains(&spawn.game.len())
-                        && spawn.game.bytes().all(|b| {
-                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
-                        }),
-                    "game must be 1 to 64 characters from a-z, 0-9, - and _",
+                    is_package_name(&spawn.game),
+                    "game must be a package name, as repository:tag",
                 ),
                 (
                     spawn.config.len() <= 65536 && !spawn.config.contains('\0'),
                     "config must be at most 65536 bytes without NUL",
-                ),
-                (spawn.files.len() <= 64, "files must name at most 64 files"),
-                (
-                    spawn
-                        .files
-                        .iter()
-                        .all(|f| (1..=255).contains(&f.path.len()) && !has_control(&f.path)),
-                    "a file path must be 1 to 255 bytes without control characters",
-                ),
-                (
-                    spawn.files.iter().all(|f| {
-                        (f.url.starts_with("http://") || f.url.starts_with("https://"))
-                            && visible_ascii(&f.url, 2048)
-                    }),
-                    "a file url must start with http:// or https:// and be at most 2048 bytes of visible ASCII",
-                ),
-                (
-                    spawn.files.iter().all(|f| {
-                        f.sha256.len() == 64
-                            && f.sha256
-                                .bytes()
-                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                    }),
-                    "a file sha256 must be 64 lowercase hexadecimal digits",
                 ),
                 (
                     spawn.settings.len() <= 32,
@@ -340,7 +286,7 @@ mod tests {
     /// A valid spawn with `id` 9 and `members` set on top of it.
     fn spawn_with(members: Value) -> Value {
         let mut frame = json!({"type": "spawn", "id": 9, "request_key": "match-7",
-                               "label": "Final", "game": "openarena", "config": "map oa_dm1\n"});
+                               "label": "Final", "game": "openarena:1", "config": "map oa_dm1\n"});
         for (name, value) in members.as_object().unwrap() {
             frame[name] = value.clone();
         }
@@ -383,15 +329,14 @@ mod tests {
         let call = Call::Spawn(Spawn {
             request_key: "match-7".into(),
             label: "Final".into(),
-            game: "openarena".into(),
+            game: "openarena:1".into(),
             config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
-            files: Vec::new(),
             settings: BTreeMap::new(),
         });
         assert_wire(
             request(1, call),
             json!({"type": "spawn", "id": 1, "request_key": "match-7", "label": "Final",
-                   "game": "openarena", "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"}),
+                   "game": "openarena:1", "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"}),
         );
     }
 
@@ -436,7 +381,6 @@ mod tests {
             label: "Final".into(),
             game: "openarena".into(),
             config: "set rconpassword s3cret\n".into(),
-            files: Vec::new(),
             settings: BTreeMap::new(),
         };
         let shown = format!("{spawn:?}");
@@ -444,26 +388,6 @@ mod tests {
             shown.contains("match-7") && !shown.contains("s3cret"),
             "{shown}"
         );
-    }
-
-    const SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-
-    fn file(path: &str) -> Value {
-        json!({"path": path, "url": "https://files.example/s3cret-token/pak0.pk3", "sha256": SHA})
-    }
-
-    #[test]
-    fn a_spawn_without_files_parses_as_before() {
-        let frame = spawn_with(json!({}));
-        let Ok(BrokerMessage::Request(request)) = BrokerMessage::parse(&frame.to_string()) else {
-            panic!("expected a request");
-        };
-        let Call::Spawn(spawn) = &request.call else {
-            panic!("expected a spawn");
-        };
-        assert!(spawn.files.is_empty());
-        let sent = serde_json::to_value(BrokerMessage::Request(request)).unwrap();
-        assert_eq!(sent.get("files"), None);
     }
 
     fn parsed_spawn(frame: &Value) -> Spawn {
@@ -523,74 +447,6 @@ mod tests {
             many(32),
             one(&"n".repeat(64), &"v".repeat(64)),
             one("fs_game_2", "+quit"),
-        ];
-        for frame in &accepted {
-            let result = BrokerMessage::parse(&frame.to_string());
-            assert!(result.is_ok(), "{result:?}");
-        }
-    }
-
-    #[test]
-    fn a_spawn_with_files_round_trips() {
-        let frame = spawn_with(json!({"files": [file("baseq3/pak0.pk3")]}));
-        let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
-        let BrokerMessage::Request(Request {
-            call: Call::Spawn(spawn),
-            ..
-        }) = &parsed
-        else {
-            panic!("expected a spawn");
-        };
-        assert_eq!(
-            spawn.files,
-            [SpawnFile {
-                path: "baseq3/pak0.pk3".into(),
-                url: "https://files.example/s3cret-token/pak0.pk3".into(),
-                sha256: SHA.into(),
-            }]
-        );
-        assert_eq!(serde_json::to_value(&parsed).unwrap(), frame);
-    }
-
-    #[test]
-    fn debug_of_a_spawn_never_shows_a_url() {
-        let frame = spawn_with(json!({"files": [file("baseq3/pak0.pk3")]}));
-        let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
-        let shown = format!("{parsed:?}");
-        assert!(shown.contains("baseq3/pak0.pk3"), "{shown}");
-        assert!(
-            !shown.contains("files.example") && !shown.contains("s3cret"),
-            "{shown}"
-        );
-    }
-
-    #[test]
-    fn parse_refuses_each_out_of_range_file_member() {
-        let with = |member: &str, value: Value| {
-            let mut entry = file("baseq3/pak0.pk3");
-            entry[member] = value;
-            spawn_with(json!({"files": [entry]}))
-        };
-        let refused = [
-            spawn_with(json!({"files": vec![file("baseq3/pak0.pk3"); 65]})),
-            with("path", json!("")),
-            with("path", json!("p".repeat(256))),
-            with("path", json!("baseq3/pak0\n.pk3")),
-            with("url", json!(format!("https://{}", "u".repeat(2041)))),
-            with("url", json!("ftp://files.example/pak0.pk3")),
-            with("url", json!("https://files.example/pak 0.pk3")),
-            with("sha256", json!(&SHA[1..])),
-            with("sha256", json!(SHA.to_uppercase())),
-        ];
-        for frame in &refused {
-            assert_answer(frame, ErrorCode::BadRequest);
-            let shown = format!("{:?}", answer(frame));
-            assert!(!shown.contains("files.example"), "{shown}");
-        }
-        let accepted = [
-            spawn_with(json!({"files": vec![file("baseq3/pak0.pk3"); 64]})),
-            with("path", json!("p".repeat(255))),
-            with("url", json!(format!("http://{}", "u".repeat(2041)))),
         ];
         for frame in &accepted {
             let result = BrokerMessage::parse(&frame.to_string());
@@ -676,6 +532,9 @@ mod tests {
             spawn_with(json!({"game": "g".repeat(65)})),
             spawn_with(json!({"game": "OpenArena"})),
             spawn_with(json!({"game": "open.arena"})),
+            spawn_with(json!({"game": "games/arena:1"})),
+            spawn_with(json!({"game": "openarena"})),
+            spawn_with(json!({"game": format!("{}:1", "g".repeat(65))})),
             spawn_with(json!({"config": "c".repeat(65537)})),
             spawn_with(json!({"config": "map oa_dm1\u{0}"})),
             json!({"type": "stop", "id": 9, "server_id": ""}),
@@ -693,10 +552,11 @@ mod tests {
         let accepted = [
             spawn_with(
                 json!({"request_key": "k".repeat(128), "label": "é".repeat(200),
-                              "game": format!("{}-_09", "g".repeat(60)),
+                              "game": format!("{}-_09:{}", "g".repeat(60), "t".repeat(64)),
                               "config": "c".repeat(65536)}),
             ),
             spawn_with(json!({"label": "", "config": ""})),
+            spawn_with(json!({"game": "arena:1"})),
             json!({"type": "stop", "id": 9, "server_id": "s".repeat(64)}),
             json!({"type": "command", "id": 9, "server_id": "s-1", "command": "c".repeat(1024)}),
         ];
@@ -704,6 +564,21 @@ mod tests {
             let result = BrokerMessage::parse(&frame.to_string());
             assert!(result.is_ok(), "{result:?}");
         }
+    }
+
+    #[test]
+    fn a_plain_game_name_is_refused() {
+        let reply = answer(&spawn_with(json!({"game": "openarena"})));
+        let Outcome::Error(error) = reply.outcome else {
+            panic!("expected an error");
+        };
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(
+            error.message,
+            "bad spawn request: game must be a package name, as repository:tag"
+        );
+        let frame = spawn_with(json!({"game": "arena:1"}));
+        assert!(BrokerMessage::parse(&frame.to_string()).is_ok());
     }
 
     #[test]

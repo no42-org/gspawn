@@ -8,24 +8,18 @@
 
 use crate::console::{Console, Consoles};
 use crate::containers::{
-    ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Labelled,
+    ContainerError, ContainerSpec, Containers, Image, LABEL_AGENT, LABEL_SERVER, Labelled,
 };
-use crate::content::{Body, FetchFailure, Source};
-use futures_util::FutureExt;
-use futures_util::future::BoxFuture;
 use gspawn_protocol::ServerStatus;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// A game definition for tests, named `arena`, with ports 27960 and 27961.
+/// A package definition for tests, with ports 27960 to 27999.
 pub const GAME: &str = r#"
-name = "arena"
-version = "2"
-image = "example/arena:2"
 console = "quake3"
-ports = { first = 27960, last = 27961 }
+ports = { first = 27960, last = 27999 }
 user = "1:1"
 data_dir = "/data"
 config_path = "cfg/server.cfg"
@@ -34,8 +28,6 @@ ready_command = "echo ready"
 quit_command = "quit"
 password_line = "pw {password}"
 command = ["/bin/arena", "--port", "{port}", "--mode", "{mode}", "--mod", "{mod}"]
-content_dir = "/content"
-allowed_files = ["base/*.pk3"]
 
 [settings.mode]
 default = "ffa"
@@ -46,30 +38,12 @@ default = "base"
 free = true
 "#;
 
-/// A second game for tests, named `quake`, that requires the file `base/pak0.pk3`.
-pub const GAME_WITH_A_REQUIRED_FILE: &str = r#"
-name = "quake"
-version = "1"
-image = "example/quake:1"
-console = "quake3"
-ports = { first = 27970, last = 27971 }
-user = "1:1"
-data_dir = "/data"
-config_path = "cfg/server.cfg"
-agent_config_mount = "/opt/gspawn.cfg"
-ready_command = "echo ready"
-quit_command = "quit"
-password_line = "pw {password}"
-command = ["/bin/quake", "--port", "{port}"]
-content_dir = "/content"
-required_files = [{ path = "base/pak0.pk3", description = "the game data" }]
-allowed_files = ["*/*.pk3"]
-"#;
-
 /// One call to `FakeContainers`, with its container ID or image.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
-    EnsureImage(String),
+    Image(String),
+    Pull(String),
+    Packaged,
     Start(String),
     Wait(String),
     Kill(String),
@@ -139,6 +113,12 @@ struct ContainersState {
     made: usize,
     pull: Step,
     start: Step,
+    packaged: Step,
+    /// The images on the box, by name.
+    images: BTreeMap<String, Image>,
+    /// The images a pull puts on the box, by name.
+    offered: BTreeMap<String, Image>,
+    failed_images: usize,
     failed_waits: usize,
     failed_kills: usize,
     failed_removes: usize,
@@ -166,6 +146,10 @@ impl FakeContainers {
                 made: 0,
                 pull: Step::new(),
                 start: Step::new(),
+                packaged: Step::new(),
+                images: BTreeMap::new(),
+                offered: BTreeMap::new(),
+                failed_images: 0,
                 failed_waits: 0,
                 failed_kills: 0,
                 failed_removes: 0,
@@ -188,7 +172,31 @@ impl FakeContainers {
         self.lock().started.clone()
     }
 
-    /// Every later `ensure_image` fails with `message`, or succeeds for `None`.
+    /// Puts the image `name` on the box.
+    pub fn add_image(&self, name: &str, id: &str, definition: Option<&str>) {
+        self.lock()
+            .images
+            .insert(name.into(), image(id, definition));
+    }
+
+    /// Takes the image `name` off the box.
+    pub fn remove_image(&self, name: &str) {
+        self.lock().images.remove(name);
+    }
+
+    /// Makes a pull of `name` succeed and put the image on the box.
+    pub fn offer(&self, name: &str, id: &str, definition: Option<&str>) {
+        self.lock()
+            .offered
+            .insert(name.into(), image(id, definition));
+    }
+
+    /// The next `count` calls of `image` or `packaged` fail as if the daemon were down.
+    pub fn fail_images(&self, count: usize) {
+        self.lock().failed_images = count;
+    }
+
+    /// Every later `pull` fails with `message`, or succeeds for `None`.
     pub fn fail_pull(&self, message: Option<&str>) {
         self.lock().pull.fails_with = message.map(Into::into);
     }
@@ -198,9 +206,14 @@ impl FakeContainers {
         self.lock().start.fails_with = message.map(Into::into);
     }
 
-    /// `ensure_image` waits while `held` is true.
+    /// `pull` waits while `held` is true.
     pub fn hold_pull(&self, held: bool) {
         self.lock().pull.held.send_replace(held);
+    }
+
+    /// `packaged` waits while `held` is true.
+    pub fn hold_packaged(&self, held: bool) {
+        self.lock().packaged.held.send_replace(held);
     }
 
     /// `start` waits while `held` is true.
@@ -292,6 +305,13 @@ impl FakeContainers {
     }
 }
 
+fn image(id: &str, definition: Option<&str>) -> Image {
+    Image {
+        id: id.into(),
+        definition: definition.map(Into::into),
+    }
+}
+
 impl ContainersState {
     /// A new running container with the ID `id` and these labels. Returns the ID.
     fn make(&mut self, id: String, agent_id: &str, server_label: Option<String>) -> String {
@@ -305,9 +325,44 @@ impl ContainersState {
 }
 
 impl Containers for FakeContainers {
-    async fn ensure_image(&self, image: &str) -> Result<(), ContainerError> {
-        self.lock().calls.push(Call::EnsureImage(image.into()));
-        self.step(|s| &s.pull).await
+    async fn image(&self, name: &str) -> Result<Option<Image>, ContainerError> {
+        let mut state = self.lock();
+        state.calls.push(Call::Image(name.into()));
+        if state.failed_images > 0 {
+            state.failed_images -= 1;
+            return Err(ContainerError::Failed("the daemon is down".into()));
+        }
+        Ok(state.images.get(name).cloned())
+    }
+
+    async fn pull(&self, name: &str) -> Result<(), ContainerError> {
+        self.lock().calls.push(Call::Pull(name.into()));
+        self.step(|s| &s.pull).await?;
+        let mut state = self.lock();
+        match state.offered.get(name).cloned() {
+            Some(image) => {
+                state.images.insert(name.into(), image);
+                Ok(())
+            }
+            None => Err(ContainerError::Failed(format!(
+                "pull access denied for {name}"
+            ))),
+        }
+    }
+
+    async fn packaged(&self) -> Result<Vec<(String, String)>, ContainerError> {
+        self.lock().calls.push(Call::Packaged);
+        self.step(|s| &s.packaged).await?;
+        let mut state = self.lock();
+        if state.failed_images > 0 {
+            state.failed_images -= 1;
+            return Err(ContainerError::Failed("the daemon is down".into()));
+        }
+        Ok(state
+            .images
+            .iter()
+            .filter_map(|(name, image)| Some((name.clone(), image.definition.clone()?)))
+            .collect())
     }
 
     async fn start(&self, spec: &ContainerSpec) -> Result<String, ContainerError> {
@@ -532,117 +587,5 @@ impl Console for FakeConsoles {
 
     async fn status(&self) -> Result<ServerStatus, gcon::Error> {
         self.lock().status.clone()
-    }
-}
-
-/// The SHA-256 of `bytes` as lowercase hex, the form a spawn names a file by.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// What the fake answers for one URL.
-#[derive(Clone)]
-enum Answer {
-    Serve(Vec<u8>),
-    Fail(FetchFailure),
-    /// The first half arrives, then the download fails.
-    Break(Vec<u8>),
-}
-
-struct SourceState {
-    answers: HashMap<String, Answer>,
-    opens: Vec<String>,
-}
-
-/// A source of files in memory. A URL nobody set answers 404.
-#[derive(Clone)]
-pub struct FakeSource {
-    state: Arc<Mutex<SourceState>>,
-    /// True while every open waits.
-    held: watch::Sender<bool>,
-}
-
-impl FakeSource {
-    pub fn new() -> FakeSource {
-        FakeSource {
-            state: Arc::new(Mutex::new(SourceState {
-                answers: HashMap::new(),
-                opens: Vec::new(),
-            })),
-            held: watch::channel(false).0,
-        }
-    }
-
-    fn answer(&self, url: &str, answer: Answer) {
-        let mut state = self.state.lock().unwrap();
-        state.answers.insert(url.into(), answer);
-    }
-
-    /// `url` delivers `bytes`.
-    pub fn serve(&self, url: &str, bytes: &[u8]) {
-        self.answer(url, Answer::Serve(bytes.to_vec()));
-    }
-
-    /// `url` fails with `why` when it is opened.
-    pub fn fail(&self, url: &str, why: FetchFailure) {
-        self.answer(url, Answer::Fail(why));
-    }
-
-    /// `url` delivers the first half of `bytes` and then fails.
-    pub fn break_after_first_chunk(&self, url: &str, bytes: &[u8]) {
-        self.answer(url, Answer::Break(bytes.to_vec()));
-    }
-
-    /// While held, an open waits before it answers.
-    pub fn hold(&self, held: bool) {
-        self.held.send_replace(held);
-    }
-
-    /// Every URL opened, in order.
-    pub fn opens(&self) -> Vec<String> {
-        self.state.lock().unwrap().opens.clone()
-    }
-}
-
-impl Source for FakeSource {
-    fn open<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Body>, FetchFailure>> {
-        async move {
-            self.state.lock().unwrap().opens.push(url.into());
-            let mut held = self.held.subscribe();
-            let _ = held.wait_for(|held| !held).await;
-            let answer = self.state.lock().unwrap().answers.get(url).cloned();
-            let (bytes, breaks) = match answer {
-                Some(Answer::Serve(bytes)) => (bytes, false),
-                Some(Answer::Break(bytes)) => (bytes, true),
-                Some(Answer::Fail(why)) => return Err(why),
-                None => return Err(FetchFailure::Status(404)),
-            };
-            // Two pieces, so the cache sees more than one chunk.
-            let half = bytes.len() / 2;
-            let mut chunks = VecDeque::from([Ok(bytes[..half].to_vec())]);
-            chunks.push_back(if breaks {
-                Err(FetchFailure::Download)
-            } else {
-                Ok(bytes[half..].to_vec())
-            });
-            let body: Box<dyn Body> = Box::new(FakeBody { chunks });
-            Ok(body)
-        }
-        .boxed()
-    }
-}
-
-struct FakeBody {
-    chunks: VecDeque<Result<Vec<u8>, FetchFailure>>,
-}
-
-impl Body for FakeBody {
-    fn chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, FetchFailure>> {
-        let next = self.chunks.pop_front().transpose();
-        async move { next }.boxed()
     }
 }

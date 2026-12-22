@@ -15,13 +15,13 @@ use std::time::Duration;
 use bollard::Docker;
 use bollard::models::ContainerInspectResponse;
 use bollard::query_parameters::{
-    InspectContainerOptions, KillContainerOptions, ListContainersOptionsBuilder,
-    RemoveContainerOptionsBuilder,
+    InspectContainerOptions, InspectImageOptions, KillContainerOptions,
+    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
+    TagImageOptionsBuilder,
 };
 use gspawn::containers::LABEL_AGENT;
 use gspawn_devbroker::DevBroker;
-use gspawn_protocol::{Call, ErrorCode, Outcome, ReplyBody, ServerState, Spawn, SpawnFile};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use gspawn_protocol::{Call, ErrorCode, Outcome, ReplyBody, ServerState, Spawn};
 
 mod common;
 use common::{AgentProcess, NO_DOCKER, next_hello, start_broker, wait_for_state};
@@ -126,9 +126,8 @@ fn spawn_call(key: &str, config: &str) -> Call {
     Call::Spawn(Spawn {
         request_key: key.into(),
         label: "integration".into(),
-        game: "openarena".into(),
+        game: "gspawn-openarena:1".into(),
         config: config.into(),
-        files: Vec::new(),
         settings: BTreeMap::new(),
     })
 }
@@ -203,8 +202,13 @@ fn error_code(outcome: Outcome) -> ErrorCode {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_is_spawned_used_and_stopped() {
     let broker = start_broker().await;
-    let mut agent = agent(&broker, "trace", &[]).await;
     let mut events = broker.events();
+    let mut agent = agent(&broker, "trace", &[]).await;
+    let hello = next_hello(&mut events, EVENT_WITHIN).await;
+    assert!(
+        hello.packages.iter().any(|p| p == "gspawn-openarena:1"),
+        "{hello:?}"
+    );
 
     let server_id = spawn(&broker, &agent, "k-used").await;
     let ready = wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
@@ -411,157 +415,27 @@ async fn a_spawn_without_docker_fails_cleanly() {
     assert!(servers.iter().any(|s| s.server_id == server_id));
 }
 
-/// A `.pk3` that holds the one file `gspawn-test.txt`: a zip archive without compression.
-/// The engine skips an archive with no file in it.
-const TEST_PK3: &[u8] =
-    b"\x50\x4b\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x21\x5c\x31\x73\x96\x6e\x07\x00\
-    \x00\x00\x07\x00\x00\x00\x0f\x00\x00\x00\x67\x73\x70\x61\x77\x6e\x2d\x74\x65\x73\
-    \x74\x2e\x74\x78\x74\x67\x73\x70\x61\x77\x6e\x0a\x50\x4b\x01\x02\x14\x03\x14\x00\
-    \x00\x00\x00\x00\x00\x00\x21\x5c\x31\x73\x96\x6e\x07\x00\x00\x00\x07\x00\x00\x00\
-    \x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xa4\x01\x00\x00\x00\x00\x67\x73\
-    \x70\x61\x77\x6e\x2d\x74\x65\x73\x74\x2e\x74\x78\x74\x50\x4b\x05\x06\x00\x00\x00\
-    \x00\x01\x00\x01\x00\x3d\x00\x00\x00\x34\x00\x00\x00\x00\x00";
-
-/// Serves `TEST_PK3` to every request on 127.0.0.1 and returns the URL of a file there.
-/// The path holds a word that must never show up in the agent's log.
-async fn serve_pk3() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/presigned-s3cret/zz.pk3",
-        listener.local_addr().unwrap()
-    );
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut read = Vec::new();
-            while !read.windows(4).any(|w| w == b"\r\n\r\n") {
-                let mut buffer = [0u8; 1024];
-                match socket.read(&mut buffer).await {
-                    Ok(n) if n > 0 => read.extend_from_slice(&buffer[..n]),
-                    _ => break,
-                }
-            }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                TEST_PK3.len()
-            );
-            let _ = socket.write_all(head.as_bytes()).await;
-            let _ = socket.write_all(TEST_PK3).await;
-        }
-    });
-    url
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// A spawn of `CONFIG` with the one file `baseoa/zz-gspawn-test.pk3`.
-fn spawn_with_file(key: &str, url: &str, sha256: String) -> Call {
-    let Call::Spawn(mut spawn) = spawn_call(key, CONFIG) else {
-        unreachable!();
-    };
-    spawn.files = vec![SpawnFile {
-        path: "baseoa/zz-gspawn-test.pk3".into(),
-        url: url.into(),
-        sha256,
-    }];
-    Call::Spawn(spawn)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_spawn_fetches_a_file_and_mounts_it_read_only() {
-    let broker = start_broker().await;
-    let mut agent = agent(&broker, "trace", &[]).await;
-    let mut events = broker.events();
-    let url = serve_pk3().await;
-
-    let call = spawn_with_file("k-file", &url, sha256_hex(TEST_PK3));
-    let ReplyBody::Spawn { server_id } = result(request(&broker, &agent, call).await) else {
-        panic!("expected a spawn reply");
-    };
-    wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
-
-    let container = container_of(&agent, &server_id);
-    let found = inspect(&container).await.expect("the container exists");
-    let mount = found
-        .mounts
-        .unwrap_or_default()
-        .into_iter()
-        .find(|m| {
-            m.destination.as_deref() == Some("/usr/lib/openarena-server/baseoa/zz-gspawn-test.pk3")
-        })
-        .expect("the file is mounted");
-    assert_eq!(mount.rw, Some(false));
-    assert!(
-        mount
-            .source
-            .is_some_and(|s| s.ends_with(&format!("/cache/{}", sha256_hex(TEST_PK3))))
-    );
-    // The engine found the file in its game directory.
-    let call = Call::Command {
-        server_id: server_id.clone(),
-        command: "path".into(),
-    };
-    let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
-        panic!("expected a command reply");
-    };
-    assert!(
-        output.contains("baseoa/zz-gspawn-test.pk3 (1 files)"),
-        "{output}"
-    );
-
-    let stop = Call::Stop {
-        server_id: server_id.clone(),
-    };
-    assert_eq!(
-        result(request(&broker, &agent, stop).await),
-        ReplyBody::Stop
-    );
-    let stderr = agent.terminate().await;
-    assert!(!stderr.contains("s3cret"), "the URL is in the log");
-    let authority = url
-        .strip_prefix("http://")
-        .unwrap()
-        .split('/')
-        .next()
-        .unwrap();
-    let port = authority.rsplit(':').next().unwrap();
-    assert!(
-        !stderr.contains(authority) && !stderr.contains(&format!("port={port}")),
-        "the host of the URL is in the log"
-    );
-    assert!(!record(&agent, &server_id).to_string().contains("s3cret"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_spawn_with_a_wrong_checksum_fails() {
+#[tokio::test]
+async fn a_package_the_box_lacks_is_pulled() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &[]).await;
     let mut events = broker.events();
-    let url = serve_pk3().await;
-
-    let call = spawn_with_file("k-bad-sum", &url, sha256_hex(b"another file"));
-    let ReplyBody::Spawn { server_id } = result(request(&broker, &agent, call).await) else {
-        panic!("expected a spawn reply");
+    let Call::Spawn(mut absent) = spawn_call("k-absent", CONFIG) else {
+        unreachable!()
+    };
+    absent.game = "gspawn-absent:0".into();
+    let server_id = match request(&broker, &agent, Call::Spawn(absent)).await {
+        Outcome::Result(ReplyBody::Spawn { server_id }) => server_id,
+        other => panic!("expected a spawn reply, got {other:?}"),
     };
     let failed = wait_for_state(&mut events, &server_id, ServerState::Failed, EVENT_WITHIN).await;
     assert_eq!(
         failed.reason,
-        Some(gspawn_protocol::EndReason::ChecksumMismatch)
+        Some(gspawn_protocol::EndReason::ImagePullFailed)
     );
-    assert_eq!(
-        failed.message.as_deref(),
-        Some("cannot fetch baseoa/zz-gspawn-test.pk3: the checksum does not match")
-    );
-    assert_eq!(
-        record(&agent, &server_id)["container_id"],
-        serde_json::Value::Null
-    );
+    // Docker's answer to the lookup is "No such image". The message is the pull's failure.
+    let message = failed.message.unwrap();
+    assert!(!message.contains("No such image"), "{message}");
 }
 
 /// The value the engine reports for the cvar `dedicated`.
@@ -609,8 +483,94 @@ async fn a_spawn_sets_a_startup_setting() {
         unreachable!();
     };
     refused.settings.insert("dedicated".into(), "3".into());
+    let ReplyBody::Spawn { server_id: refused } =
+        result(request(&broker, &agent, Call::Spawn(refused)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    let failed = wait_for_state(&mut events, &refused, ServerState::Failed, EVENT_WITHIN).await;
     assert_eq!(
-        error_code(request(&broker, &agent, Call::Spawn(refused)).await),
-        ErrorCode::SettingNotAllowed
+        failed.reason,
+        Some(gspawn_protocol::EndReason::SettingNotAllowed)
+    );
+}
+
+const IMAGE: &str = "ghcr.io/no42-org/gspawn-openarena:1";
+
+/// Puts the image tag back on drop, also when the test fails.
+/// A drop cannot await, and may run inside a runtime, so this gets a thread of its own.
+struct TagRestorer {
+    image_id: String,
+}
+
+impl Drop for TagRestorer {
+    fn drop(&mut self) {
+        let image_id = self.image_id.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (repo, tag) = IMAGE.rsplit_once(':').unwrap();
+                    let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
+                    let _ = docker().tag_image(&image_id, Some(options)).await;
+                });
+        })
+        .join();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_found_again_without_its_image_tag() {
+    let broker = start_broker().await;
+    let mut agent = agent(&broker, "info", &[]).await;
+    let server_id = spawn_ready(&broker, &agent, "k-untagged").await;
+    agent.terminate().await;
+
+    // -f, because Docker refuses to untag an image a running container uses.
+    // --no-prune keeps the image itself. Only the tag goes.
+    let image_id = docker()
+        .inspect_image(IMAGE, None::<InspectImageOptions>)
+        .await
+        .unwrap()
+        .id
+        .expect("the image has an ID");
+    let _restore = TagRestorer { image_id };
+    let untag = RemoveImageOptionsBuilder::new()
+        .force(true)
+        .noprune(true)
+        .build();
+    docker()
+        .remove_image(IMAGE, Some(untag), None)
+        .await
+        .unwrap();
+
+    let mut events = broker.events();
+    agent.restart(&broker).await;
+    let hello = next_hello(&mut events, EVENT_WITHIN).await;
+    let listed = hello.servers.iter().find(|s| s.server_id == server_id);
+    assert_eq!(
+        listed.map(|s| &s.state),
+        Some(&ServerState::Ready),
+        "{hello:?}"
+    );
+    // The image has no tag left, so it names no package.
+    assert!(
+        !hello.packages.iter().any(|p| p == "gspawn-openarena:1"),
+        "{hello:?}"
+    );
+    let call = Call::Command {
+        server_id: server_id.clone(),
+        command: "echo untagged".into(),
+    };
+    let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
+        panic!("expected a command reply");
+    };
+    assert!(output.contains("untagged"), "{output}");
+    let stop = Call::Stop { server_id };
+    assert_eq!(
+        result(request(&broker, &agent, stop).await),
+        ReplyBody::Stop
     );
 }

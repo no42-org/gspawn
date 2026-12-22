@@ -15,14 +15,15 @@ pub struct ServerSummary {
     /// Free text chosen by the broker at spawn, such as a match ID.
     /// The agent stores and returns it and never interprets it.
     pub label: String,
-    /// The name of the game definition, as listed in `hello.games[].name`.
+    /// The package of the spawn, as `repository:tag`, as `hello.packages` lists it.
     pub game: String,
     /// Where the server is in its life.
     pub state: ServerState,
     /// The address players connect to. Absent for `unmanaged`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// The UDP game port. Absent for `unmanaged`.
+    /// The UDP game port. Absent for `unmanaged`, and for `fetching`, which picks it.
+    /// A server that ended before it had one has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Why the server ended. Present for `stopped` and `failed`.
@@ -50,7 +51,8 @@ pub struct ServerSummary {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ServerState {
-    /// Pulling the image and downloading content.
+    /// Finding or pulling the image, reading its definition, checking the settings and
+    /// picking the port.
     Fetching,
     /// The container runs but the server does not answer yet.
     Starting,
@@ -65,7 +67,7 @@ pub enum ServerState {
     /// The server never reached ready.
     Failed,
     /// A running container that the agent cannot manage: one with this agent's label and no
-    /// live record, or the container of a server whose game definition is missing.
+    /// live record, or the container of a server whose definition the agent cannot read.
     Unmanaged,
     /// A state this version of the protocol does not know. Never sent.
     /// A receiver reads any value a newer peer adds as this one.
@@ -90,10 +92,12 @@ pub enum EndReason {
     ExitedBeforeReady,
     /// The agent restarted while the server was being set up, and cannot resume it.
     AgentRestarted,
-    /// A file the spawn named could not be downloaded.
-    FetchFailed,
-    /// A file the spawn named was downloaded and has another SHA-256.
-    ChecksumMismatch,
+    /// The image has no definition label, or the label is invalid.
+    NoDefinition,
+    /// The game has no such setting, or does not admit the value.
+    SettingNotAllowed,
+    /// Every port in the game's range is taken.
+    NoFreePort,
     /// A reason this version of the protocol does not know. Never sent.
     /// A receiver reads any value a newer peer adds as this one.
     #[serde(other)]
@@ -155,8 +159,9 @@ mod tests {
             (EndReason::StartTimeout, "start_timeout"),
             (EndReason::ExitedBeforeReady, "exited_before_ready"),
             (EndReason::AgentRestarted, "agent_restarted"),
-            (EndReason::FetchFailed, "fetch_failed"),
-            (EndReason::ChecksumMismatch, "checksum_mismatch"),
+            (EndReason::NoDefinition, "no_definition"),
+            (EndReason::SettingNotAllowed, "setting_not_allowed"),
+            (EndReason::NoFreePort, "no_free_port"),
         ];
         for (reason, wire) in reasons {
             assert_eq!(serde_json::to_value(&reason).unwrap(), json!(wire));

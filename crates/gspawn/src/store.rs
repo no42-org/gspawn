@@ -25,6 +25,21 @@ pub struct Record {
     pub container_id: Option<String>,
     /// True from the moment a stop was asked for. Tells a stop from a crash after a restart.
     pub stop_requested: bool,
+    /// The package the server runs. `None` until the server leaves `fetching`.
+    #[serde(default)]
+    pub package: Option<Packaged>,
+}
+
+/// The package a server started from, as its record keeps it.
+/// A restart handles the server by this definition and reads no image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Packaged {
+    /// The full image name, prefix included.
+    pub image: String,
+    /// The ID of the image the container started from.
+    pub image_id: String,
+    /// The definition text as the image's label carried it. It holds no secret.
+    pub definition: String,
 }
 
 impl fmt::Debug for Record {
@@ -36,6 +51,7 @@ impl fmt::Debug for Record {
             .field("password", &"<redacted>")
             .field("container_id", &self.container_id)
             .field("stop_requested", &self.stop_requested)
+            .field("package", &self.package)
             .finish()
     }
 }
@@ -203,6 +219,11 @@ mod tests {
             password: "Pa55wordPa55wordPa55word".into(),
             container_id: Some("c0ffee".into()),
             stop_requested: false,
+            package: Some(Packaged {
+                image: "registry.test/games/openarena:1".into(),
+                image_id: "sha256:0a".into(),
+                definition: "password_line = \"set rconpassword {password}\"\n".into(),
+            }),
         }
     }
 
@@ -323,9 +344,22 @@ mod tests {
     }
 
     #[test]
+    fn a_record_saved_before_packages_loads_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut old = serde_json::to_value(record("s-old")).unwrap();
+        old.as_object_mut().unwrap().remove("package");
+        std::fs::write(dir.path().join("meta/s-old.json"), old.to_string()).unwrap();
+        let (records, unreadable) = store.load();
+        assert!(unreadable.is_empty());
+        assert_eq!(records[0].package, None);
+    }
+
+    #[test]
     fn a_record_in_debug_output_hides_the_password() {
         let shown = format!("{:?}", record("s-one"));
         assert!(!shown.contains("Pa55word"), "{shown}");
+        assert!(shown.contains("{password}"), "{shown}");
         assert!(
             shown.contains("<redacted>") && shown.contains("s-one"),
             "{shown}"

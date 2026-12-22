@@ -5,7 +5,7 @@
 
 //! The text a person sees at the dev broker: event lines and command answers.
 
-use gspawn_protocol::{Call, Event, Outcome, ServerSummary, Spawn, SpawnFile};
+use gspawn_protocol::{Call, Event, Outcome, ServerSummary, Spawn};
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
 
@@ -14,9 +14,8 @@ use crate::{BrokerEvent, DevBroker};
 const HELP: &str = "commands:
   agents             list the connected agents
   list <agent_id>    ask an agent for its servers
-  spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]... [--set <name> <value>]...
+  spawn <agent_id> <game> <config-file> [label] [--set <name> <value>]...
                      start a server with the text of the config file,
-                     with each file fetched from its URL,
                      and with each startup setting of the game
   stop <agent_id> <server_id>
   cmd <agent_id> <server_id> <command...>
@@ -136,11 +135,10 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
         ["spawn", agent_id, game, path, rest @ ..] => {
             let label_len = rest
                 .iter()
-                .position(|a| matches!(*a, "--file" | "--set"))
+                .position(|a| *a == "--set")
                 .unwrap_or(rest.len());
             let (label, options) = rest.split_at(label_len);
-            let Some((files, settings)) = spawn_options(options).filter(|_| label.len() <= 1)
-            else {
+            let Some(settings) = spawn_options(options).filter(|_| label.len() <= 1) else {
                 return HELP.into();
             };
             let config = match std::fs::read_to_string(path) {
@@ -152,7 +150,6 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                 label: label.first().copied().unwrap_or_default().into(),
                 game: (*game).into(),
                 config,
-                files,
                 settings,
             };
             ask(broker, agent_id, Call::Spawn(spawn)).await
@@ -193,21 +190,12 @@ fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).expect("protocol values serialise")
 }
 
-/// The files and settings named by `--file <path> <sha256> <url>` and
-/// `--set <name> <value>` groups, in any order. `None` when a group is incomplete or
-/// something else stands between them.
-fn spawn_options(mut args: &[&str]) -> Option<(Vec<SpawnFile>, BTreeMap<String, String>)> {
-    let (mut files, mut settings) = (Vec::new(), BTreeMap::new());
+/// The settings named by `--set <name> <value>` groups. `None` when a group is
+/// incomplete or something else stands between them.
+fn spawn_options(mut args: &[&str]) -> Option<BTreeMap<String, String>> {
+    let mut settings = BTreeMap::new();
     while !args.is_empty() {
         args = match args {
-            ["--file", path, sha256, url, rest @ ..] => {
-                files.push(SpawnFile {
-                    path: (*path).into(),
-                    url: (*url).into(),
-                    sha256: (*sha256).into(),
-                });
-                rest
-            }
             ["--set", name, value, rest @ ..] => {
                 // A name set twice is a typing mistake, not a choice of the last one.
                 if settings.insert((*name).into(), (*value).into()).is_some() {
@@ -218,5 +206,5 @@ fn spawn_options(mut args: &[&str]) -> Option<(Vec<SpawnFile>, BTreeMap<String, 
             _ => return None,
         };
     }
-    Some((files, settings))
+    Some(settings)
 }

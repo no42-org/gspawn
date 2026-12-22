@@ -71,7 +71,7 @@ async fn agent_says_hello_with_host_facts() {
     assert_eq!(hello.agent_id, "agent-1");
     assert!(hello.cores >= 1);
     assert_eq!(hello.max_servers, hello.cores);
-    assert!(hello.games.is_empty() && hello.servers.is_empty());
+    assert!(hello.packages.is_empty() && hello.servers.is_empty());
     link.abort();
 }
 
@@ -188,13 +188,13 @@ struct Slow {
 }
 
 impl LinkPeer for Slow {
-    fn attach(
+    async fn attach(
         &self,
     ) -> (
         gspawn_protocol::Hello,
         tokio::sync::broadcast::Receiver<gspawn_protocol::Event>,
     ) {
-        self.agent.attach()
+        self.agent.attach().await
     }
 
     async fn handle(&self, _: Request) -> Outcome {

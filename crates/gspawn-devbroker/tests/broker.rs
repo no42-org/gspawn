@@ -85,7 +85,7 @@ fn hello(agent_id: &str, protocol: ProtocolVersion) -> Message {
         cores: 2,
         memory_bytes: 1 << 30,
         max_servers: 1,
-        games: vec![],
+        packages: vec![],
         servers: vec![],
     });
     Message::text(serde_json::to_string(&hello).unwrap())
@@ -655,67 +655,15 @@ async fn the_prompt_spawns_from_a_config_file() {
         label,
         game,
         config: sent,
-        files,
         settings,
     } = spawn;
-    assert!(files.is_empty() && settings.is_empty());
+    assert!(settings.is_empty());
     assert_eq!(
         (label.as_str(), game.as_str(), sent.as_str()),
         ("match-7", "openarena", config)
     );
     assert!(!request_key.is_empty());
     assert!(out.contains("srv-1"), "{out}");
-}
-
-#[tokio::test]
-async fn the_prompt_spawns_with_files() {
-    let broker = start().await;
-    let (id, credential) = enrolled(broker.addr()).await;
-    let mut socket = welcomed(broker.addr(), &id, &credential).await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("server.cfg");
-    std::fs::write(&path, "map oa_dm1\n").unwrap();
-    let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    let url = "http://127.0.0.1:1/s3cret/zz.pk3";
-
-    // With a label and without one.
-    for label in ["match-7 ", ""] {
-        let line = format!(
-            "spawn agent-1 openarena {} {label}--file baseoa/zz.pk3 {sha} {url} --file baseoa/yy.pk3 {sha} {url}",
-            path.display()
-        );
-        let (out, spawn) = tokio::join!(command(&broker, &line), async {
-            let BrokerMessage::Request(Request {
-                id,
-                call: Call::Spawn(spawn),
-            }) = next_broker_message(&mut socket).await
-            else {
-                panic!("expected spawn");
-            };
-            let reply = AgentMessage::Reply(Reply {
-                id,
-                outcome: Outcome::Result(ReplyBody::Spawn {
-                    server_id: "srv-1".into(),
-                }),
-            });
-            socket
-                .send(Message::text(serde_json::to_string(&reply).unwrap()))
-                .await
-                .unwrap();
-            spawn
-        });
-        assert_eq!(spawn.label, label.trim());
-        let named: Vec<_> = spawn
-            .files
-            .iter()
-            .map(|f| (f.path.as_str(), f.sha256.as_str(), f.url.as_str()))
-            .collect();
-        assert_eq!(
-            named,
-            [("baseoa/zz.pk3", sha, url), ("baseoa/yy.pk3", sha, url)]
-        );
-        assert!(out.contains("srv-1") && !out.contains("s3cret"), "{out}");
-    }
 }
 
 #[tokio::test]
@@ -726,13 +674,11 @@ async fn the_prompt_spawns_with_settings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.cfg");
     std::fs::write(&path, "map oa_dm1\n").unwrap();
-    let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    let url = "http://127.0.0.1:1/s3cret/zz.pk3";
 
-    // With a label and without one. Settings and files in any order.
+    // With a label and without one.
     for label in ["match-7 ", ""] {
         let line = format!(
-            "spawn agent-1 openarena {} {label}--set dedicated 2 --file baseoa/zz.pk3 {sha} {url} --set fs_game cpma",
+            "spawn agent-1 openarena {} {label}--set dedicated 2 --set fs_game cpma",
             path.display()
         );
         let (out, spawn) = tokio::join!(command(&broker, &line), async {
@@ -757,7 +703,6 @@ async fn the_prompt_spawns_with_settings() {
         });
         assert!(out.contains("srv-1"), "{out}");
         assert_eq!(spawn.label, label.trim());
-        assert_eq!(spawn.files.len(), 1);
         let settings: Vec<(&str, &str)> = spawn
             .settings
             .iter()
@@ -786,18 +731,13 @@ async fn a_set_argument_with_a_missing_value_shows_the_help() {
 }
 
 #[tokio::test]
-async fn a_file_argument_with_a_missing_value_shows_the_help() {
+async fn a_stray_argument_shows_the_help() {
     let broker = start().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.cfg");
     std::fs::write(&path, "map oa_dm1\n").unwrap();
-    for files in [
-        "--file baseoa/zz.pk3 abc",
-        "--file",
-        "one two",
-        "m --file a b c d",
-    ] {
-        let line = format!("spawn agent-1 openarena {} {files}", path.display());
+    for stray in ["--file baseoa/zz.pk3 abc", "one two", "m --file a b c d"] {
+        let line = format!("spawn agent-1 openarena {} {stray}", path.display());
         let out = command(&broker, &line).await;
         assert!(out.starts_with("commands:"), "{line}: {out}");
     }

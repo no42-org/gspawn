@@ -368,6 +368,85 @@ fn run_refuses_a_retention_time_that_is_no_number() {
     assert!(stderr.contains("soon"), "{stderr}");
 }
 
+/// A valid config file in `dir` for a broker that is not there.
+fn valid_config(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("agent.toml");
+    let config = AgentConfig {
+        broker: gspawn::config::BrokerUrl::parse("http://127.0.0.1:1", true).unwrap(),
+        agent_id: "agent-1".into(),
+        credential: "secret".into(),
+        ca_cert: None,
+        insecure: true,
+        max_servers: None,
+    };
+    AgentConfig::reserve(&path)
+        .unwrap()
+        .commit(&config)
+        .unwrap();
+    path
+}
+
+#[test]
+fn run_refuses_a_prefix_without_a_registry_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    for prefix in ["games", "Registry.example.org/games/"] {
+        let out = gspawn()
+            .args(["run", "--config"])
+            .arg(&config)
+            .args(["--registry", prefix])
+            .assert()
+            .code(2);
+        let stderr = stderr(&out);
+        assert!(stderr.contains("invalid --registry"), "{prefix}: {stderr}");
+        assert!(
+            stderr.contains(&format!("\"{prefix}\"")),
+            "{prefix}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn run_without_a_registry_warns_that_no_spawn_can_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    // The agent keeps trying to reach the broker, so the timeout ends it.
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .timeout(Duration::from_secs(2))
+        .assert();
+    let stderr = stderr(&out);
+    let warning = |line: &&str| {
+        line.contains("WARN")
+            && line.contains("no trusted registry is set, so no spawn can succeed")
+    };
+    assert_eq!(stderr.lines().filter(warning).count(), 1, "{stderr}");
+}
+
+#[test]
+fn run_no_longer_takes_a_games_dir() {
+    let out = gspawn()
+        .args(["run", "--games-dir", "/tmp/x"])
+        .assert()
+        .code(2);
+    let stderr = stderr(&out);
+    assert!(
+        stderr.contains("unexpected argument '--games-dir'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn run_help_names_the_registry_flag() {
+    let out = gspawn().args(["run", "--help"]).assert().success();
+    let stdout = stdout(&out);
+    assert!(stdout.contains("--registry <REGISTRY>"), "{stdout}");
+    assert!(stdout.contains("Repeat the flag for more"), "{stdout}");
+}
+
 #[test]
 fn run_help_names_the_retention_time() {
     let out = gspawn().args(["run", "--help"]).assert().success();

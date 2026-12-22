@@ -13,20 +13,15 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
-use gspawn::content::{Cache, Http};
-use gspawn::games::Games;
 use gspawn::host::HostFacts;
 use gspawn::link;
+use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::Level;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(version, about = "The gspawn agent")]
@@ -66,9 +61,9 @@ enum Command {
         /// Where the agent keeps its server records and server directories
         #[arg(long, default_value = "/var/lib/gspawn")]
         state_dir: PathBuf,
-        /// The directory with one game definition file per game
-        #[arg(long, default_value = "/etc/gspawn/games")]
-        games_dir: PathBuf,
+        /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more.
+        #[arg(long = "registry")]
+        registry: Vec<String>,
         /// The address players use to reach this box, default is the local address of
         /// the route to the broker
         #[arg(long)]
@@ -82,16 +77,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_env("GSPAWN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    // The HTTP connection code logs the host and port of every URL at debug. The URL of
-    // a file is a secret, so that code never logs below info, whatever GSPAWN_LOG says.
-    // A directive added to the filter cannot do this: a longer target in GSPAWN_LOG wins.
-    let no_url =
-        filter_fn(|meta| !meta.target().starts_with("hyper_util") || *meta.level() <= Level::INFO);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        .finish()
-        .with(no_url)
         .init();
     match Cli::parse().command {
         Command::Up {
@@ -125,7 +113,7 @@ async fn main() -> ExitCode {
         Command::Run {
             config,
             state_dir,
-            games_dir,
+            registry,
             advertise_addr,
             keep_ended_hours,
         } => {
@@ -133,8 +121,18 @@ async fn main() -> ExitCode {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
+            if registry.is_empty() {
+                tracing::warn!(
+                    "no trusted registry is set, so no spawn can succeed. \
+                     Use --registry to set one"
+                );
+            }
+            let registries = match Registries::new(registry) {
+                Ok(registries) => registries,
+                Err(reason) => return fail(2, format!("invalid --registry: {reason}")),
+            };
             let keep_ended = Duration::from_secs(u64::from(keep_ended_hours) * 60 * 60);
-            match run(config, &state_dir, &games_dir, advertise_addr, keep_ended).await {
+            match run(config, &state_dir, registries, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(1, e),
             }
@@ -178,7 +176,7 @@ fn fail(status: u8, error: impl std::fmt::Display) -> ExitCode {
 async fn run(
     config: AgentConfig,
     state_dir: &Path,
-    games_dir: &Path,
+    registries: Registries,
     advertise_addr: Option<String>,
     keep_ended: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -207,12 +205,7 @@ async fn run(
         address,
         keep_ended,
     };
-    let games = Games::load(games_dir);
-    let cache_dir = state_dir.join("cache");
-    let cache = Http::new()
-        .and_then(|http| Cache::open(&cache_dir, Arc::new(http)))
-        .map_err(|e| format!("cannot open the file cache {}: {e}", cache_dir.display()))?;
-    let servers = Servers::open(options, games, store, cache, Docker::local(), Rcon).await;
+    let servers = Servers::open(options, registries, store, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));
     tokio::select! {
         never = link::run(&config, &trust, agent) => match never {},

@@ -13,7 +13,8 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
-    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    ListContainersOptionsBuilder, ListImagesOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 use std::collections::HashMap;
@@ -25,10 +26,23 @@ pub const LABEL_AGENT: &str = "org.no42.gspawn.agent";
 /// The label that names the server a container runs.
 pub const LABEL_SERVER: &str = "org.no42.gspawn.server";
 
+/// The label that carries a package image's definition.
+pub const LABEL_DEFINITION: &str = "org.no42.gspawn.definition";
+
+/// An image on the box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    /// The content ID, such as `sha256:...`.
+    pub id: String,
+    /// The text of `LABEL_DEFINITION`, when the image has one.
+    pub definition: Option<String>,
+}
+
 /// What to run in a new container.
 pub struct ContainerSpec {
     /// `gspawn-<server_id>`.
     pub name: String,
+    /// The image ID, so the container runs exactly the image whose definition was read.
     pub image: String,
     /// Replaces the image's command. The entrypoint stays.
     pub command: Vec<String>,
@@ -72,8 +86,19 @@ pub enum ContainerError {
 /// The container runtime, as far as the agent needs it.
 /// Display of `ContainerError` is safe to send to the broker.
 pub trait Containers: Send + Sync + 'static {
-    /// Makes the image available. Pulls only when the box does not have it.
-    fn ensure_image(&self, image: &str) -> impl Future<Output = Result<(), ContainerError>> + Send;
+    /// The image of that name or ID on the box. `None` when the box has none.
+    /// Any other failure is an error.
+    fn image(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<Image>, ContainerError>> + Send;
+    /// Pulls the image `name`, which carries a tag, with no credentials.
+    fn pull(&self, name: &str) -> impl Future<Output = Result<(), ContainerError>> + Send;
+    /// Each name of each image on the box that carries `LABEL_DEFINITION`,
+    /// with the label's text.
+    fn packaged(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, ContainerError>> + Send;
     /// Creates and starts a container on the host network, with a read-only root file system,
     /// all capabilities dropped and no new privileges. Returns the container ID.
     fn start(
@@ -123,31 +148,49 @@ impl Docker {
 }
 
 impl Containers for Docker {
-    async fn ensure_image(&self, image: &str) -> Result<(), ContainerError> {
+    async fn image(&self, name: &str) -> Result<Option<Image>, ContainerError> {
         let docker = self.client()?;
         match docker
-            .inspect_image(image, None::<InspectImageOptions>)
+            .inspect_image(name, None::<InspectImageOptions>)
             .await
         {
-            Ok(_) => return Ok(()),
-            Err(e) if status(&e) != Some(404) => return Err(failed(e)),
-            Err(_) => {}
+            Ok(inspect) => Ok(Some(Image {
+                id: inspect.id.unwrap_or_default(),
+                definition: inspect
+                    .config
+                    .and_then(|config| config.labels)
+                    .and_then(|mut labels| labels.remove(LABEL_DEFINITION)),
+            })),
+            Err(e) if status(&e) == Some(404) => Ok(None),
+            Err(e) => Err(failed(e)),
         }
-        // Docker pulls every tag of a name without one, so name the tag the CLI would.
-        let tagged = image.contains('@')
-            || image
-                .rsplit('/')
-                .next()
-                .is_some_and(|last| last.contains(':'));
-        let mut options = CreateImageOptionsBuilder::new().from_image(image);
-        if !tagged {
-            options = options.tag("latest");
-        }
+    }
+
+    async fn pull(&self, name: &str) -> Result<(), ContainerError> {
+        let docker = self.client()?;
+        let options = CreateImageOptionsBuilder::new().from_image(name).build();
         docker
-            .create_image(Some(options.build()), None, None)
+            .create_image(Some(options), None, None)
             .try_for_each(|_| async { Ok(()) })
             .await
             .map_err(failed)
+    }
+
+    async fn packaged(&self) -> Result<Vec<(String, String)>, ContainerError> {
+        let docker = self.client()?;
+        let filters = HashMap::from([("label", vec![LABEL_DEFINITION.to_string()])]);
+        let options = ListImagesOptionsBuilder::new().filters(&filters).build();
+        let images = docker.list_images(Some(options)).await.map_err(failed)?;
+        Ok(images
+            .into_iter()
+            .flat_map(|image| {
+                let text = image.labels.get(LABEL_DEFINITION).cloned();
+                image
+                    .repo_tags
+                    .into_iter()
+                    .filter_map(move |name| Some((name, text.clone()?)))
+            })
+            .collect())
     }
 
     async fn start(&self, spec: &ContainerSpec) -> Result<String, ContainerError> {

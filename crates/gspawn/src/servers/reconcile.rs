@@ -13,12 +13,11 @@
 
 use super::{End, ended};
 use crate::containers::Labelled;
-use crate::games::{GameDefinition, Games};
+use crate::packages::Definition;
 use crate::printable::printable;
 use crate::store::Record;
 use gspawn_protocol::{EndReason, ServerState, ServerSummary};
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 /// Where the task of a server found at start enters the lifecycle, with the server's container.
 pub(super) enum Found {
@@ -38,18 +37,18 @@ pub(super) enum Plan {
         changed: bool,
         remove: Option<String>,
     },
-    /// A server of the installed `game` that carries on in a task from `found`. `None` when
-    /// Docker could not list its containers and the record names none: the task lists again,
-    /// then decides.
+    /// A server that carries on in a task from `found`, by the `definition` its record holds.
+    /// `found` is `None` when Docker could not list its containers and the record names
+    /// none: the task lists again, then decides.
     Live {
         record: Record,
         found: Option<Found>,
-        game: Arc<GameDefinition>,
+        definition: Box<Definition>,
         port: u16,
     },
     /// A running `container` that no live server can manage. `record` is a stand-in, never
-    /// saved. `kept` is the saved record of a server whose game definition is missing. It stays on
-    /// disk as it is, so a corrected definition and a restart bring the server back.
+    /// saved. `kept` is the saved record of a server whose definition this agent cannot read.
+    /// It stays on disk as it is, so an agent that reads the definition brings the server back.
     Unmanaged {
         record: Record,
         container: String,
@@ -57,11 +56,11 @@ pub(super) enum Plan {
     },
 }
 
-/// Plans every server against Docker's containers and the installed `games`. `listing` is
-/// `None` when Docker could not list them. Then the container a record names stands in for
-/// the listing, ended servers are left as they are, and no container without a live record is
-/// listed as unmanaged.
-pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &Games) -> Vec<Plan> {
+/// Plans every server against Docker's containers, by the definition each record holds.
+/// `listing` is `None` when Docker could not list them. Then the container a record names
+/// stands in for the listing, ended servers are left as they are, and no container without a
+/// live record is listed as unmanaged.
+pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Plan> {
     let mut plans = Vec::new();
     let mut taken = BTreeSet::new();
     let mut claimed = BTreeSet::new();
@@ -94,10 +93,10 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &G
             None => (record.container_id.clone(), record.container_id.is_some()),
         };
         claimed.extend(container.clone());
-        let game = games.get(&record.summary.game);
-        // A server that may hold a match is not ended for a definition that is missing, for
-        // example after a typo in it. Nor is it managed without one.
-        if let (None, Some(container)) = (&game, container.as_deref().filter(|_| may_run)) {
+        let definition = definition_of(&record);
+        // A server that may hold a match is not ended for a definition this agent cannot read,
+        // for example after an upgrade that changed the contract. Nor is it managed without one.
+        if let (None, Some(container)) = (&definition, container.as_deref().filter(|_| may_run)) {
             let mut stand_in = unmanaged(server_id, container);
             stand_in.summary.label.clone_from(&record.summary.label);
             stand_in.summary.game.clone_from(&record.summary.game);
@@ -120,18 +119,21 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &G
             record.container_id = container.clone().or(record.container_id);
             carry_on(&record, container.as_deref()).map(Some)
         };
-        // A record always has a port.
-        let end = match (found, game.zip(record.summary.port)) {
-            (Ok(found), Some((game, port))) => {
+        // A record has a port from `starting` on, and the package with it.
+        let end = match (found, definition.zip(record.summary.port)) {
+            (Ok(found), Some((definition, port))) => {
                 plans.push(Plan::Live {
                     record,
                     found,
-                    game,
+                    definition,
                     port,
                 });
                 continue;
             }
-            (Ok(_), None) => End::lost(&record.summary.state, "the game is not installed"),
+            (Ok(_), None) => End::lost(
+                &record.summary.state,
+                "the agent cannot read the server's definition",
+            ),
             (Err(end), _) => end,
         };
         end.write_into(&mut record.summary);
@@ -175,6 +177,19 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>, games: &G
     plans
 }
 
+/// The definition the record of a live server holds. `None` when it holds none, or one that
+/// this agent does not parse, which is logged.
+fn definition_of(record: &Record) -> Option<Box<Definition>> {
+    let package = record.package.as_ref()?;
+    Definition::parse(&package.definition)
+        .map(Box::new)
+        .inspect_err(|reason| {
+            let server_id = &record.summary.server_id;
+            tracing::warn!(%server_id, %reason, "the definition of a server does not parse");
+        })
+        .ok()
+}
+
 /// How a server that had not ended when the agent stopped carries on, given its container now.
 /// `Err` is how it ended while the agent was away.
 pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found, End> {
@@ -188,7 +203,8 @@ pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found
         (ServerState::Starting, Some(container)) => Ok(Found::Starting(container)),
         (ServerState::Ready, Some(container)) => Ok(Found::Ready(container)),
         (ServerState::Ready, None) => Err(End::crashed(None)),
-        // `fetching`, or `starting` without a container. The agent keeps no URLs to resume with.
+        // `fetching`, or `starting` without a container. The record holds no `config` text,
+        // so the agent cannot start the server again.
         _ => Err(restarted()),
     }
 }
@@ -259,5 +275,6 @@ fn unmanaged(server_id: String, container_id: &str) -> Record {
         password: String::new(),
         container_id: Some(container_id.into()),
         stop_requested: false,
+        package: None,
     }
 }

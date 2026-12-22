@@ -1,18 +1,12 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
 # SPDX-License-Identifier: MIT
 
-name = "openarena"
-version = "1"
-image = "ghcr.io/no42-org/gspawn-openarena:1"
 console = "openarena"
 ports = { first = 27960, last = 27999 }
 user = "10001:10001"
 data_dir = "/data"
 config_path = "baseoa/server.cfg"
 agent_config_mount = "/usr/lib/openarena-server/baseoa/gspawn.cfg"
-# The engine's base path. A broker may add .pk3 files to the game directory, such as maps.
-content_dir = "/usr/lib/openarena-server"
-allowed_files = ["baseoa/*.pk3"]
 ready_command = "echo gspawn-ready"
 quit_command = "quit"
 password_line = "set rconpassword \"{password}\""

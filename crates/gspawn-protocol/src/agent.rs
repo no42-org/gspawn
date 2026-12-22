@@ -47,19 +47,10 @@ pub struct Hello {
     pub memory_bytes: u64,
     /// The most game servers the agent runs at once.
     pub max_servers: u32,
-    /// The games this agent can run.
-    pub games: Vec<GameInfo>,
+    /// The packages this agent has on the box, as `repository:tag`.
+    pub packages: Vec<String>,
     /// Every game server the agent knows, whatever its state.
     pub servers: Vec<ServerSummary>,
-}
-
-/// One game an agent can run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct GameInfo {
-    /// The game's name, such as "valheim".
-    pub name: String,
-    /// The version of the game definition installed on the box.
-    pub version: String,
 }
 
 /// Answer to the request with the same `id`.
@@ -117,20 +108,10 @@ pub enum ErrorCode {
     Internal,
     /// The agent handles too many requests at once. Try again later.
     Busy,
-    /// `spawn` names a game that is not installed on this agent.
-    UnknownGame,
     /// The agent already runs as many servers as it may.
     ServerLimit,
-    /// Every port in the game's range is taken.
-    NoFreePort,
     /// The `request_key` of a `spawn` is bound to a server with other parameters.
     RequestKeyConflict,
-    /// The game requires a file that the spawn does not name.
-    MissingFile,
-    /// The game does not admit a file's path, or the spawn names a path twice.
-    FileNotAllowed,
-    /// The game has no such setting, or does not admit the value.
-    SettingNotAllowed,
     /// The agent has no server with this `server_id`.
     UnknownServer,
     /// The server is not in a state that takes this request. The message names the state.
@@ -281,13 +262,8 @@ mod tests {
             (ErrorCode::BadRequest, "bad_request"),
             (ErrorCode::Internal, "internal"),
             (ErrorCode::Busy, "busy"),
-            (ErrorCode::UnknownGame, "unknown_game"),
             (ErrorCode::ServerLimit, "server_limit"),
-            (ErrorCode::NoFreePort, "no_free_port"),
             (ErrorCode::RequestKeyConflict, "request_key_conflict"),
-            (ErrorCode::MissingFile, "missing_file"),
-            (ErrorCode::FileNotAllowed, "file_not_allowed"),
-            (ErrorCode::SettingNotAllowed, "setting_not_allowed"),
             (ErrorCode::UnknownServer, "unknown_server"),
             (ErrorCode::NotReady, "not_ready"),
             (ErrorCode::Timeout, "timeout"),
@@ -341,24 +317,21 @@ mod tests {
             cores: 8,
             memory_bytes: 17179869184,
             max_servers: 4,
-            games: vec![GameInfo {
-                name: "valheim".into(),
-                version: "1.2".into(),
-            }],
+            packages: vec!["arena:1".into()],
             servers: vec![server(ServerState::Fetching)],
         });
         assert_wire(
             msg,
             json!({
                 "type": "hello",
-                "protocol": "0.3",
+                "protocol": "0.4",
                 "agent_id": "agent-1",
                 "agent_version": "0.1.0",
                 "arch": "x86_64",
                 "cores": 8,
                 "memory_bytes": 17179869184u64,
                 "max_servers": 4,
-                "games": [{"name": "valheim", "version": "1.2"}],
+                "packages": ["arena:1"],
                 "servers": [{"server_id": "s-4k2m9x7q1b3z", "label": "Final",
                              "game": "openarena", "state": "fetching"}]
             }),

@@ -582,7 +582,12 @@ async fn a_spawn_sets_a_startup_setting() {
     let agent = agent(&broker, "info", &[]).await;
     let mut events = broker.events();
 
-    let Call::Spawn(mut spawn) = spawn_call("k-setting", CONFIG) else {
+    // `dedicated 2` announces the server to the engine's public master servers. A test
+    // must not, so its config names no master before the map starts.
+    let no_masters: String = (1..=5)
+        .map(|n| format!("set sv_master{n} \"\"\n"))
+        .collect();
+    let Call::Spawn(mut spawn) = spawn_call("k-setting", &format!("{no_masters}{CONFIG}")) else {
         unreachable!();
     };
     spawn.settings.insert("dedicated".into(), "2".into());

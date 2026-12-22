@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{GameStatus, ProtocolVersion, ServerSummary};
+use crate::{GameStatus, ProtocolVersion, Server};
 
 /// A message the agent sends to the broker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -25,8 +25,8 @@ pub enum AgentMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// A server changed state. `server` is the whole summary after the change.
-    ServerState { server: ServerSummary },
+    /// A server changed state. `server` is the whole server after the change.
+    ServerState { server: Server },
 }
 
 /// What an agent tells the broker about itself when a connection opens.
@@ -50,7 +50,7 @@ pub struct Hello {
     /// The packages this agent has on the box, as `repository:tag`.
     pub packages: Vec<String>,
     /// Every game server the agent knows, whatever its state.
-    pub servers: Vec<ServerSummary>,
+    pub servers: Vec<Server>,
 }
 
 /// Answer to the request with the same `id`.
@@ -75,9 +75,9 @@ pub enum Outcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplyBody {
     /// Every server the agent knows, whatever its state.
-    List { servers: Vec<ServerSummary> },
-    /// The ID of the new server, or of the existing one for a repeated `request_key`.
-    Spawn { server_id: String },
+    List { servers: Vec<Server> },
+    /// The new server, or the one the name already has for a repeated spawn, as it is now.
+    Spawn { server: Server },
     /// The server has stopped, or had already ended.
     Stop,
     /// What the server's console printed in answer to the command.
@@ -110,9 +110,10 @@ pub enum ErrorCode {
     Busy,
     /// The agent already runs as many servers as it may.
     ServerLimit,
-    /// The `request_key` of a `spawn` is bound to a server with other parameters.
-    RequestKeyConflict,
-    /// The agent has no server with this `server_id`.
+    /// The name of a `spawn` is taken by a server with another spec, or by an `unmanaged`
+    /// server.
+    NameConflict,
+    /// The agent has no server with this name.
     UnknownServer,
     /// The server is not in a state that takes this request. The message names the state.
     NotReady,
@@ -131,7 +132,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{GameStatus, PROTOCOL_VERSION, Player, ServerState};
+    use crate::{GameStatus, PROTOCOL_VERSION, Player, ServerSpec, ServerState, ServerStatus};
 
     fn assert_wire(msg: AgentMessage, wire: Value) {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
@@ -146,19 +147,23 @@ mod tests {
     }
 
     /// The server of the examples in `state`, with no state detail.
-    fn server(state: ServerState) -> ServerSummary {
-        ServerSummary {
-            server_id: "s-4k2m9x7q1b3z".into(),
-            label: "Final".into(),
-            game: "openarena".into(),
-            state,
-            address: None,
-            port: None,
-            reason: None,
-            message: None,
-            exit_code: None,
-            log_tail: None,
-            container_id: None,
+    fn server(state: ServerState) -> Server {
+        Server {
+            spec: ServerSpec {
+                name: "match-7".into(),
+                package: "openarena:1".into(),
+                settings: Default::default(),
+            },
+            status: ServerStatus {
+                state,
+                address: None,
+                port: None,
+                reason: None,
+                message: None,
+                exit_code: None,
+                log_tail: None,
+                container_id: None,
+            },
         }
     }
 
@@ -192,11 +197,13 @@ mod tests {
     #[test]
     fn spawn_reply_wire_format() {
         let body = ReplyBody::Spawn {
-            server_id: "s-4k2m9x7q1b3z".into(),
+            server: server(ServerState::Fetching),
         };
         assert_wire(
             result(1, body),
-            json!({"type": "reply", "id": 1, "result": {"kind": "spawn", "server_id": "s-4k2m9x7q1b3z"}}),
+            json!({"type": "reply", "id": 1, "result": {"kind": "spawn", "server": {
+                   "spec": {"name": "match-7", "package": "openarena:1"},
+                   "status": {"state": "fetching"}}}}),
         );
     }
 
@@ -263,7 +270,7 @@ mod tests {
             (ErrorCode::Internal, "internal"),
             (ErrorCode::Busy, "busy"),
             (ErrorCode::ServerLimit, "server_limit"),
-            (ErrorCode::RequestKeyConflict, "request_key_conflict"),
+            (ErrorCode::NameConflict, "name_conflict"),
             (ErrorCode::UnknownServer, "unknown_server"),
             (ErrorCode::NotReady, "not_ready"),
             (ErrorCode::Timeout, "timeout"),
@@ -281,29 +288,29 @@ mod tests {
     #[test]
     fn ready_server_state_event_wire_format() {
         let mut server = server(ServerState::Ready);
-        server.address = Some("192.0.2.10".into());
-        server.port = Some(27960);
+        server.status.address = Some("192.0.2.10".into());
+        server.status.port = Some(27960);
         assert_wire(
             AgentMessage::Event(Event::ServerState { server }),
-            json!({"type": "server_state", "server": {"server_id": "s-4k2m9x7q1b3z",
-                   "label": "Final", "game": "openarena", "state": "ready",
-                   "address": "192.0.2.10", "port": 27960}}),
+            json!({"type": "server_state", "server": {
+                   "spec": {"name": "match-7", "package": "openarena:1"},
+                   "status": {"state": "ready", "address": "192.0.2.10", "port": 27960}}}),
         );
     }
 
     #[test]
     fn crashed_server_state_event_wire_format() {
         let mut server = server(ServerState::Crashed);
-        server.address = Some("192.0.2.10".into());
-        server.port = Some(27960);
-        server.exit_code = Some(139);
-        server.log_tail = Some(vec!["Sys_Error: boom".into()]);
+        server.status.address = Some("192.0.2.10".into());
+        server.status.port = Some(27960);
+        server.status.exit_code = Some(139);
+        server.status.log_tail = Some(vec!["Sys_Error: boom".into()]);
         assert_wire(
             AgentMessage::Event(Event::ServerState { server }),
-            json!({"type": "server_state", "server": {"server_id": "s-4k2m9x7q1b3z",
-                   "label": "Final", "game": "openarena", "state": "crashed",
-                   "address": "192.0.2.10", "port": 27960,
-                   "exit_code": 139, "log_tail": ["Sys_Error: boom"]}}),
+            json!({"type": "server_state", "server": {
+                   "spec": {"name": "match-7", "package": "openarena:1"},
+                   "status": {"state": "crashed", "address": "192.0.2.10", "port": 27960,
+                              "exit_code": 139, "log_tail": ["Sys_Error: boom"]}}}),
         );
     }
 
@@ -332,8 +339,8 @@ mod tests {
                 "memory_bytes": 17179869184u64,
                 "max_servers": 4,
                 "packages": ["arena:1"],
-                "servers": [{"server_id": "s-4k2m9x7q1b3z", "label": "Final",
-                             "game": "openarena", "state": "fetching"}]
+                "servers": [{"spec": {"name": "match-7", "package": "openarena:1"},
+                             "status": {"state": "fetching"}}]
             }),
         );
     }

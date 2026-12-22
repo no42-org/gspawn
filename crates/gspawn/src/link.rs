@@ -291,7 +291,7 @@ fn on_text(text: &str, peer: &Arc<impl LinkPeer>, replies: &mpsc::Sender<Reply>)
             });
             None
         }
-        Err(Unreadable::Answer(reply)) => Some(reply),
+        Err(Unreadable::Answer(reply)) => Some(*reply),
         Err(Unreadable::Drop(reason)) => {
             tracing::warn!("dropping {reason} from the broker");
             None
@@ -340,7 +340,9 @@ fn describe_close(frame: Option<CloseFrame>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gspawn_protocol::{Call, ErrorCode, ProtocolError, ReplyBody, ServerState, ServerSummary};
+    use gspawn_protocol::{
+        Call, ErrorCode, ProtocolError, ReplyBody, Server, ServerSpec, ServerState, ServerStatus,
+    };
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
 
@@ -580,20 +582,24 @@ mod tests {
         })
     }
 
-    fn server_state(server_id: &str) -> Event {
+    fn server_state(name: &str) -> Event {
         Event::ServerState {
-            server: ServerSummary {
-                server_id: server_id.into(),
-                label: "Final".into(),
-                game: "openarena".into(),
-                state: ServerState::Ready,
-                address: Some("192.0.2.10".into()),
-                port: Some(27960),
-                reason: None,
-                message: None,
-                exit_code: None,
-                log_tail: None,
-                container_id: None,
+            server: Server {
+                spec: ServerSpec {
+                    name: name.into(),
+                    package: "openarena:1".into(),
+                    settings: Default::default(),
+                },
+                status: ServerStatus {
+                    state: ServerState::Ready,
+                    address: Some("192.0.2.10".into()),
+                    port: Some(27960),
+                    reason: None,
+                    message: None,
+                    exit_code: None,
+                    log_tail: None,
+                    container_id: None,
+                },
             },
         }
     }
@@ -684,11 +690,9 @@ mod tests {
         let broker = tokio::spawn(async move {
             let mut ws = accept_hello(&listener).await;
             welcome(&mut ws).await;
-            ws.send(Message::text(
-                r#"{"type":"status","id":1,"server_id":"s-1"}"#,
-            ))
-            .await
-            .unwrap();
+            ws.send(Message::text(r#"{"type":"status","id":1,"name":"s-1"}"#))
+                .await
+                .unwrap();
             let failed = next_message(&mut ws).await;
             ws.send(Message::text(r#"{"type":"list","id":2}"#))
                 .await
@@ -722,7 +726,7 @@ mod tests {
             let mut ws = accept_hello(&listener).await;
             welcome(&mut ws).await;
             for id in 1..=cap + 1 {
-                let stop = format!(r#"{{"type":"stop","id":{id},"server_id":"s-1"}}"#);
+                let stop = format!(r#"{{"type":"stop","id":{id},"name":"s-1"}}"#);
                 ws.send(Message::text(stop)).await.unwrap();
             }
             // The first `cap` handlers wait at the gate, so only the refusal can come first.

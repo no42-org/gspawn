@@ -25,7 +25,5 @@ pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};
 pub use name::{is_server_name, is_server_ref, unmanaged_name};
 pub use package::is_package_name;
 pub use schema::schema;
-pub use server::{
-    EndReason, GameStatus, Player, Server, ServerSpec, ServerState, ServerStatus, ServerSummary,
-};
+pub use server::{EndReason, GameStatus, Player, Server, ServerSpec, ServerState, ServerStatus};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

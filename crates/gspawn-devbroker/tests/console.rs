@@ -9,8 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use gspawn_devbroker::console::{command, describe};
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, Call, EndReason, Event, Hello, PROTOCOL_VERSION, Request,
-    ServerState, ServerSummary,
+    AgentMessage, BrokerMessage, Call, EndReason, Event, Hello, PROTOCOL_VERSION, Request, Server,
+    ServerSpec, ServerState, ServerStatus,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -150,18 +150,22 @@ fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
     let event = BrokerEvent::Agent {
         agent_id: "agent-1".into(),
         event: Event::ServerState {
-            server: ServerSummary {
-                server_id: "srv-1".into(),
-                label: "m".into(),
-                game: "openarena".into(),
-                state: ServerState::Failed,
-                address: None,
-                port: None,
-                reason: Some(EndReason::StartTimeout),
-                message: Some("late".into()),
-                exit_code: Some(1),
-                log_tail: Some(vec!["one".into(), "\u{1b}[2Jtwo\nthree".into()]),
-                container_id: None,
+            server: Server {
+                spec: ServerSpec {
+                    name: "srv-1".into(),
+                    package: "openarena:1".into(),
+                    settings: Default::default(),
+                },
+                status: ServerStatus {
+                    state: ServerState::Failed,
+                    address: None,
+                    port: None,
+                    reason: Some(EndReason::StartTimeout),
+                    message: Some("late".into()),
+                    exit_code: Some(1),
+                    log_tail: Some(vec!["one".into(), "\u{1b}[2Jtwo\nthree".into()]),
+                    container_id: None,
+                },
             },
         },
     };

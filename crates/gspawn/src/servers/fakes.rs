@@ -114,6 +114,8 @@ struct ContainersState {
     pull: Step,
     start: Step,
     packaged: Step,
+    /// `remove` waits while this is true.
+    remove_held: watch::Sender<bool>,
     /// The images on the box, by name.
     images: BTreeMap<String, Image>,
     /// The images a pull puts on the box, by name.
@@ -147,6 +149,7 @@ impl FakeContainers {
                 pull: Step::new(),
                 start: Step::new(),
                 packaged: Step::new(),
+                remove_held: watch::channel(false).0,
                 images: BTreeMap::new(),
                 offered: BTreeMap::new(),
                 failed_images: 0,
@@ -221,6 +224,11 @@ impl FakeContainers {
         self.lock().start.held.send_replace(held);
     }
 
+    /// `remove` waits while `held` is true. The call is counted before it waits.
+    pub fn hold_remove(&self, held: bool) {
+        self.lock().remove_held.send_replace(held);
+    }
+
     /// The next `count` calls of `wait` fail as if the daemon were restarting.
     pub fn fail_waits(&self, count: usize) {
         self.lock().failed_waits = count;
@@ -232,6 +240,7 @@ impl FakeContainers {
     }
 
     /// The next `count` calls of `remove` fail and leave the container in place.
+    /// A call that starts while `hold_remove` holds it fails once it is let go.
     pub fn fail_removes(&self, count: usize) {
         self.lock().failed_removes = count;
     }
@@ -449,12 +458,21 @@ impl Containers for FakeContainers {
     }
 
     async fn remove(&self, container_id: &str) -> Result<(), ContainerError> {
-        let mut state = self.lock();
-        state.calls.push(Call::Remove(container_id.into()));
-        if state.failed_removes > 0 {
-            state.failed_removes -= 1;
+        // Whether the call fails is decided when it starts, so a held call keeps its outcome.
+        let (mut held, fails) = {
+            let mut state = self.lock();
+            state.calls.push(Call::Remove(container_id.into()));
+            let fails = state.failed_removes > 0;
+            if fails {
+                state.failed_removes -= 1;
+            }
+            (state.remove_held.subscribe(), fails)
+        };
+        let _ = held.wait_for(|held| !held).await;
+        if fails {
             return Err(ContainerError::Failed("the daemon answered 500".into()));
         }
+        let mut state = self.lock();
         let running = |c: &watch::Sender<Status>| *c.borrow() == Status::Running;
         if state.containers.get(container_id).is_some_and(running) {
             let message = "cannot remove a running container";
@@ -483,7 +501,7 @@ impl Containers for FakeContainers {
             })
             .map(|(id, status)| Labelled {
                 container_id: id.clone(),
-                server_id: state.labels.get(id).cloned().flatten(),
+                server: state.labels.get(id).cloned().flatten(),
                 running: *status.borrow() == Status::Running,
             })
             .collect())

@@ -188,13 +188,13 @@
           "type": "string"
         },
         {
-          "const": "request_key_conflict",
-          "description": "The `request_key` of a `spawn` is bound to a server with other parameters.",
+          "const": "name_conflict",
+          "description": "The name of a `spawn` is taken by a server with another spec, or by an `unmanaged`\nserver.",
           "type": "string"
         },
         {
           "const": "unknown_server",
-          "description": "The agent has no server with this `server_id`.",
+          "description": "The agent has no server with this name.",
           "type": "string"
         },
         {
@@ -223,10 +223,10 @@
       "description": "A message the agent sends on its own. It carries no `id` and expects no answer.",
       "oneOf": [
         {
-          "description": "A server changed state. `server` is the whole summary after the change.",
+          "description": "A server changed state. `server` is the whole server after the change.",
           "properties": {
             "server": {
-              "$ref": "#/$defs/ServerSummary"
+              "$ref": "#/$defs/Server"
             },
             "type": {
               "const": "server_state",
@@ -327,7 +327,7 @@
         "servers": {
           "description": "Every game server the agent knows, whatever its state.",
           "items": {
-            "$ref": "#/$defs/ServerSummary"
+            "$ref": "#/$defs/Server"
           },
           "type": "array"
         }
@@ -448,7 +448,7 @@
             },
             "servers": {
               "items": {
-                "$ref": "#/$defs/ServerSummary"
+                "$ref": "#/$defs/Server"
               },
               "type": "array"
             }
@@ -460,19 +460,19 @@
           "type": "object"
         },
         {
-          "description": "The ID of the new server, or of the existing one for a repeated `request_key`.",
+          "description": "The new server, or the one the name already has for a repeated spawn, as it is now.",
           "properties": {
             "kind": {
               "const": "spawn",
               "type": "string"
             },
-            "server_id": {
-              "type": "string"
+            "server": {
+              "$ref": "#/$defs/Server"
             }
           },
           "required": [
             "kind",
-            "server_id"
+            "server"
           ],
           "type": "object"
         },
@@ -539,23 +539,26 @@
           "type": "object"
         },
         {
-          "$ref": "#/$defs/Spawn",
-          "description": "Start a server. The reply comes at once, progress follows as `server_state` events.",
+          "description": "Start a server under the name of its spec. The reply comes at once, progress follows\nas `server_state` events. A repeated spawn of a name with the same spec returns the\nserver it made.",
           "properties": {
+            "spec": {
+              "$ref": "#/$defs/Spawn"
+            },
             "type": {
               "const": "spawn",
               "type": "string"
             }
           },
           "required": [
-            "type"
+            "type",
+            "spec"
           ],
           "type": "object"
         },
         {
           "description": "Stop a server. Succeeds for a server that has already ended.",
           "properties": {
-            "server_id": {
+            "name": {
               "type": "string"
             },
             "type": {
@@ -565,7 +568,7 @@
           },
           "required": [
             "type",
-            "server_id"
+            "name"
           ],
           "type": "object"
         },
@@ -575,7 +578,7 @@
             "command": {
               "type": "string"
             },
-            "server_id": {
+            "name": {
               "type": "string"
             },
             "type": {
@@ -585,7 +588,7 @@
           },
           "required": [
             "type",
-            "server_id",
+            "name",
             "command"
           ],
           "type": "object"
@@ -593,7 +596,7 @@
         {
           "description": "Read what a ready server reports about itself.",
           "properties": {
-            "server_id": {
+            "name": {
               "type": "string"
             },
             "type": {
@@ -603,7 +606,7 @@
           },
           "required": [
             "type",
-            "server_id"
+            "name"
           ],
           "type": "object"
         }
@@ -618,6 +621,49 @@
       },
       "required": [
         "id"
+      ],
+      "type": "object"
+    },
+    "Server": {
+      "description": "One game server as the agent reports it to the broker: what was asked and where it is.",
+      "properties": {
+        "spec": {
+          "$ref": "#/$defs/ServerSpec",
+          "description": "What the broker asked for."
+        },
+        "status": {
+          "$ref": "#/$defs/ServerStatus",
+          "description": "Where the server is in its life."
+        }
+      },
+      "required": [
+        "spec",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ServerSpec": {
+      "description": "What a broker asked for: the server's name, its package and its settings.\nThe `config` text of a spawn is not part of it and is never sent back.",
+      "properties": {
+        "name": {
+          "description": "The server's name. Unique on one agent.",
+          "type": "string"
+        },
+        "package": {
+          "description": "The package, as `repository:tag`, as `hello.packages` lists it.",
+          "type": "string"
+        },
+        "settings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The game settings the broker chose. Left out when empty.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "name",
+        "package"
       ],
       "type": "object"
     },
@@ -671,8 +717,8 @@
         }
       ]
     },
-    "ServerSummary": {
-      "description": "One game server as the agent reports it to the broker.\nThe members after `state` are its state detail. Each is left out when it does not apply.",
+    "ServerStatus": {
+      "description": "Where a game server is in its life.\nThe members after `state` are its state detail. Each is left out when it does not apply.",
       "properties": {
         "address": {
           "description": "The address players connect to. Absent for `unmanaged`.",
@@ -695,14 +741,6 @@
             "integer",
             "null"
           ]
-        },
-        "game": {
-          "description": "The package of the spawn, as `repository:tag`, as `hello.packages` lists it.",
-          "type": "string"
-        },
-        "label": {
-          "description": "Free text chosen by the broker at spawn, such as a match ID.\nThe agent stores and returns it and never interprets it.",
-          "type": "string"
         },
         "log_tail": {
           "description": "At most the last 50 lines of the server's log, oldest first.\nPresent with `exit_code`, except for a server that ended while it was `unmanaged`.",
@@ -742,40 +780,29 @@
           ],
           "description": "Why the server ended. Present for `stopped` and `failed`."
         },
-        "server_id": {
-          "description": "The agent's ID for this server. Unique on one agent.",
-          "type": "string"
-        },
         "state": {
           "$ref": "#/$defs/ServerState",
           "description": "Where the server is in its life."
         }
       },
       "required": [
-        "server_id",
-        "label",
-        "game",
         "state"
       ],
       "type": "object"
     },
     "Spawn": {
-      "description": "The members of a `spawn` request. Debug redacts `config`.",
+      "description": "What a `spawn` asks for: the server's spec and the text of its config file.\nDebug redacts `config`.",
       "properties": {
         "config": {
-          "description": "The text of the server config file.",
+          "description": "The text of the server config file. Never sent back.",
           "type": "string"
         },
-        "game": {
+        "name": {
+          "description": "The server's name, picked by the broker. Unique on one agent.",
+          "type": "string"
+        },
+        "package": {
           "description": "The package to run, as `repository:tag`.",
-          "type": "string"
-        },
-        "label": {
-          "description": "Free text, such as a match ID. The agent stores and returns it.",
-          "type": "string"
-        },
-        "request_key": {
-          "description": "Chosen by the broker. A repeated spawn with the same key and parameters\nreturns the existing server.",
           "type": "string"
         },
         "settings": {
@@ -787,9 +814,8 @@
         }
       },
       "required": [
-        "request_key",
-        "label",
-        "game",
+        "name",
+        "package",
         "config"
       ],
       "type": "object"

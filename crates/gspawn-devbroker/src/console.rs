@@ -5,8 +5,7 @@
 
 //! The text a person sees at the dev broker: event lines and command answers.
 
-use gspawn_protocol::{Call, Event, Outcome, ServerSummary, Spawn};
-use rand::distr::{Alphanumeric, SampleString};
+use gspawn_protocol::{Call, Event, Outcome, Server, Spawn};
 use std::collections::BTreeMap;
 
 use crate::{BrokerEvent, DevBroker};
@@ -14,13 +13,13 @@ use crate::{BrokerEvent, DevBroker};
 const HELP: &str = "commands:
   agents             list the connected agents
   list <agent_id>    ask an agent for its servers
-  spawn <agent_id> <game> <config-file> [label] [--set <name> <value>]...
-                     start a server with the text of the config file,
-                     and with each startup setting of the game
-  stop <agent_id> <server_id>
-  cmd <agent_id> <server_id> <command...>
+  spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]...
+                     start a server named <name> with the text of the
+                     config file, and with each startup setting of the game
+  stop <agent_id> <name>
+  cmd <agent_id> <name> <command...>
                      run a console command on a ready server
-  status <agent_id> <server_id>
+  status <agent_id> <name>
   help               show this text";
 
 /// The longest single piece of agent text shown, in characters.
@@ -89,30 +88,31 @@ pub fn describe(event: &BrokerEvent) -> String {
     }
 }
 
-fn describe_server(agent_id: &str, server: &ServerSummary) -> String {
-    let state = serde_json::to_value(&server.state).expect("states serialise");
+fn describe_server(agent_id: &str, server: &Server) -> String {
+    let status = &server.status;
+    let state = serde_json::to_value(&status.state).expect("states serialise");
     let mut lines = vec![format!(
         "{agent_id}: {} is {}",
-        shown(&server.server_id),
+        shown(&server.spec.name),
         state.as_str().unwrap_or("unknown")
     )];
     let mut detail = |name: &str, value: Option<String>| {
         lines.extend(value.map(|value| format!("  {name}: {value}")));
     };
-    detail("address", server.address.as_deref().map(shown));
-    detail("port", server.port.map(|port| port.to_string()));
+    detail("address", status.address.as_deref().map(shown));
+    detail("port", status.port.map(|port| port.to_string()));
     detail(
         "reason",
-        server
+        status
             .reason
             .as_ref()
             .and_then(|reason| serde_json::to_value(reason).ok())
             .and_then(|reason| reason.as_str().map(str::to_owned)),
     );
-    detail("message", server.message.as_deref().map(shown));
-    detail("exit_code", server.exit_code.map(|code| code.to_string()));
-    detail("container_id", server.container_id.as_deref().map(shown));
-    for line in server.log_tail.iter().flatten() {
+    detail("message", status.message.as_deref().map(shown));
+    detail("exit_code", status.exit_code.map(|code| code.to_string()));
+    detail("container_id", status.container_id.as_deref().map(shown));
+    for line in status.log_tail.iter().flatten() {
         lines.push(format!("  log: {}", shown(line)));
     }
     lines.join("\n")
@@ -132,44 +132,38 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
             agents => agents.join("\n"),
         },
         ["list", agent_id] => ask(broker, agent_id, Call::List).await,
-        ["spawn", agent_id, game, path, rest @ ..] => {
-            let label_len = rest
-                .iter()
-                .position(|a| *a == "--set")
-                .unwrap_or(rest.len());
-            let (label, options) = rest.split_at(label_len);
-            let Some(settings) = spawn_options(options).filter(|_| label.len() <= 1) else {
+        ["spawn", agent_id, name, package, path, options @ ..] => {
+            let Some(settings) = spawn_options(options) else {
                 return HELP.into();
             };
             let config = match std::fs::read_to_string(path) {
                 Ok(config) => config,
                 Err(e) => return format!("{path}: {e}"),
             };
-            let spawn = Spawn {
-                request_key: Alphanumeric.sample_string(&mut rand::rng(), 16),
-                label: label.first().copied().unwrap_or_default().into(),
-                game: (*game).into(),
-                config,
+            let spec = Spawn {
+                name: (*name).into(),
+                package: (*package).into(),
                 settings,
+                config,
             };
-            ask(broker, agent_id, Call::Spawn(spawn)).await
+            ask(broker, agent_id, Call::Spawn { spec }).await
         }
-        ["stop", agent_id, server_id] => {
+        ["stop", agent_id, name] => {
             let call = Call::Stop {
-                server_id: (*server_id).into(),
+                name: (*name).into(),
             };
             ask(broker, agent_id, call).await
         }
-        ["cmd", agent_id, server_id, words @ ..] if !words.is_empty() => {
+        ["cmd", agent_id, name, words @ ..] if !words.is_empty() => {
             let call = Call::Command {
-                server_id: (*server_id).into(),
+                name: (*name).into(),
                 command: words.join(" "),
             };
             ask(broker, agent_id, call).await
         }
-        ["status", agent_id, server_id] => {
+        ["status", agent_id, name] => {
             let call = Call::Status {
-                server_id: (*server_id).into(),
+                name: (*name).into(),
             };
             ask(broker, agent_id, call).await
         }

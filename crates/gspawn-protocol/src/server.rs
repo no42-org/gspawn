@@ -8,46 +8,6 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// One game server as the agent reports it to the broker.
-/// The members after `state` are its state detail. Each is left out when it does not apply.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ServerSummary {
-    /// The agent's ID for this server. Unique on one agent.
-    pub server_id: String,
-    /// Free text chosen by the broker at spawn, such as a match ID.
-    /// The agent stores and returns it and never interprets it.
-    pub label: String,
-    /// The package of the spawn, as `repository:tag`, as `hello.packages` lists it.
-    pub game: String,
-    /// Where the server is in its life.
-    pub state: ServerState,
-    /// The address players connect to. Absent for `unmanaged`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
-    /// The UDP game port. Absent for `unmanaged`, and for `fetching`, which picks it.
-    /// A server that ended before it had one has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    /// Why the server ended. Present for `stopped` and `failed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<EndReason>,
-    /// What went wrong, for people to read. Present for `failed`, and for `crashed` when
-    /// the agent lost the server instead of seeing its container exit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    /// The container's exit code, when Docker gave one.
-    /// Only for `crashed`, and for `failed` when a container ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i64>,
-    /// At most the last 50 lines of the server's log, oldest first.
-    /// Present with `exit_code`, except for a server that ended while it was `unmanaged`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_tail: Option<Vec<String>>,
-    /// The Docker container ID. Present for `unmanaged`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container_id: Option<String>,
-}
-
 /// What a broker asked for: the server's name, its package and its settings.
 /// The `config` text of a spawn is not part of it and is never sent back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -97,7 +57,9 @@ pub struct ServerStatus {
 /// One game server as the agent reports it to the broker: what was asked and where it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Server {
+    /// What the broker asked for.
     pub spec: ServerSpec,
+    /// Where the server is in its life.
     pub status: ServerStatus,
 }
 
@@ -229,10 +191,7 @@ mod tests {
 
     #[test]
     fn a_failed_server_carries_its_reason_and_message() {
-        let summary = ServerSummary {
-            server_id: "s-4k2m9x7q1b3z".into(),
-            label: "Final".into(),
-            game: "openarena".into(),
+        let status = ServerStatus {
             state: ServerState::Failed,
             address: None,
             port: None,
@@ -242,13 +201,12 @@ mod tests {
             log_tail: None,
             container_id: None,
         };
-        let wire = json!({"server_id": "s-4k2m9x7q1b3z", "label": "Final", "game": "openarena",
-                          "state": "failed", "reason": "image_pull_failed",
+        let wire = json!({"state": "failed", "reason": "image_pull_failed",
                           "message": "no such image"});
-        assert_eq!(serde_json::to_value(&summary).unwrap(), wire);
+        assert_eq!(serde_json::to_value(&status).unwrap(), wire);
         assert_eq!(
-            serde_json::from_value::<ServerSummary>(wire).unwrap(),
-            summary
+            serde_json::from_value::<ServerStatus>(wire).unwrap(),
+            status
         );
     }
 

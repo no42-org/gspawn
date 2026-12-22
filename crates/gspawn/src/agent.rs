@@ -65,16 +65,16 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
             Call::List => Ok(ReplyBody::List {
                 servers: servers.attach().0,
             }),
-            Call::Spawn(spawn) => servers
-                .spawn(spawn)
+            Call::Spawn { spec } => servers
+                .spawn(spec)
                 .await
-                .map(|server_id| ReplyBody::Spawn { server_id }),
-            Call::Stop { server_id } => servers.stop(&server_id).await.map(|()| ReplyBody::Stop),
-            Call::Command { server_id, command } => servers
-                .command(&server_id, &command)
+                .map(|server| ReplyBody::Spawn { server }),
+            Call::Stop { name } => servers.stop(&name).await.map(|()| ReplyBody::Stop),
+            Call::Command { name, command } => servers
+                .command(&name, &command)
                 .await
                 .map(|output| ReplyBody::Command { output }),
-            Call::Status { server_id } => servers.status(&server_id).await.map(ReplyBody::Status),
+            Call::Status { name } => servers.status(&name).await.map(ReplyBody::Status),
         };
         match body {
             Ok(body) => Outcome::Result(body),
@@ -132,24 +132,29 @@ mod tests {
     }
 
     async fn spawn(agent: &TestAgent) -> Outcome {
-        let call = Call::Spawn(Spawn {
-            request_key: "match-7".into(),
-            label: "Final".into(),
-            game: "arena:1".into(),
-            config: "map q3dm17\n".into(),
-            settings: Default::default(),
-        });
+        let call = Call::Spawn {
+            spec: Spawn {
+                name: "match-7".into(),
+                package: "arena:1".into(),
+                settings: Default::default(),
+                config: "map q3dm17\n".into(),
+            },
+        };
         agent.handle(Request { id: 1, call }).await
     }
 
     #[tokio::test]
-    async fn a_spawn_request_is_answered_with_a_server_id() {
+    async fn a_spawn_request_is_answered_with_the_server() {
         let root = tempfile::tempdir().unwrap();
         let agent = agent(root.path()).await;
-        let Outcome::Result(ReplyBody::Spawn { server_id }) = spawn(&agent).await else {
+        let Outcome::Result(ReplyBody::Spawn { server }) = spawn(&agent).await else {
             panic!("expected a spawn reply");
         };
-        let call = Call::Status { server_id };
+        assert_eq!(server.spec.name, "match-7");
+        assert_eq!(server.status.state, ServerState::Fetching);
+        let call = Call::Status {
+            name: server.spec.name,
+        };
         let outcome = agent.handle(Request { id: 2, call }).await;
         // The server is known, and not ready yet.
         assert!(
@@ -162,7 +167,7 @@ mod tests {
     async fn the_hello_lists_packages_and_servers() {
         let root = tempfile::tempdir().unwrap();
         let agent = agent(root.path()).await;
-        let Outcome::Result(ReplyBody::Spawn { server_id }) = spawn(&agent).await else {
+        let Outcome::Result(ReplyBody::Spawn { server }) = spawn(&agent).await else {
             panic!("expected a spawn reply");
         };
         let (hello, _) = agent.attach().await;
@@ -170,7 +175,7 @@ mod tests {
         assert_eq!((hello.cores, hello.max_servers), (8, 3));
         assert_eq!(hello.packages, ["arena:1"]);
         assert_eq!(hello.servers.len(), 1);
-        assert_eq!(hello.servers[0].server_id, server_id);
-        assert_ne!(hello.servers[0].state, ServerState::Unmanaged);
+        assert_eq!(hello.servers[0].spec, server.spec);
+        assert_ne!(hello.servers[0].status.state, ServerState::Unmanaged);
     }
 }

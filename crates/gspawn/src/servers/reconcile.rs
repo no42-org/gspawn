@@ -5,7 +5,7 @@
 
 //! What the agent makes of its saved records and Docker's containers when it starts.
 //!
-//! A container belongs to the record whose server ID its `LABEL_SERVER` label carries.
+//! A container belongs to the record whose server name its `LABEL_SERVER` label carries.
 //! The container ID in the record is a cross-check, because a crash can leave a
 //! record without it while its container runs. It is the fallback when no container with this
 //! agent's label carries the server's: after a new enrollment the agent ID differs, and its
@@ -16,7 +16,9 @@ use crate::containers::Labelled;
 use crate::packages::Definition;
 use crate::printable::printable;
 use crate::store::Record;
-use gspawn_protocol::{EndReason, ServerState, ServerSummary};
+use gspawn_protocol::{
+    EndReason, Server, ServerSpec, ServerState, ServerStatus, is_server_name, unmanaged_name,
+};
 use std::collections::BTreeSet;
 
 /// Where the task of a server found at start enters the lifecycle, with the server's container.
@@ -60,17 +62,15 @@ pub(super) enum Plan {
 /// `listing` is `None` when Docker could not list them. Then the container a record names
 /// stands in for the listing, ended servers are left as they are, and no container without a
 /// live record is listed as unmanaged.
+/// Each record has a name of its own, as `Store::load` checked.
 pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Plan> {
     let mut plans = Vec::new();
     let mut taken = BTreeSet::new();
     let mut claimed = BTreeSet::new();
     for mut record in records {
-        let server_id = record.summary.server_id.clone();
-        if !is_server_id(&server_id) || !taken.insert(server_id.clone()) {
-            tracing::warn!(server_id = %printable(&server_id), "a server record has an invalid or repeated ID");
-            continue;
-        }
-        if ended(&record.summary.state) {
+        let name = record.server.spec.name.clone();
+        taken.insert(name.clone());
+        if ended(&record.server.status.state) {
             // Only an exited container is the ended server's. A running one may hold a match
             // and is listed as unmanaged, so the broker can stop it.
             let remove = listing
@@ -97,9 +97,8 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         // A server that may hold a match is not ended for a definition this agent cannot read,
         // for example after an upgrade that changed the contract. Nor is it managed without one.
         if let (None, Some(container)) = (&definition, container.as_deref().filter(|_| may_run)) {
-            let mut stand_in = unmanaged(server_id, container);
-            stand_in.summary.label.clone_from(&record.summary.label);
-            stand_in.summary.game.clone_from(&record.summary.game);
+            let mut stand_in = unmanaged(name, container);
+            stand_in.server.spec.clone_from(&record.server.spec);
             plans.push(Plan::Unmanaged {
                 record: stand_in,
                 container: container.to_owned(),
@@ -111,7 +110,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         let unknown = listing.is_none() && container.is_none();
         let found = if unknown
             && matches!(
-                record.summary.state,
+                record.server.status.state,
                 ServerState::Starting | ServerState::Ready
             ) {
             Ok(None)
@@ -120,7 +119,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             carry_on(&record, container.as_deref()).map(Some)
         };
         // A record has a port from `starting` on, and the package with it.
-        let end = match (found, definition.zip(record.summary.port)) {
+        let end = match (found, definition.zip(record.server.status.port)) {
             (Ok(found), Some((definition, port))) => {
                 plans.push(Plan::Live {
                     record,
@@ -131,12 +130,12 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
                 continue;
             }
             (Ok(_), None) => End::lost(
-                &record.summary.state,
+                &record.server.status.state,
                 "the agent cannot read the server's definition",
             ),
             (Err(end), _) => end,
         };
-        end.write_into(&mut record.summary);
+        end.write_into(&mut record.server.status);
         plans.push(Plan::Ended {
             record,
             changed: true,
@@ -147,15 +146,15 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         if !labelled.running || claimed.contains(&labelled.container_id) {
             continue;
         }
-        let label = labelled.server_id.as_deref();
-        if let Some(label) = label.filter(|label| !is_server_id(label)) {
+        let label = labelled.server.as_deref();
+        if let Some(label) = label.filter(|label| !is_server_name(label)) {
             tracing::warn!(label = %printable(label), container_id = %printable(&labelled.container_id),
-                "a container's server label is no server ID");
+                "a container's server label is no server name");
         }
-        let server_id = match label.filter(|id| is_server_id(id) && !taken.contains(*id)) {
-            Some(id) => id.to_owned(),
-            None => match derived_id(&labelled.container_id) {
-                Some(id) => id,
+        let name = match label.filter(|name| is_server_name(name) && !taken.contains(*name)) {
+            Some(name) => name.to_owned(),
+            None => match unmanaged_name(&labelled.container_id) {
+                Some(name) => name,
                 None => {
                     tracing::warn!(container_id = %printable(&labelled.container_id),
                         "a running container has no usable ID and is not listed");
@@ -163,13 +162,13 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
                 }
             },
         };
-        if !taken.insert(server_id.clone()) {
+        if !taken.insert(name.clone()) {
             tracing::warn!(container_id = %printable(&labelled.container_id),
-                "a running container has the ID of another server and is not listed");
+                "a running container has the name of another server and is not listed");
             continue;
         }
         plans.push(Plan::Unmanaged {
-            record: unmanaged(server_id, &labelled.container_id),
+            record: unmanaged(name, &labelled.container_id),
             container: labelled.container_id.clone(),
             kept: None,
         });
@@ -184,8 +183,8 @@ fn definition_of(record: &Record) -> Option<Box<Definition>> {
     Definition::parse(&package.definition)
         .map(Box::new)
         .inspect_err(|reason| {
-            let server_id = &record.summary.server_id;
-            tracing::warn!(%server_id, %reason, "the definition of a server does not parse");
+            let name = &record.server.spec.name;
+            tracing::warn!(server = %name, %reason, "the definition of a server does not parse");
         })
         .ok()
 }
@@ -193,7 +192,7 @@ fn definition_of(record: &Record) -> Option<Box<Definition>> {
 /// How a server that had not ended when the agent stopped carries on, given its container now.
 /// `Err` is how it ended while the agent was away.
 pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found, End> {
-    let state = &record.summary.state;
+    let state = &record.server.status.state;
     // A stop the broker asked for wins over the state it met.
     let stopping = record.stop_requested || *state == ServerState::Stopping;
     let container = container.map(str::to_owned);
@@ -213,14 +212,14 @@ pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found
 /// one before an exited one, and among those the one the record names.
 /// A mismatch with the record is logged.
 pub(super) fn container_of<'a>(record: &Record, listing: &'a [Labelled]) -> Option<&'a Labelled> {
-    let server_id = &record.summary.server_id;
+    let name = &record.server.spec.name;
     let named = record.container_id.as_deref();
     let chosen = listing
         .iter()
-        .filter(|c| c.server_id.as_ref() == Some(server_id))
+        .filter(|c| c.server.as_ref() == Some(name))
         .max_by_key(|c| (c.running, Some(c.container_id.as_str()) == named))?;
     if named.is_some_and(|named| named != chosen.container_id) {
-        tracing::warn!(%server_id, container_id = %printable(&chosen.container_id),
+        tracing::warn!(server = %name, container_id = %printable(&chosen.container_id),
             "the record names another container than the one with its label");
     }
     Some(chosen)
@@ -231,47 +230,27 @@ fn restarted() -> End {
     End::failed(EndReason::AgentRestarted, message, None)
 }
 
-/// True for `s-` and 1 to 62 characters from `a-z0-9`, the form the agent gives its servers.
-/// That is at most 64 bytes, the longest `server_id` a request may carry.
-/// A server ID from a label or a file name is checked before the agent uses it.
-fn is_server_id(id: &str) -> bool {
-    id.strip_prefix("s-").is_some_and(|rest| {
-        (1..=62).contains(&rest.len())
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    })
-}
-
-/// `s-` and the first 12 characters of the container ID that are in `a-z0-9`.
-/// `None` when the container ID has none.
-fn derived_id(container_id: &str) -> Option<String> {
-    let short: String = container_id
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        .take(12)
-        .collect();
-    (!short.is_empty()).then(|| format!("s-{short}"))
-}
-
-/// The stand-in record of an unmanaged server: no label, game, address or port.
-fn unmanaged(server_id: String, container_id: &str) -> Record {
+/// The stand-in record of an unmanaged server: no spec but its name, no address or port.
+fn unmanaged(name: String, container_id: &str) -> Record {
     Record {
-        summary: ServerSummary {
-            server_id,
-            label: String::new(),
-            game: String::new(),
-            state: ServerState::Unmanaged,
-            address: None,
-            port: None,
-            reason: None,
-            message: None,
-            exit_code: None,
-            log_tail: None,
-            container_id: Some(container_id.into()),
+        server: Server {
+            spec: ServerSpec {
+                name,
+                package: String::new(),
+                settings: Default::default(),
+            },
+            status: ServerStatus {
+                state: ServerState::Unmanaged,
+                address: None,
+                port: None,
+                reason: None,
+                message: None,
+                exit_code: None,
+                log_tail: None,
+                container_id: Some(container_id.into()),
+            },
         },
-        request_key: String::new(),
-        request_digest: String::new(),
+        spec_digest: String::new(),
         password: String::new(),
         container_id: Some(container_id.into()),
         stop_requested: false,

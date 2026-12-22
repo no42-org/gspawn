@@ -24,7 +24,7 @@ use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
-use gspawn_protocol::{Call, Event, Hello, ServerState, ServerSummary};
+use gspawn_protocol::{Call, Event, Hello, Server, ServerState};
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 use tokio::sync::broadcast::Receiver;
@@ -132,10 +132,10 @@ pub async fn next_hello(events: &mut Receiver<BrokerEvent>, within: Duration) ->
 /// Panics when the server ends in another state first.
 pub async fn wait_for_state(
     events: &mut Receiver<BrokerEvent>,
-    server_id: &str,
+    name: &str,
     state: ServerState,
     within: Duration,
-) -> ServerSummary {
+) -> Server {
     let found = tokio::time::timeout(within, async {
         loop {
             let BrokerEvent::Agent {
@@ -145,14 +145,14 @@ pub async fn wait_for_state(
             else {
                 continue;
             };
-            if server.server_id != server_id {
+            if server.spec.name != name {
                 continue;
             }
-            if server.state == state {
+            if server.status.state == state {
                 return server;
             }
             let ended = matches!(
-                server.state,
+                server.status.state,
                 ServerState::Stopped | ServerState::Crashed | ServerState::Failed
             );
             assert!(!ended, "waited for {state:?}, the server ended: {server:?}");
@@ -160,7 +160,7 @@ pub async fn wait_for_state(
     });
     match found.await {
         Ok(server) => server,
-        Err(_) => panic!("no {state:?} of {server_id} within {within:?}"),
+        Err(_) => panic!("no {state:?} of {name} within {within:?}"),
     }
 }
 

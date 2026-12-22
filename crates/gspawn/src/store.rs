@@ -5,7 +5,7 @@
 
 //! What the agent keeps about its servers in the state directory.
 
-use gspawn_protocol::ServerSummary;
+use gspawn_protocol::{Server, is_server_ref};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, DirBuilder, File};
@@ -17,10 +17,10 @@ use tempfile::NamedTempFile;
 /// What the agent remembers about one server across a restart.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
-    pub summary: ServerSummary,
-    pub request_key: String,
-    /// SHA-256 of the spawn parameters, hex. Tells a retry from a conflict.
-    pub request_digest: String,
+    /// The server as the broker sees it. Its name names the record's files.
+    pub server: Server,
+    /// SHA-256 of the spawn's package, config and settings, hex. Tells a retry from a conflict.
+    pub spec_digest: String,
     pub password: String,
     pub container_id: Option<String>,
     /// True from the moment a stop was asked for. Tells a stop from a crash after a restart.
@@ -45,9 +45,8 @@ pub struct Packaged {
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Record")
-            .field("summary", &self.summary)
-            .field("request_key", &self.request_key)
-            .field("request_digest", &self.request_digest)
+            .field("server", &self.server)
+            .field("spec_digest", &self.spec_digest)
             .field("password", &"<redacted>")
             .field("container_id", &self.container_id)
             .field("stop_requested", &self.stop_requested)
@@ -80,7 +79,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Every readable record, and the server ID of every file that is not readable.
+    /// Every readable record, and the file stem of every record file that is not readable.
+    /// A record is readable when it parses and names the server its file is named for,
+    /// and that name can address a server.
     pub fn load(&self) -> (Vec<Record>, Vec<String>) {
         let (mut records, mut unreadable) = (Vec::new(), Vec::new());
         let Ok(entries) = fs::read_dir(&self.meta) else {
@@ -91,15 +92,16 @@ impl Store {
             if path.extension() != Some("json".as_ref()) {
                 continue;
             }
-            let Some(server_id) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             let record = fs::read(&path)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+                .filter(|r| r.server.spec.name == stem && is_server_ref(stem));
             match record {
                 Some(record) => records.push(record),
-                None => unreadable.push(server_id.to_owned()),
+                None => unreadable.push(stem.to_owned()),
             }
         }
         (records, unreadable)
@@ -108,14 +110,14 @@ impl Store {
     /// Replaces the record on disk in one step. A crash leaves the old file or the new one.
     pub fn save(&self, record: &Record) -> io::Result<()> {
         let json = serde_json::to_vec(record)?;
-        let name = format!("{}.json", record.summary.server_id);
+        let name = format!("{}.json", record.server.spec.name);
         write_file(&self.meta, &name, &json, 0o600, None)?;
         Ok(())
     }
 
     /// The server's writable directory, created when missing, owned by `owner` when given.
-    pub fn server_dir(&self, server_id: &str, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
-        let dir = self.servers.join(server_id);
+    pub fn server_dir(&self, name: &str, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
+        let dir = self.servers.join(name);
         match DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
@@ -130,13 +132,13 @@ impl Store {
     /// Returns its path, which is outside the server directory.
     pub fn write_secret(
         &self,
-        server_id: &str,
+        name: &str,
         text: &str,
         owner: Option<(u32, u32)>,
     ) -> io::Result<PathBuf> {
         write_file(
             &self.secrets,
-            &format!("{server_id}.cfg"),
+            &format!("{name}.cfg"),
             text.as_bytes(),
             0o400,
             owner,
@@ -144,20 +146,18 @@ impl Store {
     }
 
     /// Deletes the file `write_secret` wrote for a server. A missing file is not an error.
-    pub fn remove_secret(&self, server_id: &str) -> io::Result<()> {
-        missing_is_ok(fs::remove_file(
-            self.secrets.join(format!("{server_id}.cfg")),
-        ))
+    pub fn remove_secret(&self, name: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_file(self.secrets.join(format!("{name}.cfg"))))
     }
 
     /// Deletes everything the store holds for a server: its directory, its secret and its
     /// record. Missing pieces are not an error.
     /// On an error the record is still there, so a later call can finish the work.
-    pub fn remove(&self, server_id: &str) -> io::Result<()> {
-        missing_is_ok(fs::remove_dir_all(self.servers.join(server_id)))?;
-        self.remove_secret(server_id)?;
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_dir_all(self.servers.join(name)))?;
+        self.remove_secret(name)?;
         // Last, because the record is what tells the agent that the server has files.
-        missing_is_ok(fs::remove_file(self.meta.join(format!("{server_id}.json"))))
+        missing_is_ok(fs::remove_file(self.meta.join(format!("{name}.json"))))
     }
 }
 
@@ -197,25 +197,28 @@ fn write_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gspawn_protocol::ServerState;
+    use gspawn_protocol::{ServerSpec, ServerState, ServerStatus};
 
-    fn record(server_id: &str) -> Record {
+    fn record(name: &str) -> Record {
         Record {
-            summary: ServerSummary {
-                server_id: server_id.into(),
-                label: "match-7".into(),
-                game: "openarena".into(),
-                state: ServerState::Starting,
-                address: Some("192.0.2.10".into()),
-                port: Some(27960),
-                reason: None,
-                message: None,
-                exit_code: None,
-                log_tail: None,
-                container_id: None,
+            server: Server {
+                spec: ServerSpec {
+                    name: name.into(),
+                    package: "openarena:1".into(),
+                    settings: Default::default(),
+                },
+                status: ServerStatus {
+                    state: ServerState::Starting,
+                    address: Some("192.0.2.10".into()),
+                    port: Some(27960),
+                    reason: None,
+                    message: None,
+                    exit_code: None,
+                    log_tail: None,
+                    container_id: None,
+                },
             },
-            request_key: "key-1".into(),
-            request_digest: "ab".repeat(32),
+            spec_digest: "ab".repeat(32),
             password: "Pa55wordPa55wordPa55word".into(),
             container_id: Some("c0ffee".into()),
             stop_requested: false,
@@ -313,12 +316,28 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_record_is_reported_by_server_id() {
+    fn an_unreadable_record_is_reported_by_its_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         store.save(&record("s-good")).unwrap();
         std::fs::write(dir.path().join("meta/s-bad.json"), "{ not json").unwrap();
         assert_eq!(store.load(), (vec![record("s-good")], vec!["s-bad".into()]));
+    }
+
+    #[test]
+    fn a_record_under_another_name_or_a_bad_one_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let other = serde_json::to_vec(&record("s-one")).unwrap();
+        std::fs::write(dir.path().join("meta/s-two.json"), other).unwrap();
+        let bad = serde_json::to_vec(&record("S_1")).unwrap();
+        std::fs::write(dir.path().join("meta/S_1.json"), bad).unwrap();
+        let (records, mut unreadable) = store.load();
+        unreadable.sort();
+        assert_eq!(
+            (records, unreadable),
+            (vec![], vec!["S_1".into(), "s-two".into()])
+        );
     }
 
     #[test]

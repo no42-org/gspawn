@@ -5,11 +5,13 @@
 
 //! How long an ended server stays, and the sweep that drops it.
 
-use super::{Shared, container_of};
+use super::{Entry, Shared, Table, container_of};
 use crate::console::Consoles;
 use crate::containers::Containers;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 /// How often the agent looks for ended servers to drop.
@@ -53,26 +55,31 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// The retention time of a server counts from its end, and starts over as long as
     /// Docker does not remove its container. Docker refuses that for a running container,
     /// which may still use the server's directory.
+    /// A name can hold a new server by the time the sweep acts on it, so each step checks
+    /// under the lock that the entry is still the server it found.
     async fn sweep(&self) {
-        let unchecked: Vec<(String, String)> = self
+        let unchecked: Vec<(String, String, watch::Sender<bool>)> = self
             .lock()
             .iter()
             .filter(|(_, entry)| {
-                entry
-                    .retention
-                    .as_ref()
-                    .is_some_and(|r| !r.container_removed)
+                // A spawn that drops the server removes its container itself.
+                entry.dropping.is_none()
+                    && (entry.retention.as_ref()).is_some_and(|r| !r.container_removed)
             })
-            .map(|(server_id, entry)| (server_id.clone(), container_of(&entry.record)))
+            .map(|(name, entry)| {
+                let container = container_of(&entry.record);
+                (name.clone(), container, entry.stop.clone())
+            })
             .collect();
-        for (server_id, container) in unchecked {
+        for (name, container, stop) in unchecked {
             let removed = self.containers.remove(&container).await;
             if let Err(e) = &removed {
-                tracing::debug!(%server_id, error = %e, "the container of an ended server stays");
+                tracing::debug!(server = %name, error = %e, "the container of an ended server stays");
             }
             if let Some(retention) = self
                 .lock()
-                .get_mut(&server_id)
+                .get_mut(&name)
+                .filter(|e| e.stop.same_channel(&stop))
                 .and_then(|e| e.retention.as_mut())
             {
                 match removed {
@@ -82,28 +89,38 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             }
         }
         let keep = self.options.keep_ended;
-        let due: Vec<String> = self
-            .lock()
-            .iter()
-            .filter(|(_, entry)| {
-                entry
-                    .retention
-                    .as_ref()
+        let is_due = |entry: &Entry<K::Console>| {
+            entry.dropping.is_none()
+                && (entry.retention.as_ref())
                     .is_some_and(|r| r.container_removed && r.since.elapsed() >= keep)
-            })
-            .map(|(server_id, _)| server_id.clone())
+        };
+        let due: Vec<String> = (self.lock().iter())
+            .filter(|(_, entry)| is_due(entry))
+            .map(|(name, _)| name.clone())
             .collect();
-        for server_id in due {
-            // The entry goes last. Files that cannot be removed are tried again next time.
-            match self.store.remove(&server_id) {
-                Ok(()) => {
-                    self.lock().remove(&server_id);
-                    tracing::info!(%server_id, "dropped an ended server");
-                }
+        for name in due {
+            let mut table = self.lock();
+            if !table.get(&name).is_some_and(is_due) {
+                continue;
+            }
+            // Files that cannot be removed are tried again next time.
+            match self.drop_ended(&mut table, &name) {
+                Ok(()) => tracing::info!(server = %name, "dropped an ended server"),
                 Err(e) => {
-                    tracing::warn!(%server_id, error = %e.kind(), "cannot remove the files of an ended server");
+                    tracing::warn!(server = %name, error = %e.kind(), "cannot remove the files of an ended server");
                 }
             }
         }
+    }
+
+    /// Removes the files of the ended server `name`, its directory, its secret and its
+    /// record, then takes it out of `table`. The caller holds the table lock for the whole
+    /// step, because the files are named after the server: removed outside the lock, they
+    /// could be the files of a server that a spawn made under the name in between.
+    /// On an error the server stays in `table`, and its record stays on disk.
+    pub(super) fn drop_ended(&self, table: &mut Table<K::Console>, name: &str) -> io::Result<()> {
+        self.store.remove(name)?;
+        table.remove(name);
+        Ok(())
     }
 }

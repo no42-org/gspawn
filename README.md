@@ -6,7 +6,7 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 2 of 5.
+This is milestone 3 of 5, in progress.
 The agent runs game servers in Docker.
 OpenArena is the only game that ships.
 

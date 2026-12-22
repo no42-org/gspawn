@@ -6,6 +6,7 @@
 //! The contract of a game package: the definition its image carries, the names a package
 //! goes by and the registries an agent trusts.
 
+use crate::containers::{ContainerError, Containers};
 use crate::printable::printable;
 use gspawn_protocol::is_package_name;
 use serde::Deserialize;
@@ -343,11 +344,83 @@ impl Registries {
     }
 }
 
+/// A package on the box: its image and the definition the image carries.
+pub struct Package {
+    /// The full image name, prefix included.
+    pub image: String,
+    pub image_id: String,
+    /// The label's text, as the image carries it.
+    pub definition_text: String,
+    pub definition: Definition,
+}
+
+/// Why a package did not resolve. The text is the message for the broker.
+#[derive(Debug, PartialEq)]
+pub enum ResolveError {
+    /// No trusted registry has the image, or Docker could not look.
+    NotFound(String),
+    /// The image has no valid definition label.
+    NoDefinition(String),
+}
+
+/// Finds the image of `package` under the trusted prefixes, in their order.
+/// The images on the box come first. Only when none is there does it pull each prefix in turn.
+/// The first image found is final: its label decides, and no later prefix is tried.
+/// A failed lookup ends the call without a pull.
+pub async fn resolve(
+    containers: &impl Containers,
+    registries: &Registries,
+    package: &str,
+) -> Result<Package, ResolveError> {
+    let names = registries.images(package);
+    if names.is_empty() {
+        return Err(ResolveError::NotFound("no trusted registry is set".into()));
+    }
+    let lookup_failed = |e: ContainerError| ResolveError::NotFound(e.to_string());
+    for name in &names {
+        if let Some(image) = containers.image(name).await.map_err(lookup_failed)? {
+            return with_definition(name, image);
+        }
+    }
+    let mut last_pull_error = None;
+    for name in &names {
+        match containers.pull(name).await {
+            Ok(()) => {
+                if let Some(image) = containers.image(name).await.map_err(lookup_failed)? {
+                    return with_definition(name, image);
+                }
+            }
+            Err(e) => last_pull_error = Some(e.to_string()),
+        }
+    }
+    Err(ResolveError::NotFound(last_pull_error.unwrap_or_else(
+        || format!("no trusted registry has the package {}", printable(package)),
+    )))
+}
+
+/// The package that `image`, found under `name`, makes.
+fn with_definition(name: &str, image: crate::containers::Image) -> Result<Package, ResolveError> {
+    let text = image
+        .definition
+        .ok_or_else(|| ResolveError::NoDefinition("the image has no definition label".into()))?;
+    let definition = Definition::parse(&text)
+        .map_err(|reason| ResolveError::NoDefinition(format!("the definition {reason}")))?;
+    Ok(Package {
+        image: name.into(),
+        image_id: image.id,
+        definition_text: text,
+        definition,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::servers::fakes::{Call, FakeContainers};
 
     const OPENARENA: &str = include_str!("../../../packages/openarena/gspawn.toml");
+
+    const DEF: &str = OPENARENA;
 
     const VALID: &str = r#"
 console = "quake3"
@@ -748,5 +821,94 @@ free = true
         let unknown_key = dedicated("default = \"1\"\nfree = true\npattern = \".*\"\n");
         let reason = with_tables(&unknown_key).err().expect("a refusal");
         assert!(reason.starts_with("is not valid TOML"), "{reason}");
+    }
+
+    fn two() -> Registries {
+        Registries::new(vec!["a.example/x".into(), "b.example/y".into()]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_image_on_the_box_is_used_without_a_pull() {
+        let c = FakeContainers::new();
+        c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
+        let package = resolve(&c, &two(), "arena:1").await.ok().unwrap();
+        assert_eq!(
+            (package.image.as_str(), package.image_id.as_str()),
+            ("b.example/y/arena:1", "sha256:b1")
+        );
+        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(_))));
+    }
+
+    #[tokio::test]
+    async fn the_first_prefix_wins_on_the_box_and_by_pull() {
+        let c = FakeContainers::new();
+        c.add_image("a.example/x/arena:1", "sha256:a1", Some(DEF));
+        c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
+        assert_eq!(
+            resolve(&c, &two(), "arena:1").await.ok().unwrap().image_id,
+            "sha256:a1"
+        );
+
+        let c = FakeContainers::new();
+        c.offer("b.example/y/arena:1", "sha256:b1", Some(DEF));
+        assert_eq!(
+            resolve(&c, &two(), "arena:1").await.ok().unwrap().image,
+            "b.example/y/arena:1"
+        );
+        let pulls: Vec<_> = (c.calls().into_iter())
+            .filter(|call| matches!(call, Call::Pull(_)))
+            .collect();
+        assert_eq!(
+            pulls,
+            [
+                Call::Pull("a.example/x/arena:1".into()),
+                Call::Pull("b.example/y/arena:1".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_image_anywhere_is_not_found() {
+        let c = FakeContainers::new();
+        assert!(matches!(
+            resolve(&c, &two(), "arena:1").await,
+            Err(ResolveError::NotFound(_))
+        ));
+        let none = Registries::new(Vec::new()).unwrap();
+        let Err(ResolveError::NotFound(message)) = resolve(&c, &none, "arena:1").await else {
+            panic!()
+        };
+        assert_eq!(message, "no trusted registry is set");
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_not_read_as_a_missing_image() {
+        let c = FakeContainers::new();
+        c.offer("a.example/x/arena:1", "sha256:a1", Some(DEF));
+        c.fail_images(1);
+        assert!(matches!(
+            resolve(&c, &two(), "arena:1").await,
+            Err(ResolveError::NotFound(_))
+        ));
+        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(_))));
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_invalid_label_is_no_definition() {
+        let c = FakeContainers::new();
+        c.add_image("a.example/x/arena:1", "sha256:a1", None);
+        let Err(ResolveError::NoDefinition(message)) = resolve(&c, &two(), "arena:1").await else {
+            panic!()
+        };
+        assert_eq!(message, "the image has no definition label");
+
+        let c = FakeContainers::new();
+        c.add_image("a.example/x/arena:1", "sha256:a1", Some("name = \"x\""));
+        let Err(ResolveError::NoDefinition(message)) = resolve(&c, &two(), "arena:1").await else {
+            panic!()
+        };
+        assert!(
+            message.starts_with("the definition is not valid TOML or has a wrong or unknown key")
+        );
     }
 }

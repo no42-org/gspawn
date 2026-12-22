@@ -16,7 +16,7 @@ use futures_util::future::BoxFuture;
 use gspawn::agent::Agent;
 use gspawn::config::AgentConfig;
 use gspawn::console::Rcon;
-use gspawn::containers::{ContainerError, ContainerSpec, Containers, Labelled};
+use gspawn::containers::{ContainerError, ContainerSpec, Containers, Image, Labelled};
 use gspawn::content::{Body, Cache, FetchFailure, Source};
 use gspawn::games::Games;
 use gspawn::host::HostFacts;
@@ -62,6 +62,15 @@ pub struct NoDocker;
 impl Containers for NoDocker {
     async fn ensure_image(&self, _image: &str) -> Result<(), ContainerError> {
         Err(ContainerError::Failed("no Docker in this test".into()))
+    }
+    async fn image(&self, _name: &str) -> Result<Option<Image>, ContainerError> {
+        Err(ContainerError::Failed("no Docker in this test".into()))
+    }
+    async fn pull(&self, _name: &str) -> Result<(), ContainerError> {
+        Err(ContainerError::Failed("no Docker in this test".into()))
+    }
+    async fn packaged(&self) -> Result<Vec<(String, String)>, ContainerError> {
+        Ok(Vec::new())
     }
     async fn start(&self, _spec: &ContainerSpec) -> Result<String, ContainerError> {
         Err(ContainerError::Failed("no Docker in this test".into()))

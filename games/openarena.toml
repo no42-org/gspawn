@@ -19,7 +19,7 @@ password_line = "set rconpassword \"{password}\""
 command = [
   "/usr/games/openarena-server",
   "+set", "fs_homepath", "/data",
-  "+set", "dedicated", "1",
+  "+set", "dedicated", "{dedicated}",
   "+set", "net_port", "{port}",
   "+set", "net_port6", "{port}",
   "+set", "vm_game", "2",
@@ -27,3 +27,8 @@ command = [
   "+exec", "server.cfg",
   "+exec", "gspawn.cfg",
 ]
+
+# 1 is a LAN server. 2 also announces the server to the master servers.
+[settings.dedicated]
+default = "1"
+values = ["1", "2"]

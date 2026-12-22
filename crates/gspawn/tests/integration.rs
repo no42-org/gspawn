@@ -7,6 +7,7 @@
 //! Needs the image from `make images` and host networking, so a Linux Docker.
 //! Run with `make integration`, or `make integration-linux` on other hosts.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
@@ -128,6 +129,7 @@ fn spawn_call(key: &str, config: &str) -> Call {
         game: "openarena".into(),
         config: config.into(),
         files: Vec::new(),
+        settings: BTreeMap::new(),
     })
 }
 
@@ -559,5 +561,56 @@ async fn a_spawn_with_a_wrong_checksum_fails() {
     assert_eq!(
         record(&agent, &server_id)["container_id"],
         serde_json::Value::Null
+    );
+}
+
+/// The value the engine reports for the cvar `dedicated`.
+async fn dedicated_of(broker: &DevBroker, agent: &AgentProcess, server_id: &str) -> String {
+    let call = Call::Command {
+        server_id: server_id.into(),
+        command: "dedicated".into(),
+    };
+    match result(request(broker, agent, call).await) {
+        ReplyBody::Command { output } => output,
+        other => panic!("expected a command reply, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_sets_a_startup_setting() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let mut events = broker.events();
+
+    // `dedicated 2` announces the server to the engine's public master servers. A test
+    // must not, so its config names no master before the map starts.
+    let no_masters: String = (1..=5)
+        .map(|n| format!("set sv_master{n} \"\"\n"))
+        .collect();
+    let Call::Spawn(mut spawn) = spawn_call("k-setting", &format!("{no_masters}{CONFIG}")) else {
+        unreachable!();
+    };
+    spawn.settings.insert("dedicated".into(), "2".into());
+    let ReplyBody::Spawn { server_id: set } =
+        result(request(&broker, &agent, Call::Spawn(spawn)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    wait_for_state(&mut events, &set, ServerState::Ready, READY_WITHIN).await;
+    let output = dedicated_of(&broker, &agent, &set).await;
+    assert!(output.contains("\"dedicated\" is:\"2"), "{output}");
+
+    // A spawn that leaves the setting out gets the definition's default.
+    let default = spawn_ready(&broker, &agent, "k-default").await;
+    let output = dedicated_of(&broker, &agent, &default).await;
+    assert!(output.contains("\"dedicated\" is:\"1"), "{output}");
+
+    let Call::Spawn(mut refused) = spawn_call("k-refused", CONFIG) else {
+        unreachable!();
+    };
+    refused.settings.insert("dedicated".into(), "3".into());
+    assert_eq!(
+        error_code(request(&broker, &agent, Call::Spawn(refused)).await),
+        ErrorCode::SettingNotAllowed
     );
 }

@@ -392,6 +392,20 @@ A path it does not admit, or a path named twice, is refused with `file_not_allow
 A required file that is left out is refused with `missing_file`.
 [Game definitions](game-definitions.md) has the rules.
 
+`settings` is optional.
+It sets startup settings of the game, which a config file cannot set because the engine reads them from its command line.
+
+```json
+"settings": {"dedicated": "2", "fs_game": "cpma"}
+```
+
+Each member is the name of a setting and its value as text.
+The game definition declares which settings exist and which values each takes.
+A setting that the `spawn` leaves out takes the default from the definition.
+A setting the game does not declare, or a value it does not admit, is refused with `setting_not_allowed`.
+The message names the setting.
+The agent does not store settings and does not return them in `list` or `status`.
+
 The reply comes at once, with the new server's ID.
 The server starts in `fetching`.
 Its progress arrives as `server_state` events.
@@ -400,7 +414,7 @@ Its progress arrives as `server_state` events.
 {"type": "reply", "id": 1, "result": {"kind": "spawn", "server_id": "s-4k2m9x7q1b3z"}}
 ```
 
-The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `file_not_allowed`, `missing_file`, `server_limit`, `no_free_port`.
+The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `file_not_allowed`, `missing_file`, `server_limit`, `no_free_port`, `setting_not_allowed`.
 If the agent cannot save the new server's record, it answers `internal` and creates nothing.
 The broker may retry with the same key.
 
@@ -409,9 +423,10 @@ The broker may retry with the same key.
 `request_key` makes a retry after a lost reply safe.
 The broker chooses it.
 
-- A second `spawn` with the same key and the same `label`, `game`, `config` and files creates nothing. Its reply names the server the key is bound to, whatever that server's state.
+- A second `spawn` with the same key and the same `label`, `game`, `config`, files and settings creates nothing. Its reply names the server the key is bound to, whatever that server's state.
 - Two lists of files are the same when they name the same `path` and `sha256` in the same order. The `url` does not count, so a retry may carry fresh URLs.
-- The same key with a different `label`, `game`, `config` or list of files is refused with `request_key_conflict`.
+- Two sets of settings are the same when they hold the same names with the same values. A setting sent with its default value differs from a setting left out.
+- The same key with a different `label`, `game`, `config`, list of files or set of settings is refused with `request_key_conflict`.
 - The key stays bound after an agent restart, because the agent saves it with the server.
 - A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
 - A key is free once the agent has dropped its server after the retention time. A `spawn` with it then creates a new server.
@@ -529,6 +544,9 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `path` of a file | 1 to 255 bytes, no control character. |
 | `url` of a file | Starts with `http://` or `https://`. At most 2048 bytes of visible ASCII. |
 | `sha256` of a file | 64 lowercase hexadecimal digits. |
+| `settings` | At most 32 members. May be left out. |
+| name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
+| value of a setting | 1 to 64 bytes of visible ASCII. The game definition narrows this further. |
 | `server_id` | 1 to 64 bytes of visible ASCII. |
 | `command` | 1 to 1024 bytes, no control character. |
 
@@ -546,6 +564,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `request_key_conflict` | The `request_key` is bound to a server spawned with other parameters. |
 | `missing_file` | The game requires a file that the `spawn` does not name. The message names its `path`. |
 | `file_not_allowed` | The game does not admit a file's `path`, or the `spawn` names a `path` twice. The message names it. |
+| `setting_not_allowed` | The game has no setting of that name, or does not admit the value. The message names the setting. |
 | `unknown_server` | The agent has no server with this `server_id`. |
 | `not_ready` | The server is not `ready`. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
@@ -736,6 +755,7 @@ The version check does not catch such a break, because it compares majors only.
 - `spawn` gains the optional member `files`. A 0.2 `spawn` stays valid.
 - New end reasons: `fetch_failed` and `checksum_mismatch`.
 - New error codes: `missing_file` and `file_not_allowed`.
+- `spawn` gains the optional member `settings`, and the error code `setting_not_allowed`.
 
 ## Changes in 0.2
 

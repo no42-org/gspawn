@@ -14,7 +14,7 @@ use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
 use crate::content::{Cache, FetchError, FetchFailure};
-use crate::games::{FileRefusal, GameDefinition, Games};
+use crate::games::{FileRefusal, GameDefinition, Games, SettingRefusal};
 use crate::printable::printable;
 use crate::store::{Record, Store};
 use futures_util::FutureExt;
@@ -186,6 +186,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         record: record.clone(),
                         game,
                         config: String::new(),
+                        command: Vec::new(),
                         files: Vec::new(),
                         console: Arc::clone(&console),
                         stop: stop_asked,
@@ -284,6 +285,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                     let message = format!("every port from {first} to {last} is taken");
                     error(ErrorCode::NoFreePort, message)
                 })?;
+            let command = game
+                .command(port, &spawn.settings)
+                .map_err(setting_refused)?;
             let server_id = loop {
                 let id = new_server_id();
                 if !table.contains_key(&id) {
@@ -332,6 +336,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 record,
                 game,
                 config: spawn.config,
+                command,
                 files: spawn.files,
                 console,
                 stop: stop_asked,
@@ -561,6 +566,10 @@ struct Life<C: Containers, K: Consoles> {
     game: Arc<GameDefinition>,
     /// The broker's config text. Written into the server directory when the server starts.
     config: String,
+    /// The container's argument list, with the port and the spawn's settings in place.
+    /// Taken by `prepare`. Empty for a server found again after a restart, which is
+    /// never started a second time.
+    command: Vec<String>,
     /// The files the broker named, with their URLs. Taken by `start`, which drops them
     /// once they are fetched. Never saved.
     files: Vec<SpawnFile>,
@@ -798,7 +807,6 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         content: Vec<(String, PathBuf)>,
     ) -> Result<ContainerSpec, String> {
         let server_id = &self.record.summary.server_id;
-        let port = self.record.summary.port.ok_or("the server has no port")?;
         let (user, owner) = run_as(game.user);
         let store = &self.shared.store;
         let dir = store
@@ -821,7 +829,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         Ok(ContainerSpec {
             name: container_name(server_id),
             image: game.image.clone(),
-            command: game.command(port),
+            command: std::mem::take(&mut self.command),
             user,
             labels: vec![
                 (LABEL_AGENT.into(), self.shared.options.agent_id.clone()),
@@ -1097,22 +1105,30 @@ fn new_server_id() -> String {
     id
 }
 
-/// SHA-256 of label, game, config and each file's path and checksum, as hex. Each part is
-/// prefixed with its length, so two different requests never hash the same bytes.
+/// SHA-256 of label, game, config, each file's path and checksum, and each setting's name
+/// and value, as hex. Each part is prefixed with its length, so two different requests
+/// never hash the same bytes.
 /// No URL is part of it: a retry may carry fresh ones and is still the same request.
-/// A spawn without files hashes what it did before files existed.
+/// A spawn without files and settings hashes what it did before either existed.
 fn request_digest(spawn: &Spawn) -> String {
     let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
-    let files = spawn
-        .files
-        .iter()
-        .flat_map(|file| [&file.path, &file.sha256]);
-    for part in [&spawn.label, &spawn.game, &spawn.config]
-        .into_iter()
-        .chain(files)
-    {
+    let mut add = |part: &str| {
         sha.update(&(part.len() as u64).to_be_bytes());
         sha.update(part.as_bytes());
+    };
+    for part in [&spawn.label, &spawn.game, &spawn.config] {
+        add(part);
+    }
+    for file in &spawn.files {
+        add(&file.path);
+        add(&file.sha256);
+    }
+    for (name, value) in &spawn.settings {
+        // An empty part goes before each setting. The protocol refuses an empty file
+        // path, so a setting never reads as a file.
+        add("");
+        add(name);
+        add(value);
     }
     sha.finish()
         .as_ref()
@@ -1147,6 +1163,17 @@ fn fetch_failed(e: FetchError) -> End {
         _ => EndReason::FetchFailed,
     };
     End::failed(reason, e.to_string(), None)
+}
+
+/// The refusal of a spawn whose settings the game does not take.
+fn setting_refused(refusal: SettingRefusal) -> ProtocolError {
+    let message = match refusal {
+        SettingRefusal::Unknown(name) => format!("the game has no setting {name}"),
+        SettingRefusal::BadValue(name) => {
+            format!("the game does not admit that value for the setting {name}")
+        }
+    };
+    error(ErrorCode::SettingNotAllowed, message)
 }
 
 /// The refusal of a spawn whose files the game does not take.

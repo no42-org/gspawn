@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -75,6 +76,10 @@ pub struct Spawn {
     /// its SHA-256 and mounts it read-only at `path`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<SpawnFile>,
+    /// Startup settings of the game, by name. The game's definition says which exist
+    /// and what values each takes. A setting left out takes the game's default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
 }
 
 /// One file a server needs. Debug redacts `url`.
@@ -107,6 +112,7 @@ impl fmt::Debug for Spawn {
             .field("game", &self.game)
             .field("config", &"<redacted>")
             .field("files", &self.files)
+            .field("settings", &self.settings)
             .finish()
     }
 }
@@ -225,6 +231,23 @@ impl Call {
                                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                     }),
                     "a file sha256 must be 64 lowercase hexadecimal digits",
+                ),
+                (
+                    spawn.settings.len() <= 32,
+                    "settings must name at most 32 settings",
+                ),
+                (
+                    spawn.settings.keys().all(|name| {
+                        (1..=64).contains(&name.len())
+                            && name
+                                .bytes()
+                                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+                    }),
+                    "a setting name must be 1 to 64 characters from a-z, 0-9 and _",
+                ),
+                (
+                    spawn.settings.values().all(|v| visible_ascii(v, 64)),
+                    "a setting value must be 1 to 64 bytes of visible ASCII",
                 ),
             ],
             Call::Stop { server_id } | Call::Status { server_id } => {
@@ -363,6 +386,7 @@ mod tests {
             game: "openarena".into(),
             config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
             files: Vec::new(),
+            settings: BTreeMap::new(),
         });
         assert_wire(
             request(1, call),
@@ -413,6 +437,7 @@ mod tests {
             game: "openarena".into(),
             config: "set rconpassword s3cret\n".into(),
             files: Vec::new(),
+            settings: BTreeMap::new(),
         };
         let shown = format!("{spawn:?}");
         assert!(
@@ -439,6 +464,70 @@ mod tests {
         assert!(spawn.files.is_empty());
         let sent = serde_json::to_value(BrokerMessage::Request(request)).unwrap();
         assert_eq!(sent.get("files"), None);
+    }
+
+    fn parsed_spawn(frame: &Value) -> Spawn {
+        match BrokerMessage::parse(&frame.to_string()) {
+            Ok(BrokerMessage::Request(Request {
+                call: Call::Spawn(spawn),
+                ..
+            })) => spawn,
+            other => panic!("expected a spawn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_spawn_without_settings_parses_and_serialises_without_the_key() {
+        let spawn = parsed_spawn(&spawn_with(json!({})));
+        assert!(spawn.settings.is_empty());
+        let sent = serde_json::to_value(Call::Spawn(spawn)).unwrap();
+        assert_eq!(sent.get("settings"), None);
+    }
+
+    #[test]
+    fn a_spawn_with_settings_round_trips() {
+        let frame = spawn_with(json!({"settings": {"dedicated": "2", "fs_game": "cpma"}}));
+        let spawn = parsed_spawn(&frame);
+        assert_eq!(spawn.settings["dedicated"], "2");
+        assert_eq!(spawn.settings["fs_game"], "cpma");
+        let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), frame);
+    }
+
+    #[test]
+    fn spawn_limits_settings() {
+        let many = |n: usize| -> Value {
+            let settings: serde_json::Map<String, Value> =
+                (0..n).map(|i| (format!("s{i}"), json!("1"))).collect();
+            spawn_with(json!({"settings": settings}))
+        };
+        let one = |name: &str, value: &str| spawn_with(json!({"settings": {name: value}}));
+        let refused = [
+            (many(33), "settings must name at most 32 settings"),
+            (one("", "1"), "a setting name must be"),
+            (one(&"n".repeat(65), "1"), "a setting name must be"),
+            (one("Dedicated", "1"), "a setting name must be"),
+            (one("fs-game", "1"), "a setting name must be"),
+            (one("fs game", "1"), "a setting name must be"),
+            (one("fs_game", ""), "a setting value must be"),
+            (one("fs_game", &"v".repeat(65)), "a setting value must be"),
+            (one("fs_game", "a b"), "a setting value must be"),
+            (one("fs_game", "a\nb"), "a setting value must be"),
+        ];
+        for (frame, text) in &refused {
+            assert_answer(frame, ErrorCode::BadRequest);
+            let shown = format!("{:?}", answer(frame));
+            assert!(shown.contains(text), "{shown}");
+        }
+        let accepted = [
+            many(32),
+            one(&"n".repeat(64), &"v".repeat(64)),
+            one("fs_game_2", "+quit"),
+        ];
+        for frame in &accepted {
+            let result = BrokerMessage::parse(&frame.to_string());
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 
     #[test]

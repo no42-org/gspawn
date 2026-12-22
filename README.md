@@ -6,7 +6,7 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 2 of 5.
+This is milestone 3 of 5, in progress.
 The agent runs game servers in Docker.
 OpenArena is the only game that ships.
 
@@ -18,8 +18,9 @@ The agent does this today:
 - runs console commands and reads the status of a ready server
 - finds its servers again after an agent restart
 - fetches the files a `spawn` names, checks their SHA-256, caches them and mounts them read-only
+- starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the game definition declares them
 
-Later milestones add startup settings and Quake 3.
+A later milestone adds Quake 3.
 
 ## Crates
 
@@ -197,7 +198,7 @@ After you stop the agent and start it again, it finds the running servers again 
 | --- | --- |
 | `agents` | List the connected agents. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
-| `spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]...` | Start a server. The config file's text is sent as the config. Each `--file` names a file for the agent to fetch from `url` and mount at `path`. |
+| `spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]... [--set <name> <value>]...` | Start a server. The config file's text is sent as the config. Each `--file` names a file for the agent to fetch from `url` and mount at `path`. Each `--set` sets a startup setting of the game. |
 | `stop <agent_id> <server_id>` | Stop a server. |
 | `cmd <agent_id> <server_id> <command...>` | Run a console command on a ready server. |
 | `status <agent_id> <server_id>` | Ask a ready server what it reports about itself. |

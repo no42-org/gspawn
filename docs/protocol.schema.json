@@ -208,6 +208,11 @@
           "type": "string"
         },
         {
+          "const": "setting_not_allowed",
+          "description": "The game has no such setting, or does not admit the value.",
+          "type": "string"
+        },
+        {
           "const": "unknown_server",
           "description": "The agent has no server with this `server_id`.",
           "type": "string"
@@ -817,6 +822,13 @@
         "request_key": {
           "description": "Chosen by the broker. A repeated spawn with the same key and parameters\nreturns the existing server.",
           "type": "string"
+        },
+        "settings": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Startup settings of the game, by name. The game's definition says which exist\nand what values each takes. A setting left out takes the game's default.",
+          "type": "object"
         }
       },
       "required": [

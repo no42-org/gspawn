@@ -14,6 +14,8 @@ The broker names a definition in `spawn`.
 It cannot send an image, a command line or a mount.
 It can name files to fetch, and the definition decides which paths it admits.
 The shipped definitions admit `.pk3` files only, so a broker can add maps and mods but no native library.
+It can set the startup settings a definition declares.
+A value is one word from a fixed set of characters, so it cannot add a second command to the command line.
 
 ## Keys
 
@@ -37,7 +39,7 @@ It never logs what the file says.
 | **`ready_command`** | string | A console command, not empty. The agent sends it once a second after the container starts. The server is `ready` when it answers without an error. |
 | **`quit_command`** | string | A console command, not empty. A stop of a `ready` server sends it and waits 10 seconds before it kills the container. A server that is still `starting` is killed at once. |
 | **`password_line`** | string | One line for the per-server password file, with exactly one `{password}`. |
-| **`command`** | array of strings | The container's command. At least one entry. `{port}` is the only placeholder. Any other `{` or `}` is refused. |
+| **`command`** | array of strings | The container's command. At least one entry. `{port}` is the server's port, and `{name}` is the value of the setting `name`. Any other `{` or `}` is refused. |
 
 These keys are optional.
 They say which files a `spawn` may name in `files`.
@@ -56,6 +58,45 @@ It refuses a `spawn` that leaves out a required file with `missing_file`.
 A mod often ships loose files next to its `.pk3` files, such as config directories.
 With `.pk3` patterns only, those do not reach the box.
 Pack them into a `.pk3` of your own and name that.
+
+## Settings
+
+Some things an engine reads from its command line only, such as `fs_game` and `dedicated` in ioquake3.
+A definition declares each one as a setting, and a `spawn` sets it in `settings`.
+The `settings` table is optional.
+A definition without it takes no settings.
+
+```toml
+[settings.dedicated]
+default = "1"
+values = ["1", "2"]
+
+[settings.fs_game]
+default = "baseq3"
+free = true
+```
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| **`default`** | string | The value when a `spawn` leaves the setting out. It must be a value the setting takes. |
+| **`values`** | array of strings | The values the setting takes. At least one. |
+| **`free`** | boolean | `true`: the setting takes any value the rule below admits. |
+
+A setting has either `values` or `free = true`, never both.
+`free = false` is refused: leave the key out.
+Its name is 1 to 64 characters from `a-z`, `0-9` and `_`, and it is not `port`.
+The command must name every setting as `{name}` at least once.
+
+Every value follows one rule: 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, and the first is neither a dot nor a dash.
+The rule holds for a `default`, for each entry in `values` and for a free value in a `spawn`.
+A definition that breaks it does not load.
+The rule is fixed and not a pattern in the definition, so a definition cannot get it wrong.
+ioquake3 joins its arguments with spaces and starts a new command at every `+`.
+A value without a space and without a `+` stays one word of one command.
+A value that names a directory, such as `fs_game`, cannot be `.` or `..`.
+A value never reads as an option of the engine, because it does not start with a dash.
+
+The agent refuses a `spawn` with a setting the definition does not declare, or with a value the setting does not take, with `setting_not_allowed`.
 
 ## What the agent adds
 
@@ -87,7 +128,7 @@ password_line = "set rconpassword \"{password}\""
 command = [
   "/usr/games/openarena-server",
   "+set", "fs_homepath", "/data",
-  "+set", "dedicated", "1",
+  "+set", "dedicated", "{dedicated}",
   "+set", "net_port", "{port}",
   "+set", "net_port6", "{port}",
   "+set", "vm_game", "2",
@@ -95,6 +136,11 @@ command = [
   "+exec", "server.cfg",
   "+exec", "gspawn.cfg",
 ]
+
+# 1 is a LAN server. 2 also announces the server to the master servers.
+[settings.dedicated]
+default = "1"
+values = ["1", "2"]
 ```
 
 The broker's config lands in `/data/baseoa/server.cfg`.
@@ -115,8 +161,8 @@ The start probe may then fail with `start_timeout`.
 
 ## Not in this version
 
-A definition has no `settings` and no CPU or memory limits.
-The broker cannot change anything but the config text and the files a definition admits.
+A definition has no CPU or memory limits.
+The broker cannot change anything but the config text, the files a definition admits and the settings it declares.
 The agent does not reload definitions while it runs.
 Do not remove a definition while its servers run.
 A typo that makes the file invalid has the same effect.

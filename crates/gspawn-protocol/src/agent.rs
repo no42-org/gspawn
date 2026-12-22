@@ -129,6 +129,8 @@ pub enum ErrorCode {
     MissingFile,
     /// The game does not admit a file's path, or the spawn names a path twice.
     FileNotAllowed,
+    /// The game has no such setting, or does not admit the value.
+    SettingNotAllowed,
     /// The agent has no server with this `server_id`.
     UnknownServer,
     /// The server is not in a state that takes this request. The message names the state.
@@ -285,6 +287,7 @@ mod tests {
             (ErrorCode::RequestKeyConflict, "request_key_conflict"),
             (ErrorCode::MissingFile, "missing_file"),
             (ErrorCode::FileNotAllowed, "file_not_allowed"),
+            (ErrorCode::SettingNotAllowed, "setting_not_allowed"),
             (ErrorCode::UnknownServer, "unknown_server"),
             (ErrorCode::NotReady, "not_ready"),
             (ErrorCode::Timeout, "timeout"),

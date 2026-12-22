@@ -567,6 +567,8 @@ struct Life<C: Containers, K: Consoles> {
     /// The broker's config text. Written into the server directory when the server starts.
     config: String,
     /// The container's argument list, with the port and the spawn's settings in place.
+    /// Taken by `prepare`. Empty for a server found again after a restart, which is
+    /// never started a second time.
     command: Vec<String>,
     /// The files the broker named, with their URLs. Taken by `start`, which drops them
     /// once they are fetched. Never saved.
@@ -1122,8 +1124,8 @@ fn request_digest(spawn: &Spawn) -> String {
         add(&file.sha256);
     }
     for (name, value) in &spawn.settings {
-        // An empty part goes before each setting. No file path is empty, so a setting
-        // never reads as a file.
+        // An empty part goes before each setting. The protocol refuses an empty file
+        // path, so a setting never reads as a file.
         add("");
         add(name);
         add(value);

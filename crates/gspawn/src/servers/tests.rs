@@ -2152,3 +2152,15 @@ fn a_file_and_a_setting_of_the_same_bytes_do_not_share_a_digest() {
         request_digest(&with_setting("k1", "aa", &hex))
     );
 }
+
+#[test]
+fn a_spawn_with_a_file_and_a_setting_keeps_its_digest() {
+    // Pinned, so a change to how files and settings are hashed is seen. After a release
+    // such a change would make a saved key miss its server.
+    let mut spawn = with_setting("k1", "mode", "duel");
+    spawn.files = with_file("k1").files;
+    assert_eq!(
+        request_digest(&spawn),
+        "a36ca0a0d3cf3c80c4cae84f6620737ad80b322460c00968e04a43a52a46fba5"
+    );
+}

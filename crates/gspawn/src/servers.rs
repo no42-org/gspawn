@@ -800,18 +800,20 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             return self.stopped_before_start();
         }
         let definition = package.definition;
-        // `command` refuses the same settings on every port. They are checked before a port
-        // is taken, so a spawn the package never takes is not told that its ports are taken.
-        if let Err(refusal) = definition.command(*definition.ports.start(), &self.settings) {
-            return End::failed(EndReason::SettingNotAllowed, setting_refused(refusal), None);
-        }
+        // The settings are checked before a port is taken, so a spawn the package never
+        // takes is not told that its ports are taken.
+        let command = match definition.command(&self.settings) {
+            Ok(command) => command,
+            Err(refusal) => {
+                return End::failed(EndReason::SettingNotAllowed, setting_refused(refusal), None);
+            }
+        };
         let Some((port, console)) = shared.claim_port(&self.record, &definition) else {
             let (first, last) = (definition.ports.start(), definition.ports.end());
             let message = format!("every port from {first} to {last} is taken");
             return End::failed(EndReason::NoFreePort, message, None);
         };
-        let command =
-            (definition.command(port, &self.settings)).expect("the settings were checked");
+        let command = command.on(port);
         let image = package.image_id.clone();
         self.record.summary.port = Some(port);
         self.record.package = Some(Packaged {

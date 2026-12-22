@@ -47,6 +47,20 @@ enum Piece {
     Setting(String),
 }
 
+/// The container's argument list with the spawn's settings in it, waiting for the port.
+pub struct Command {
+    /// Each argument as the texts between its `{port}` placeholders.
+    args: Vec<Vec<String>>,
+}
+
+impl Command {
+    /// The argument list for a server on `port`.
+    pub fn on(self, port: u16) -> Vec<String> {
+        let port = port.to_string();
+        (self.args.iter()).map(|texts| texts.join(&port)).collect()
+    }
+}
+
 /// One startup setting of a game.
 struct Setting {
     default: String,
@@ -73,13 +87,10 @@ pub enum SettingRefusal {
 }
 
 impl Definition {
-    /// The container's argument list for a server on `port` with the spawn's `settings`.
+    /// Checks the spawn's `settings` and fills them into the container's argument list.
     /// A setting the spawn leaves out takes its default.
-    pub fn command(
-        &self,
-        port: u16,
-        settings: &BTreeMap<String, String>,
-    ) -> Result<Vec<String>, SettingRefusal> {
+    /// A refusal holds for every port, so the settings can be checked before a port is taken.
+    pub fn command(&self, settings: &BTreeMap<String, String>) -> Result<Command, SettingRefusal> {
         for (name, value) in settings {
             let Some(setting) = self.settings.get(name) else {
                 return Err(SettingRefusal::Unknown(name.clone()));
@@ -88,22 +99,25 @@ impl Definition {
                 return Err(SettingRefusal::BadValue(name.clone()));
             }
         }
-        let port = port.to_string();
         let filled = |arg: &Vec<Piece>| {
-            let mut filled = String::new();
+            let mut around_port = Vec::new();
+            let mut text = String::new();
             for piece in arg {
-                filled.push_str(match piece {
-                    Piece::Text(text) => text,
-                    Piece::Port => &port,
+                match piece {
+                    Piece::Text(piece) => text.push_str(piece),
+                    Piece::Port => around_port.push(std::mem::take(&mut text)),
                     // `parse` keeps only pieces that name a declared setting.
                     Piece::Setting(name) => {
-                        settings.get(name).unwrap_or(&self.settings[name].default)
+                        text.push_str(settings.get(name).unwrap_or(&self.settings[name].default))
                     }
-                });
+                }
             }
-            filled
+            around_port.push(text);
+            around_port
         };
-        Ok(self.command.iter().map(filled).collect())
+        Ok(Command {
+            args: self.command.iter().map(filled).collect(),
+        })
     }
 
     /// The text of the agent's own config file. Holds the password.
@@ -462,7 +476,7 @@ command = ["/bin/arena", "--port", "{port}"]
     #[test]
     fn the_command_carries_the_port_twice_and_no_password() {
         let game = Definition::parse(OPENARENA).unwrap();
-        let command = game.command(27961, &BTreeMap::new()).unwrap();
+        let command = game.command(&BTreeMap::new()).unwrap().on(27961);
         assert_eq!(command.iter().filter(|a| *a == "27961").count(), 2);
         assert!(!command.iter().any(|a| a.contains("Xy12")));
         assert_eq!(game.agent_config("Xy12"), "set rconpassword \"Xy12\"\n");
@@ -674,32 +688,42 @@ free = true
         let game = with_settings();
         let tail = |command: Vec<String>| command[1..].join(" ");
         assert_eq!(
-            tail(game.command(105, &settings(&[])).unwrap()),
+            tail(game.command(&settings(&[])).unwrap().on(105)),
             "--port 105 +set dedicated 1 +set fs_game baseq3"
         );
         assert_eq!(
-            tail(game.command(105, &settings(&[("dedicated", "2")])).unwrap()),
+            tail(
+                game.command(&settings(&[("dedicated", "2")]))
+                    .unwrap()
+                    .on(105)
+            ),
             "--port 105 +set dedicated 2 +set fs_game baseq3"
         );
         let both = settings(&[("dedicated", "2"), ("fs_game", "cpma")]);
         assert_eq!(
-            tail(game.command(105, &both).unwrap()),
+            tail(game.command(&both).unwrap().on(105)),
             "--port 105 +set dedicated 2 +set fs_game cpma"
         );
     }
 
     #[test]
     fn a_setting_the_game_does_not_declare_is_refused() {
-        let refusal = with_settings().command(105, &settings(&[("sv_pure", "0")]));
+        let refusal = with_settings()
+            .command(&settings(&[("sv_pure", "0")]))
+            .map(|c| c.on(105));
         assert_eq!(refusal, Err(SettingRefusal::Unknown("sv_pure".into())));
         // `port` is a placeholder of the command, and still no setting.
-        let refusal = with_settings().command(105, &settings(&[("port", "1")]));
+        let refusal = with_settings()
+            .command(&settings(&[("port", "1")]))
+            .map(|c| c.on(105));
         assert_eq!(refusal, Err(SettingRefusal::Unknown("port".into())));
     }
 
     #[test]
     fn a_value_outside_the_list_is_refused() {
-        let refusal = with_settings().command(105, &settings(&[("dedicated", "3")]));
+        let refusal = with_settings()
+            .command(&settings(&[("dedicated", "3")]))
+            .map(|c| c.on(105));
         assert_eq!(refusal, Err(SettingRefusal::BadValue("dedicated".into())));
     }
 
@@ -708,7 +732,9 @@ free = true
         let game = with_settings();
         let longest = "v".repeat(64);
         for value in ["cpma", "osp-1.03", "A_b.c", "x-", &longest] {
-            let command = game.command(105, &settings(&[("fs_game", value)]));
+            let command = game
+                .command(&settings(&[("fs_game", value)]))
+                .map(|c| c.on(105));
             assert_eq!(command.unwrap().last().unwrap(), value);
         }
         let too_long = "v".repeat(65);
@@ -717,7 +743,8 @@ free = true
             ".hidden", "ä", "{port}",
         ] {
             assert_eq!(
-                game.command(105, &settings(&[("fs_game", value)])),
+                game.command(&settings(&[("fs_game", value)]))
+                    .map(|c| c.on(105)),
                 Err(SettingRefusal::BadValue("fs_game".into())),
                 "{value:?}"
             );
@@ -726,7 +753,9 @@ free = true
 
     #[test]
     fn a_free_value_does_not_start_with_a_dash() {
-        let refusal = with_settings().command(105, &settings(&[("fs_game", "--option")]));
+        let refusal = with_settings()
+            .command(&settings(&[("fs_game", "--option")]))
+            .map(|c| c.on(105));
         assert_eq!(refusal, Err(SettingRefusal::BadValue("fs_game".into())));
     }
 
@@ -748,7 +777,7 @@ free = true
         // Two placeholders and text in one argument are fine.
         let command = r#"command = ["/bin/arena", "{port}:{a}-{b}.{a}"]"#;
         let game = Definition::parse(&format!("{}\n{tables}", with("command", command))).unwrap();
-        let command = game.command(105, &settings(&[("a", "x")])).unwrap();
+        let command = game.command(&settings(&[("a", "x")])).unwrap().on(105);
         assert_eq!(command[1], "105:x-1.x");
     }
 
@@ -756,11 +785,12 @@ free = true
     fn a_definition_without_settings_loads_as_before() {
         let game = Definition::parse(VALID).unwrap();
         assert_eq!(
-            game.command(105, &settings(&[])).unwrap(),
+            game.command(&settings(&[])).unwrap().on(105),
             ["/bin/arena", "--port", "105"]
         );
         assert_eq!(
-            game.command(105, &settings(&[("dedicated", "2")])),
+            game.command(&settings(&[("dedicated", "2")]))
+                .map(|c| c.on(105)),
             Err(SettingRefusal::Unknown("dedicated".into()))
         );
     }

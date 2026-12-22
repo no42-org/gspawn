@@ -181,8 +181,8 @@ impl Definition {
             Some((uid, gid)) => id(uid).zip(id(gid)),
             None => None,
         };
-        let Some(user) = user.filter(|(uid, _)| *uid != 0) else {
-            return Err("has a user that is not a numeric uid:gid with a uid other than 0".into());
+        let Some(user) = user.filter(|(uid, gid)| *uid != 0 && *gid != 0) else {
+            return Err("has a user that is not a numeric uid:gid without a 0".into());
         };
         if raw.ready_command.is_empty() || raw.quit_command.is_empty() {
             return Err("has an empty ready_command or quit_command".into());
@@ -395,6 +395,7 @@ pub enum ResolveError {
 /// The images on the box come first. Only when none is there does it pull each prefix in turn.
 /// The first image found is final: its label decides, and no later prefix is tried.
 /// A failed lookup ends the call without a pull.
+/// When every pull fails, the error names the first failure.
 /// A `package` that is not a package name is not found, and Docker is not asked.
 pub async fn resolve(
     containers: &impl Containers,
@@ -417,7 +418,7 @@ pub async fn resolve(
     {
         return with_definition(&name, image);
     }
-    let mut last_pull_error = None;
+    let mut first_pull_error = None;
     for name in &names {
         match containers.pull(name).await {
             Ok(()) => {
@@ -425,10 +426,12 @@ pub async fn resolve(
                     return with_definition(name, image);
                 }
             }
-            Err(e) => last_pull_error = Some(e.to_string()),
+            Err(e) => {
+                first_pull_error.get_or_insert(e.to_string());
+            }
         }
     }
-    Err(ResolveError::NotFound(last_pull_error.unwrap_or_else(
+    Err(ResolveError::NotFound(first_pull_error.unwrap_or_else(
         || format!("no trusted registry has the package {}", printable(package)),
     )))
 }
@@ -695,6 +698,7 @@ command = ["/bin/arena", "--port", "{port}"]
             ("user with three parts", with("user", "user = \"1:1:1\"")),
             ("user with a sign", with("user", "user = \"+1:1\"")),
             ("user root", with("user", "user = \"0:1\"")),
+            ("group root", with("user", "user = \"1:0\"")),
             (
                 "empty ready_command",
                 with("ready_command", "ready_command = \"\""),
@@ -960,6 +964,15 @@ free = true
         c.add_image("b.example/y/shadowed:1", "sha256:b4", Some(DEF));
         c.add_image("a.example/x/shadowed:1", "sha256:a4", None);
         assert_eq!(runnable(&c, &two()).await.unwrap(), ["arena:1", "zone:2"]);
+    }
+
+    #[tokio::test]
+    async fn the_first_failed_pull_is_the_one_reported() {
+        let c = FakeContainers::new();
+        assert_eq!(
+            resolve(&c, &two(), "arena:1").await.err().unwrap(),
+            ResolveError::NotFound("pull access denied for a.example/x/arena:1".into())
+        );
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ It can set the startup settings a definition declares.
 A value is one word from a fixed set of characters, so it cannot add a second command to the command line.
 
 A definition cannot ask for root, a mount or a capability.
-Its `user` must have a uid other than 0.
+Its `user` must have a uid and a gid other than 0.
 
 A prefix must start with a registry host.
 Its first component holds a `.` or a `:`, or is `localhost`.
@@ -30,6 +30,8 @@ The image of a package is `<prefix>/<package>`.
 The agent looks for the image on the box under each prefix, in the order given.
 The first one found wins.
 Only when no prefix has it on the box does the agent pull, again in that order, and the first pull that succeeds wins.
+A pull that fails below an earlier prefix therefore hands the package to a later prefix on that box, until that image is removed from the box.
+When every pull fails, the server's `message` carries the first failure.
 
 The agent pulls without credentials.
 Registry login is not part of this version.
@@ -85,7 +87,7 @@ It never repeats what the label says.
 | --- | --- | --- |
 | **`console`** | string | `openarena` or `quake3`. Picks the RCON dialect of the agent's console. |
 | **`ports`** | table | `{ first = 27960, last = 27999 }`. UDP ports, `first` from 1, `first` at most `last`. Each server gets the lowest port that no live server holds and the box has free. |
-| **`user`** | string | `uid:gid`, both numbers, and the uid is not 0. The container runs as this user when the agent runs as root. Otherwise it runs as the agent's own user. |
+| **`user`** | string | `uid:gid`, both numbers, and neither is 0. The container runs as this user when the agent runs as root. Otherwise it runs as the agent's own user. |
 | **`data_dir`** | string | Absolute path in the container. The server's own directory on the box is mounted here read-write. |
 | **`config_path`** | string | Relative path below `data_dir` that names a file, with no `..`. The agent writes the broker's `config` text there before the start. |
 | **`agent_config_mount`** | string | Absolute path in the container. The agent mounts the per-server password file here, read-only. The file holds the line from `password_line`. The path must exist in the image, because the root file system is read-only. |

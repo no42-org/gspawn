@@ -649,6 +649,26 @@ async fn a_failed_server_that_cannot_be_dropped_refuses_the_spawn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_server_whose_files_cannot_be_removed_refuses_the_spawn() {
+    // The container goes, but a directory stands where the secret file would be.
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("match-1").await;
+    let secret = rig.root.path().join("secrets/match-1.cfg");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("keep"), "").unwrap();
+    let refused = rig.servers.spawn(spec("match-1")).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Internal);
+    assert_eq!(
+        refused.message,
+        "cannot drop the failed server of that name"
+    );
+    let (servers, _) = rig.servers.attach();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].status.state, ServerState::Failed);
+    assert!(rig.quiet());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_server_is_dropped_with_its_container_and_its_files() {
     let mut rig = Rig::new().await;
     rig.fail_before_ready("match-1").await;
@@ -1765,6 +1785,20 @@ async fn a_server_that_ends_in_fetching_keeps_no_config() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_ended_record_that_still_holds_a_config_loses_it_at_start() {
+    let mut rig = Rig::new().await;
+    let mut record = stored("match-1", ServerState::Failed, None);
+    // No password, so the config alone is what the start must clear.
+    record.password.clear();
+    record.config = Some(CONFIG.into());
+    rig.save(&record);
+    assert!(rig.record("match-1").config.is_some());
+    let listed = rig.reopen().await;
+    assert_eq!(listed[0].status.state, ServerState::Failed);
+    assert_eq!(rig.record("match-1").config, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fetching_server_with_a_stop_asked_for_ends_stopped_at_a_restart() {
     let mut rig = Rig::new().await;
     let mut record = stored("match-1", ServerState::Fetching, None);
@@ -1776,6 +1810,22 @@ async fn a_fetching_server_with_a_stop_asked_for_ends_stopped_at_a_restart() {
     assert_eq!(listed[0].status.reason, Some(EndReason::Requested));
     assert_eq!(rig.record("match-1").config, None);
     assert!(rig.calls(is_pull).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_record_with_an_exited_container_of_its_name_is_not_pulled_again() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some("match-1"));
+    rig.containers.exit(&container, 1);
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.config = Some(CONFIG.into());
+    rig.save(&record);
+    let listed = rig.reopen().await;
+    assert_eq!(listed[0].status.state, ServerState::Failed);
+    assert_eq!(listed[0].status.reason, Some(EndReason::AgentRestarted));
+    assert_eq!(rig.record("match-1").config, None);
+    assert!(rig.calls(is_pull).is_empty());
+    settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
 }
 
 #[tokio::test(start_paused = true)]

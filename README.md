@@ -8,7 +8,7 @@ This repository also holds the wire protocol and a small broker for development.
 
 This is milestone 3 of 5, in progress.
 The agent runs game servers in Docker.
-OpenArena is the only game that ships.
+OpenArena and Quake 3 Arena ship.
 
 The agent does this today:
 
@@ -20,7 +20,9 @@ The agent does this today:
 - fetches the files a `spawn` names, checks their SHA-256, caches them and mounts them read-only
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the game definition declares them
 
-A later milestone adds Quake 3.
+Quake 3 Arena ships as a second game.
+Its game data is licensed, so the image holds the engine only and the agent fetches the data.
+[Run Quake 3](docs/quake3.md) has the steps.
 
 ## Crates
 

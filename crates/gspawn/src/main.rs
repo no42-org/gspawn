@@ -121,6 +121,12 @@ async fn main() -> ExitCode {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
+            if registry.is_empty() {
+                tracing::warn!(
+                    "no trusted registry is set, so no spawn can succeed. \
+                     Use --registry to set one"
+                );
+            }
             let registries = match Registries::new(registry) {
                 Ok(registries) => registries,
                 Err(reason) => return fail(2, format!("invalid --registry: {reason}")),

@@ -403,6 +403,26 @@ fn run_refuses_a_prefix_without_a_registry_host() {
 }
 
 #[test]
+fn run_without_a_registry_warns_that_no_spawn_can_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    // The agent keeps trying to reach the broker, so the timeout ends it.
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .timeout(Duration::from_secs(2))
+        .assert();
+    let stderr = stderr(&out);
+    let warning = |line: &&str| {
+        line.contains("WARN")
+            && line.contains("no trusted registry is set, so no spawn can succeed")
+    };
+    assert_eq!(stderr.lines().filter(warning).count(), 1, "{stderr}");
+}
+
+#[test]
 fn run_no_longer_takes_a_games_dir() {
     let out = gspawn()
         .args(["run", "--games-dir", "/tmp/x"])

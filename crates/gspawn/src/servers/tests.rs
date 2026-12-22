@@ -2130,3 +2130,37 @@ async fn packages_is_empty_when_docker_does_not_answer() {
     rig.containers.fail_images(1);
     assert!(rig.servers.packages().await.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn packages_is_empty_when_docker_takes_longer_than_5_seconds() {
+    let rig = Rig::new().await;
+    rig.containers.hold_packaged(true);
+    let asked = Instant::now();
+    assert!(rig.servers.packages().await.is_empty());
+    assert_eq!(asked.elapsed(), Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claimed_port_stays_out_of_the_record_and_from_other_servers() {
+    let rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    let first = rig.servers.spawn(request("k1")).await.unwrap();
+    let second = rig.servers.spawn(request("k2")).await.unwrap();
+    settle(|| rig.calls(is_pull).len() == 2).await;
+    let one_port = GAME.replace("last = 27999", "last = 27960");
+    let definition = Definition::parse(&one_port).unwrap();
+    let shared = &rig.servers.shared;
+    let record_of = |server_id: &str| shared.lock()[server_id].record.clone();
+    let claimed = shared.claim_port(&record_of(&first), &definition);
+    assert_eq!(claimed.map(|(port, _)| port), Some(27960));
+    // Until the commit to `starting`, nothing shows the port.
+    assert_eq!(record_of(&first).summary.port, None);
+    let listed = rig.servers.attach().0;
+    assert!(listed.iter().all(|s| s.port.is_none()), "{listed:?}");
+    assert!(
+        shared
+            .claim_port(&record_of(&second), &definition)
+            .is_none()
+    );
+}

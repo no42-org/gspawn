@@ -113,6 +113,7 @@ struct ContainersState {
     made: usize,
     pull: Step,
     start: Step,
+    packaged: Step,
     /// The images on the box, by name.
     images: BTreeMap<String, Image>,
     /// The images a pull puts on the box, by name.
@@ -145,6 +146,7 @@ impl FakeContainers {
                 made: 0,
                 pull: Step::new(),
                 start: Step::new(),
+                packaged: Step::new(),
                 images: BTreeMap::new(),
                 offered: BTreeMap::new(),
                 failed_images: 0,
@@ -207,6 +209,11 @@ impl FakeContainers {
     /// `pull` waits while `held` is true.
     pub fn hold_pull(&self, held: bool) {
         self.lock().pull.held.send_replace(held);
+    }
+
+    /// `packaged` waits while `held` is true.
+    pub fn hold_packaged(&self, held: bool) {
+        self.lock().packaged.held.send_replace(held);
     }
 
     /// `start` waits while `held` is true.
@@ -344,8 +351,9 @@ impl Containers for FakeContainers {
     }
 
     async fn packaged(&self) -> Result<Vec<(String, String)>, ContainerError> {
+        self.lock().calls.push(Call::Packaged);
+        self.step(|s| &s.packaged).await?;
         let mut state = self.lock();
-        state.calls.push(Call::Packaged);
         if state.failed_images > 0 {
             state.failed_images -= 1;
             return Err(ContainerError::Failed("the daemon is down".into()));

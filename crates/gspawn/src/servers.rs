@@ -58,6 +58,8 @@ pub const LOG_TAIL_LINES: usize = 50;
 const PROBE_EVERY: Duration = Duration::from_secs(1);
 /// How long to wait before asking Docker again after a failed wait.
 const WAIT_RETRY: Duration = Duration::from_secs(5);
+/// How long the listing of the packages on the box may take. A hello waits for it.
+const PACKAGES_TIMEOUT: Duration = Duration::from_secs(5);
 /// Events a slow receiver may fall behind before it misses some.
 const EVENT_BACKLOG: usize = 256;
 
@@ -207,6 +209,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 // Not saved, so a restart starts the retention time over.
                 retention: ended(&record.summary.state).then(Retention::start),
                 record,
+                claimed_port: None,
                 console,
                 stop,
             };
@@ -303,6 +306,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 server_id,
                 Entry {
                     record: record.clone(),
+                    claimed_port: None,
                     console: None,
                     stop,
                     retention: None,
@@ -374,13 +378,18 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
 
     /// The name of each package on the box below a trusted prefix whose definition is valid,
     /// as a spawn names it, sorted and without repeats. Asks Docker each time.
-    /// Empty when Docker does not answer, which is logged.
+    /// Empty when Docker fails or takes longer than `PACKAGES_TIMEOUT`, which is logged.
     pub async fn packages(&self) -> Vec<String> {
         let shared = &self.shared;
-        let images = match shared.containers.packaged().await {
-            Ok(images) => images,
-            Err(e) => {
+        let listed = tokio::time::timeout(PACKAGES_TIMEOUT, shared.containers.packaged()).await;
+        let images = match listed {
+            Ok(Ok(images)) => images,
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "cannot list the packages on the box");
+                return Vec::new();
+            }
+            Err(_) => {
+                tracing::warn!("Docker did not list the packages on the box in time");
                 return Vec::new();
             }
         };
@@ -411,9 +420,11 @@ struct Shared<C: Containers, K: Consoles> {
 
 /// One server as the table shows it.
 struct Entry<T> {
-    /// The record as last committed, with the port a server in `fetching` has claimed.
-    /// The server's task owns the working copy.
+    /// The record as last committed. The server's task owns the working copy.
     record: Record,
+    /// The port a server in `fetching` has claimed and not yet committed with `starting`.
+    /// No other server takes it.
+    claimed_port: Option<u16>,
     /// The console of a managed server once it has a port.
     console: Option<Arc<T>>,
     /// Sending true asks the server's task to stop.
@@ -457,9 +468,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 
     /// Takes a port of the definition's range for the server of `record`, and opens the
     /// server's console on it. The first port that no live server holds and that is free on
-    /// the box wins. Port and console go into the server's table entry in the same step,
-    /// under the lock, so no other server can take the port. Nothing is saved or published:
-    /// the caller commits the port with the change to `starting`.
+    /// the box wins. The claim and the console go into the server's table entry in the same
+    /// step, under the lock, so no other server can take the port. The entry's record is left
+    /// as last committed, so nothing shows the port before the caller commits it with the
+    /// change to `starting`.
     /// `None` when every port of the range is taken.
     fn claim_port(
         &self,
@@ -468,8 +480,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     ) -> Option<(u16, Arc<K::Console>)> {
         let mut table = self.lock();
         let held = |port: u16| {
-            (table.values())
-                .any(|e| !ended(&e.record.summary.state) && e.record.summary.port == Some(port))
+            let holds = |e: &&Entry<K::Console>| {
+                e.record.summary.port == Some(port) || e.claimed_port == Some(port)
+            };
+            (table.values()).any(|e| !ended(&e.record.summary.state) && holds(&e))
         };
         let port =
             (definition.ports.clone()).find(|&port| !held(port) && (self.port_free)(port))?;
@@ -478,7 +492,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             .open(definition.console, port, &record.password);
         let console = Arc::new(console);
         if let Some(entry) = table.get_mut(&record.summary.server_id) {
-            entry.record.summary.port = Some(port);
+            entry.claimed_port = Some(port);
             entry.console = Some(Arc::clone(&console));
         }
         Some((port, console))
@@ -807,6 +821,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         });
         self.record.summary.state = ServerState::Starting;
         if let Err(e) = self.shared.commit(&self.record) {
+            // Nothing showed the port or the package, so the end shows neither.
+            self.record.summary.port = None;
+            self.record.package = None;
             return End::failed(EndReason::StartFailed, unsaved(&e), None);
         }
         let game = Game {

@@ -286,7 +286,18 @@ async fn the_container_gets_the_port_the_labels_and_both_mounts_and_no_password(
     let spec = &started[0];
     assert_eq!(spec.name, format!("gspawn-{server_id}"));
     assert_eq!(spec.image, "example/arena:2");
-    assert_eq!(spec.command, ["/bin/arena", "--port", "27960"]);
+    assert_eq!(
+        spec.command,
+        [
+            "/bin/arena",
+            "--port",
+            "27960",
+            "--mode",
+            "ffa",
+            "--mod",
+            "base"
+        ]
+    );
     assert!(
         spec.labels
             .contains(&(LABEL_AGENT.into(), "agent-1".into()))
@@ -2034,5 +2045,110 @@ async fn no_url_reaches_a_record_or_an_event() {
     assert!(
         !shown.contains("files.example") && !shown.contains("s3cret"),
         "{shown}"
+    );
+}
+
+fn with_setting(key: &str, name: &str, value: &str) -> Spawn {
+    let mut spawn = request(key);
+    spawn.settings.insert(name.into(), value.into());
+    spawn
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_container_starts_with_the_settings_of_the_spawn() {
+    let mut rig = Rig::new().await;
+    rig.servers
+        .spawn(with_setting("k1", "mode", "duel"))
+        .await
+        .unwrap();
+    rig.until(ServerState::Ready).await;
+    let started = rig.containers.started();
+    assert_eq!(
+        started[0].command,
+        [
+            "/bin/arena",
+            "--port",
+            "27960",
+            "--mode",
+            "duel",
+            "--mod",
+            "base"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setting_the_game_does_not_declare_refuses_the_spawn() {
+    let mut rig = Rig::new().await;
+    let refused = rig
+        .servers
+        .spawn(with_setting("k1", "nosuch", "1"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SettingNotAllowed);
+    assert_eq!(refused.message, "the game has no setting nosuch");
+    assert!(rig.quiet() && rig.servers.attach().0.is_empty());
+    assert!(records_text(&rig).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setting_value_the_game_does_not_admit_refuses_the_spawn() {
+    let mut rig = Rig::new().await;
+    for (name, value) in [("mode", "+quit"), ("mode", "ctf"), ("mod", "a+b")] {
+        let refused = rig
+            .servers
+            .spawn(with_setting("k1", name, value))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::SettingNotAllowed);
+        assert_eq!(
+            refused.message,
+            format!("the game does not admit that value for the setting {name}")
+        );
+    }
+    assert!(rig.quiet() && rig.servers.attach().0.is_empty());
+    assert!(records_text(&rig).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_with_the_same_settings_finds_its_server() {
+    let rig = Rig::new().await;
+    let first = rig.servers.spawn(with_setting("k1", "mode", "duel")).await;
+    let retry = rig.servers.spawn(with_setting("k1", "mode", "duel")).await;
+    assert_eq!(first.unwrap(), retry.unwrap());
+    assert_eq!(rig.servers.attach().0.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_with_other_settings_is_a_conflict() {
+    let rig = Rig::new().await;
+    rig.servers
+        .spawn(with_setting("k1", "mode", "duel"))
+        .await
+        .unwrap();
+    for other in [
+        with_setting("k1", "mode", "ffa"),
+        with_setting("k1", "mod", "duel"),
+        request("k1"),
+    ] {
+        assert_eq!(
+            error_code(rig.servers.spawn(other).await),
+            ErrorCode::RequestKeyConflict
+        );
+    }
+}
+
+#[test]
+fn a_file_and_a_setting_of_the_same_bytes_do_not_share_a_digest() {
+    let hex = "a".repeat(64);
+    let mut file = request("k1");
+    file.files = vec![SpawnFile {
+        path: "aa".into(),
+        url: FILE_URL.into(),
+        sha256: hex.clone(),
+    }];
+    assert_ne!(
+        request_digest(&file),
+        request_digest(&with_setting("k1", "aa", &hex))
     );
 }

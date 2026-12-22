@@ -33,9 +33,17 @@ agent_config_mount = "/opt/gspawn.cfg"
 ready_command = "echo ready"
 quit_command = "quit"
 password_line = "pw {password}"
-command = ["/bin/arena", "--port", "{port}"]
+command = ["/bin/arena", "--port", "{port}", "--mode", "{mode}", "--mod", "{mod}"]
 content_dir = "/content"
 allowed_files = ["base/*.pk3"]
+
+[settings.mode]
+default = "ffa"
+values = ["ffa", "duel"]
+
+[settings.mod]
+default = "base"
+free = true
 "#;
 
 /// A second game for tests, named `quake`, that requires the file `base/pak0.pk3`.

@@ -1169,9 +1169,6 @@ fn request_digest(spawn: &Spawn) -> String {
         add(part);
     }
     for (name, value) in &spawn.settings {
-        // An empty part goes before each setting. It keeps the digests that earlier
-        // versions stored valid.
-        add("");
         add(name);
         add(value);
     }

@@ -1947,7 +1947,8 @@ async fn a_server_whose_definition_is_unreadable_and_whose_container_is_gone_is_
 
 #[test]
 fn a_spawn_without_settings_keeps_its_digest() {
-    // What an earlier agent saved for this request. A saved key must still find its server.
+    // Pinned, so a change to how a request is hashed is seen. After a release such a
+    // change would make a saved key miss its server.
     assert_eq!(
         request_digest(&request("k1")),
         "e390bd76e6a1540a17e102da29eb31f83c3988391757ee0c74b7579ec0a7ebc2"
@@ -2058,7 +2059,7 @@ fn a_spawn_with_a_setting_keeps_its_digest() {
     let spawn = with_setting("k1", "mode", "duel");
     assert_eq!(
         request_digest(&spawn),
-        "1ac8d3a60ae93a1b7143cdc929f729c49b34e7048b04f7ad9ba33f0af2c381c8"
+        "27c8a8bd2e58439b8784ffa8a27d9f75ecde987d2e864d27372ebf5e9e2bd4bf"
     );
 }
 

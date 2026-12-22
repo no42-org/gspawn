@@ -95,7 +95,7 @@
         },
         {
           "const": "no_definition",
-          "description": "The agent has no definition for the game of the spawn.",
+          "description": "The image has no definition label, or the label is invalid.",
           "type": "string"
         },
         {

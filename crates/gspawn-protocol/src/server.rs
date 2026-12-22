@@ -92,7 +92,7 @@ pub enum EndReason {
     ExitedBeforeReady,
     /// The agent restarted while the server was being set up, and cannot resume it.
     AgentRestarted,
-    /// The agent has no definition for the game of the spawn.
+    /// The image has no definition label, or the label is invalid.
     NoDefinition,
     /// The game has no such setting, or does not admit the value.
     SettingNotAllowed,

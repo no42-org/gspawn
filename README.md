@@ -6,23 +6,25 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 3 of 5.
+This is milestone 4 of 6.
+Milestone 4 is packages and the server spec, and this repository holds its first half.
+Milestone 5 is artifacts and housekeeping, and milestone 6 is bootstrap and release.
 The agent runs game servers in Docker.
-OpenArena and Quake 3 Arena ship.
+OpenArena ships as the sample package.
 
 The agent does this today:
 
 - enrolls with a one-time token
 - keeps a reconnecting WebSocket link with ping and silence detection, over TLS with the system roots or a private CA
-- starts, stops and watches game servers from TOML game definitions, and reports each state change as an event
+- starts, stops and watches game servers from packages, and reports each state change as an event
 - runs console commands and reads the status of a ready server
 - finds its servers again after an agent restart
-- fetches the files a `spawn` names, checks their SHA-256, caches them and mounts them read-only
-- starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the game definition declares them
+- runs the Docker images below the registry prefixes the operator trusts, and reads the definition of a game from the image's label
+- lists the packages on the box in its `hello`
+- starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
 
-Quake 3 Arena ships as a second game.
-Its game data is licensed, so the image holds the engine only and the agent fetches the data.
-[Run Quake 3](docs/quake3.md) has the steps.
+A package is a Docker image that carries its definition as a label.
+[Packages](docs/packages.md) says how to build one.
 
 ## Crates
 
@@ -34,7 +36,7 @@ Its game data is licensed, so the image holds the engine only and the agent fetc
 
 The wire format is in [docs/protocol.md](docs/protocol.md).
 The schema is [docs/protocol.schema.json](docs/protocol.schema.json).
-Game definitions are in [docs/game-definitions.md](docs/game-definitions.md).
+Packages are in [docs/packages.md](docs/packages.md).
 
 ## Build
 
@@ -99,56 +101,60 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    printf 'set sv_hostname "gspawn demo"\nmap oa_dm1\n' > /tmp/oa.cfg
    ```
 
-5. Run the agent from the repository root, in the second terminal.
+5. Run the agent in the second terminal.
    It stops on Ctrl-C or SIGTERM and leaves the game servers running.
 
    ```sh
-   cargo run -p gspawn -- run --config /tmp/gspawn-agent.toml --state-dir /tmp/gspawn-state --games-dir games
+   cargo run -p gspawn -- run --config /tmp/gspawn-agent.toml --state-dir /tmp/gspawn-state --registry ghcr.io/no42-org
    ```
+
+   `--registry` names the prefix the agent trusts.
+   `make images` put `ghcr.io/no42-org/gspawn-openarena:1` on the box, so the agent pulls nothing.
 
    Expected output in the broker terminal:
 
    ```text
-   connected agent-1 (agent 0.1.0, protocol 0.3, x86_64, 8 cores, 16777216000 bytes of memory)
+   connected agent-1 (agent 0.1.0, protocol 0.4, x86_64, 8 cores, 16777216000 bytes of memory)
    ```
 
 6. Spawn a server.
    Type at the broker's prompt in the first terminal.
 
    ```text
-   spawn agent-1 openarena /tmp/oa.cfg Demo
+   spawn agent-1 gspawn-openarena:1 /tmp/oa.cfg Demo
    ```
 
    Expected output, with another server ID.
    The server is ready after a few seconds.
+   The server has no port while it is `fetching`.
 
    ```text
+   agent-1: s-tgngfl18eisf is fetching
+     address: 127.0.0.1
    {
      "kind": "spawn",
-     "server_id": "s-58sw6dxx46uw"
+     "server_id": "s-tgngfl18eisf"
    }
-   agent-1: s-58sw6dxx46uw is fetching
+   agent-1: s-tgngfl18eisf is starting
      address: 127.0.0.1
      port: 27960
-   agent-1: s-58sw6dxx46uw is starting
-     address: 127.0.0.1
-     port: 27960
-   agent-1: s-58sw6dxx46uw is ready
+   agent-1: s-tgngfl18eisf is ready
      address: 127.0.0.1
      port: 27960
    ```
 
    The broker prints each reply twice, once as indented JSON and once as a `reply from` line.
    The examples show the first form.
+   The reply and the first events can arrive in either order.
    The address is the local address of the route to the broker.
    Pass `--advertise-addr <address>` to `gspawn run` to give players another one.
 
 7. Run a console command, read the status and stop the server.
 
    ```text
-   cmd agent-1 s-58sw6dxx46uw echo hello
-   status agent-1 s-58sw6dxx46uw
-   stop agent-1 s-58sw6dxx46uw
+   cmd agent-1 s-tgngfl18eisf echo hello
+   status agent-1 s-tgngfl18eisf
+   stop agent-1 s-tgngfl18eisf
    ```
 
    Expected output:
@@ -165,10 +171,10 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
      "max_players": 8,
      "players": []
    }
-   agent-1: s-58sw6dxx46uw is stopping
+   agent-1: s-tgngfl18eisf is stopping
      address: 127.0.0.1
      port: 27960
-   agent-1: s-58sw6dxx46uw is stopped
+   agent-1: s-tgngfl18eisf is stopped
      address: 127.0.0.1
      port: 27960
      reason: requested
@@ -190,8 +196,6 @@ After you restart it, the agent reconnects and the broker closes it with `unauth
 Enroll again with a new config path.
 
 The agent keeps one record per server in `--state-dir`, and the game servers' files.
-Fetched files are cached in `<state-dir>/cache`, one per SHA-256.
-The cache is never emptied by the agent.
 After you stop the agent and start it again, it finds the running servers again and the broker sees them in the next `hello`.
 
 ### Broker prompt
@@ -200,7 +204,7 @@ After you stop the agent and start it again, it finds the running servers again 
 | --- | --- |
 | `agents` | List the connected agents. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
-| `spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]... [--set <name> <value>]...` | Start a server. The config file's text is sent as the config. Each `--file` names a file for the agent to fetch from `url` and mount at `path`. Each `--set` sets a startup setting of the game. |
+| `spawn <agent_id> <game> <config-file> [label] [--set <name> <value>]...` | Start a server. `game` names a package, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. |
 | `stop <agent_id> <server_id>` | Stop a server. |
 | `cmd <agent_id> <server_id> <command...>` | Run a console command on a ready server. |
 | `status <agent_id> <server_id>` | Ask a ready server what it reports about itself. |
@@ -213,12 +217,12 @@ After you stop the agent and start it again, it finds the running servers again 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | **`--config <path>`** | `/etc/gspawn/agent.toml` | The config file written by `gspawn up`. |
-| **`--state-dir <dir>`** | `/var/lib/gspawn` | Where the agent keeps its server records, server directories and the cache of fetched files. |
-| **`--games-dir <dir>`** | `/etc/gspawn/games` | The directory with one [game definition](docs/game-definitions.md) file per game. |
+| **`--state-dir <dir>`** | `/var/lib/gspawn` | Where the agent keeps its server records and server directories. |
+| **`--registry <prefix>`** | none | A registry prefix this box trusts, such as `registry.example.org/games`. It starts with a registry host. Repeat the flag for more. Without it, every `spawn` ends as `failed`. See [Packages](docs/packages.md). |
 | **`--advertise-addr <address>`** | The local address of the route to the broker | The address players use to reach this box. |
 | **`--keep-ended-hours <n>`** | `4` | How long an ended server stays listed and keeps its record and server directory, counted while the agent runs. `0` drops it within a minute. |
 
-`gspawn run` exits with status 2 when the config is missing or invalid.
+`gspawn run` exits with status 2 when the config is missing or invalid, and when a `--registry` prefix is invalid.
 `gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.
 `--max-servers` sets how many game servers run at once, one per core by default.
 It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.
@@ -233,6 +237,14 @@ Use `--tls-cert <file> --tls-key <file>` to serve HTTPS.
 
 Set `GSPAWN_LOG` to change the agent's log level.
 The default is `info`.
+
+## Packages
+
+A game is a Docker image that carries its definition as the label `org.no42.gspawn.definition`.
+`packages/openarena` is the sample.
+[docs/packages.md](docs/packages.md) describes the label, the trust rules and how to name a package.
+The agent pulls without credentials.
+An image comes from a registry that needs none, or you put it on the box with `docker pull` or `docker load`.
 
 ## Makefile targets
 

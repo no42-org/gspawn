@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.3.
+It describes protocol version 0.4.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
 The broker sends the requests `list`, `spawn`, `stop`, `command` and `status`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.3](#changes-in-03) lists what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
+[Changes in 0.4](#changes-in-04) lists what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -76,19 +76,19 @@ The agent allows 10 seconds to connect and 10 seconds for the broker's welcome.
 ## Handshake
 
 The first frame on a connection is the agent's `hello`.
-It states the agent's protocol version, ID, host facts, games and servers.
+It states the agent's protocol version, ID, host facts, packages and servers.
 
 ```json
 {
   "type": "hello",
-  "protocol": "0.3",
+  "protocol": "0.4",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
   "cores": 8,
   "memory_bytes": 17179869184,
   "max_servers": 4,
-  "games": [{"name": "valheim", "version": "1.2"}],
+  "packages": ["gspawn-openarena:1"],
   "servers": [
     {
       "server_id": "s-4k2m9x7q1b3z",
@@ -106,7 +106,7 @@ The broker accepts the hello with a `welcome`.
 It names the protocol version the broker speaks.
 
 ```json
-{"type": "welcome", "protocol": "0.3"}
+{"type": "welcome", "protocol": "0.4"}
 ```
 
 A 0.1 broker sends `{"type": "welcome"}` without `protocol`.
@@ -114,6 +114,14 @@ The agent accepts both.
 
 The agent sends nothing else until it has the welcome.
 The broker sends no requests before it has sent the welcome.
+
+`packages` lists the packages on the box that a `spawn` can run without a pull.
+Each is a name as `spawn.game` takes it, `repository:tag`, sorted and without repeats.
+A package is listed when its image is on the box below a trusted prefix and carries a valid definition label.
+The broker can prefer a box that needs no pull.
+The agent asks Docker for the list at each connect and waits 5 seconds for the answer.
+The list is empty when Docker does not answer in time, and the agent logs a warning.
+An empty list does not mean the agent refuses a `spawn`: the agent pulls the image when the box lacks it.
 
 `servers` lists every server the agent knows, in the shape described in [Servers](#servers).
 
@@ -179,7 +187,7 @@ The agent describes each game server with the same object everywhere: in `hello.
 `server_id` is the agent's name for the server and is unique on one agent.
 `label` is the free text the broker gave at spawn.
 The agent stores and returns it and never interprets it.
-`game` is the name of the game definition, as listed in `hello.games[].name`.
+`game` is the package of the spawn, as `repository:tag`, in the form `hello.packages` lists.
 An `unmanaged` server without a record has no label and no game, so both are empty strings.
 
 The other members are the state's detail.
@@ -188,7 +196,7 @@ A member that does not apply is left out, never sent as `null`.
 | Member | Meaning |
 | --- | --- |
 | `address` | Where players connect. |
-| `port` | The server's UDP game port. |
+| `port` | The server's UDP game port. Absent until `starting`. |
 | `reason` | Why the server ended. |
 | `message` | What went wrong, for people to read. |
 | `exit_code` | The container's exit code. |
@@ -213,13 +221,13 @@ A stop in `starting` or `ready` goes through `stopping`, and a `ready` server ca
 
 | State | Meaning | Members besides the four above |
 | --- | --- | --- |
-| `fetching` | The agent pulls the image, then downloads the files the spawn named. | `address`, `port` |
+| `fetching` | The agent finds or pulls the image, reads its definition, checks the settings and picks the port. | `address` |
 | `starting` | The container runs, but the server does not answer yet. | `address`, `port` |
 | `ready` | The server answered a console command. Players can join. | `address`, `port` |
 | `stopping` | The agent is stopping the server. | `address`, `port` |
-| `stopped` | The server stopped on request. | `address`, `port`, `reason` |
+| `stopped` | The server stopped on request. | `address`, `port` when it had one, `reason` |
 | `crashed` | The container exited without a stop request. | `address`, `port`, and `exit_code` and `log_tail` when Docker gave an exit code |
-| `failed` | The server never reached `ready`. | `address`, `port`, `reason`, `message`, and `exit_code` and `log_tail` when a container ran and Docker gave an exit code |
+| `failed` | The server never reached `ready`. | `address`, `port` when it had one, `reason`, `message`, and `exit_code` and `log_tail` when a container ran and Docker gave an exit code |
 | `unmanaged` | A running container that the agent cannot manage. See [Unmanaged servers](#unmanaged-servers). | `container_id` |
 
 `stopped` has no `exit_code` and no `log_tail`, even when the agent had to kill the container.
@@ -227,11 +235,14 @@ A stop in `starting` or `ready` goes through `stopping`, and a `ready` server ca
 It carries a `message` in two cases.
 One is that the agent failed while it ran the server.
 The agent kills the server's container before it reports that end.
-The other is that the game definition is gone after an agent restart and the container no longer runs, with the message `the game is not installed`.
+The other is that the agent cannot read the server's definition after an agent restart and the container no longer runs, with the message `the agent cannot read the server's definition`.
 `exit_code` is missing when the container was already gone, so Docker had no code to give.
 After an agent restart, a `ready` server whose container is gone is `crashed` with none of these members.
 
-The port stays reserved for the server from `spawn` until it ends, so it is known in `fetching` already.
+A server in `fetching` has an address and no port.
+The port is in the `starting` event and from then on.
+It stays reserved until the server ends.
+A server that ends in `fetching`, or before it has a port, has none.
 The agent waits 60 seconds after the container has started for the server to answer a console command.
 The image pull does not count.
 After that it kills the container and the server fails with `start_timeout`.
@@ -241,12 +252,13 @@ After that it kills the container and the server fails with `start_timeout`.
 | Reason | State | Meaning |
 | --- | --- | --- |
 | `requested` | `stopped` | The broker sent `stop`. |
-| `image_pull_failed` | `failed` | The image was not on the box and could not be pulled. |
+| `image_pull_failed` | `failed` | No trusted prefix has the image, on the box or by pull. The message holds Docker's error, or says `no trusted registry is set` or that no trusted registry has the package. |
 | `start_failed` | `failed` | The container could not be started. |
 | `start_timeout` | `failed` | The server did not answer within 60 seconds. |
 | `exited_before_ready` | `failed` | The container exited before the server was ready. |
-| `fetch_failed` | `failed` | A file the spawn named could not be downloaded. The message names its `path`. |
-| `checksum_mismatch` | `failed` | A file the spawn named was downloaded and has another SHA-256. The message names its `path`. |
+| `no_definition` | `failed` | The image has no definition label, or the label is invalid. The message is a fixed reason, such as `the image has no definition label`. |
+| `setting_not_allowed` | `failed` | The package has no setting of that name, or does not admit the value. The message names the setting. |
+| `no_free_port` | `failed` | Every port in the definition's range is taken. |
 | `agent_restarted` | `failed` | The agent restarted while the server was `fetching`, or `starting` with no container yet, and cannot resume it. |
 
 An ended server stays in the list for the retention time.
@@ -262,7 +274,7 @@ While Docker does not remove it, because it still runs or Docker is down, the re
 The server directory therefore stays while a container may use it.
 
 To clear the state directory by hand, stop every live server first, then stop the agent, remove the directory and start the agent again.
-A record holds the request key of its server, and the console password until the server ends.
+A record holds the request key of its server, the definition text it started with, and the console password until the server ends.
 The agent deletes the password when the server ends.
 A server whose record is gone while its container runs shows up as `unmanaged`, and the agent can only stop it.
 
@@ -270,7 +282,7 @@ A server whose record is gone while its container runs shows up as `unmanaged`, 
 
 An `unmanaged` server is a running container that the agent cannot manage.
 It happens when the agent's record of the container is gone or unreadable, and when a container outlives its ended server.
-It also happens when a server's game definition is missing after an agent restart, for example after a typo in the file.
+It also happens when the agent cannot read a server's saved definition after an agent restart, for example after an upgrade that changed the contract.
 It may hold a running match, so the agent leaves it running.
 
 - It counts toward `max_servers`.
@@ -282,9 +294,9 @@ It may hold a running match, so the agent leaves it running.
 - That event carries `exit_code` when Docker gives one, and no `log_tail`.
 - Then the agent drops the server and leaves the container in place.
 
-A server whose game definition is missing keeps its own `server_id`, `label` and `game`.
+A server whose saved definition the agent cannot read keeps its own `server_id`, `label` and `game`.
 The agent leaves its record as it is.
-Put the definition back and restart the agent, and the server is managed again.
+An agent that reads the definition manages the server again after a restart.
 When such a server is stopped or its container exits, the agent does not drop it.
 It ends as the server it was spawned as: the event and the list carry its `address` and `port` again, and no `container_id`.
 The agent saves that end in the record, and the server stays in the list like any other ended server.
@@ -334,12 +346,15 @@ A failed reply has an `error` member instead, with a `code` and a `message`.
   "id": 1,
   "request_key": "match-7",
   "label": "Final",
-  "game": "openarena",
+  "game": "gspawn-openarena:1",
   "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"
 }
 ```
 
-`game` names a game definition installed on the agent.
+`game` names a package as `repository:tag`.
+A package is a Docker image below a trusted registry prefix of the agent.
+The image carries the definition of the game as a label.
+[Packages](packages.md) has the rules for the name and for the definition.
 `config` is the text of the server's config file.
 Host name, game type, map rotation and join password belong there.
 The agent's port and console password override anything `config` sets, at start.
@@ -353,44 +368,6 @@ The agent's password file runs after the config.
 A config that sets `rconpassword`, starts a map and then waits delays the agent's password.
 The start probe may then fail with `start_timeout`.
 Leave `rconpassword` out of the config.
-[Game definitions](game-definitions.md) has the details.
-
-`files` is optional.
-It names the files the server needs beyond its image, such as licensed game data, maps or a mod.
-
-```json
-"files": [
-  {
-    "path": "baseq3/pak0.pk3",
-    "url": "https://files.example/pak0.pk3?signature=...",
-    "sha256": "7ce8b3910620cd50a09e4f1100f426e8c6180f68895d589f80e6bd95af54bcae"
-  }
-]
-```
-
-`path` is relative to the content directory of the game definition.
-`url` is where the agent downloads the file, over HTTP or HTTPS.
-It carries its own authorisation, as a presigned or secret URL.
-The agent treats every `url` as a secret: it never logs it, never stores it and never sends it back.
-`sha256` is the SHA-256 of the file.
-A `spawn` without `files` works as it did in 0.2.
-
-The agent downloads each file once and keeps it in a cache by its checksum.
-A later `spawn` that names the same checksum uses the cached file and never opens its URL.
-Two servers that need the same file share one download.
-Each file is mounted read-only into the container.
-A download fails when the answer is not status 200, when no data arrives for 60 seconds, or when the file is larger than 4 GiB.
-The server then ends as `failed` with `fetch_failed`.
-A file with another SHA-256 ends it with `checksum_mismatch`.
-The message is `cannot fetch <path>: <why>`.
-The agent follows redirects.
-It checks an HTTPS server against the system root certificates only.
-The CA from `--ca-cert` is for the broker and does not apply to downloads.
-
-The game definition decides which paths a `spawn` may name.
-A path it does not admit, or a path named twice, is refused with `file_not_allowed`.
-A required file that is left out is refused with `missing_file`.
-[Game definitions](game-definitions.md) has the rules.
 
 `settings` is optional.
 It sets startup settings of the game, which a config file cannot set because the engine reads them from its command line.
@@ -400,21 +377,24 @@ It sets startup settings of the game, which a config file cannot set because the
 ```
 
 Each member is the name of a setting and its value as text.
-The game definition declares which settings exist and which values each takes.
+The definition of the package declares which settings exist and which values each takes.
 A setting that the `spawn` leaves out takes the default from the definition.
-A setting the game does not declare, or a value it does not admit, is refused with `setting_not_allowed`.
+A setting the package does not declare, or a value it does not admit, ends the server as `failed` with `setting_not_allowed`.
 The message names the setting.
 The agent does not store settings and does not return them in `list` or `status`.
 
 The reply comes at once, with the new server's ID.
-The server starts in `fetching`.
+The server starts in `fetching`, with an address and no port.
 Its progress arrives as `server_state` events.
 
 ```json
 {"type": "reply", "id": 1, "result": {"kind": "spawn", "server_id": "s-4k2m9x7q1b3z"}}
 ```
 
-The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `unknown_game`, `file_not_allowed`, `missing_file`, `server_limit`, `no_free_port`, `setting_not_allowed`.
+The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `server_limit`.
+It checks nothing else at the request.
+Everything that needs the image happens in `fetching`: finding or pulling the image, reading the definition, checking the settings and picking the port.
+A check that fails there ends the server as `failed`, with the reason in [States](#states).
 If the agent cannot save the new server's record, it answers `internal` and creates nothing.
 The broker may retry with the same key.
 
@@ -423,10 +403,9 @@ The broker may retry with the same key.
 `request_key` makes a retry after a lost reply safe.
 The broker chooses it.
 
-- A second `spawn` with the same key and the same `label`, `game`, `config`, files and settings creates nothing. Its reply names the server the key is bound to, whatever that server's state.
-- Two lists of files are the same when they name the same `path` and `sha256` in the same order. The `url` does not count, so a retry may carry fresh URLs.
+- A second `spawn` with the same key and the same `label`, `game`, `config` and settings creates nothing. Its reply names the server the key is bound to, whatever that server's state.
 - Two sets of settings are the same when they hold the same names with the same values. A setting sent with its default value differs from a setting left out.
-- The same key with a different `label`, `game`, `config`, list of files or set of settings is refused with `request_key_conflict`.
+- The same key with a different `label`, `game`, `config` or set of settings is refused with `request_key_conflict`.
 - The key stays bound after an agent restart, because the agent saves it with the server.
 - A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
 - A key is free once the agent has dropped its server after the retention time. A `spawn` with it then creates a new server.
@@ -441,8 +420,7 @@ The broker chooses it.
 ```
 
 The agent asks the game server to quit, waits up to 10 seconds, then kills the container.
-In `fetching` it drops the image pull and the downloads and ends the server.
-A download that another server waits for goes on.
+In `fetching` it drops the image pull and ends the server.
 In `starting` it kills the container.
 The reply comes when the server has ended.
 
@@ -461,7 +439,7 @@ A broker that waits for a `stop` reply must wait longer than these 40 seconds.
 `stop` on a server that has already ended succeeds and changes nothing.
 A retry after a lost reply is therefore safe.
 There are two exceptions, and both answer `unknown_server`.
-An `unmanaged` server is dropped once it has stopped, unless its game definition is missing.
+An `unmanaged` server is dropped once it has stopped, unless the agent cannot read its saved definition.
 Any other ended server is dropped after the retention time.
 Read `unknown_server` as success for a server that the broker has asked to stop.
 
@@ -538,15 +516,11 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | --- | --- |
 | `request_key` | 1 to 128 bytes of visible ASCII, so no space. |
 | `label` | At most 200 characters, no control character. May be empty. |
-| `game` | 1 to 64 characters from `a-z`, `0-9`, `-` and `_`. |
+| `game` | A package name: `repository:tag`, each part 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. |
 | `config` | At most 65536 bytes, no NUL. May be empty. |
-| `files` | At most 64 entries. May be left out. |
-| `path` of a file | 1 to 255 bytes, no control character. |
-| `url` of a file | Starts with `http://` or `https://`. At most 2048 bytes of visible ASCII. |
-| `sha256` of a file | 64 lowercase hexadecimal digits. |
 | `settings` | At most 32 members. May be left out. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
-| value of a setting | 1 to 64 bytes of visible ASCII. The game definition narrows this further. |
+| value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
 | `server_id` | 1 to 64 bytes of visible ASCII. |
 | `command` | 1 to 1024 bytes, no control character. |
 
@@ -558,13 +532,8 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `bad_request` | A member is missing, has the wrong type or breaks its limit. The message names the request and the rule, never the value. |
 | `internal` | The agent failed while handling a request that it understood. For example it could not save a new server's record, or the console failed in a way no other code names. |
 | `busy` | The agent handles 64 requests at once on this connection. Try again later. |
-| `unknown_game` | `spawn` names a game that is not installed on the agent. |
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
-| `no_free_port` | Every port in the game's range is taken. |
 | `request_key_conflict` | The `request_key` is bound to a server spawned with other parameters. |
-| `missing_file` | The game requires a file that the `spawn` does not name. The message names its `path`. |
-| `file_not_allowed` | The game does not admit a file's `path`, or the `spawn` names a `path` twice. The message names it. |
-| `setting_not_allowed` | The game has no setting of that name, or does not admit the value. The message names the setting. |
 | `unknown_server` | The agent has no server with this `server_id`. |
 | `not_ready` | The server is not `ready`. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
@@ -647,7 +616,7 @@ An ended server is listed again, and its retention time starts over.
 
 | Record before the restart | Docker has | The server is |
 | --- | --- | --- |
-| `fetching`, no stop requested | anything | `failed` with `agent_restarted`. The agent saves no URL, so it cannot resume the downloads. |
+| `fetching`, no stop requested | anything | `failed` with `agent_restarted`. The agent does not resume a `fetching` server. The broker spawns again. |
 | `starting`, no stop requested | no container, and the record names none | `failed` with `agent_restarted`. |
 | `starting`, no stop requested | no container, but the record names one | still `starting` until Docker answers a wait on that ID. Then `failed` with `exited_before_ready` when it is gone. |
 | `starting` | a container | still `starting`. The agent probes the console again with a fresh 60 seconds. |
@@ -660,12 +629,17 @@ An ended server is listed again, and its retention time starts over.
 | ended | a running container | The same state. The container is listed as `unmanaged`, and the ended server is kept until the container is removed. |
 | none | a running container | `unmanaged`. |
 
-A live server whose game definition is missing is not managed.
+A running server is handled by the definition text in its record.
+The agent does not read the image again and makes no call to Docker for it.
+A moved tag, a removed image or a Docker that does not answer about the image changes nothing for a running server.
+
+A live server whose record holds no definition the agent can read is not managed.
+Such a record comes from an agent upgrade that changed the contract.
 Docker may list its container as running, or not list the container its record names at all.
 Then the server is listed as `unmanaged` under its own `server_id`, and its record stays as it is.
 See [Unmanaged servers](#unmanaged-servers).
 Otherwise the table applies, with one change.
-Where the table says the server carries on, it ends instead with the message `the game is not installed`.
+Where the table says the server carries on, it ends instead with the message `the agent cannot read the server's definition`.
 It ends as `failed` with `start_failed` when it was `starting`, and as `crashed` when it was `ready` or `stopping`.
 
 ## Docker outages
@@ -692,13 +666,13 @@ It is not reported `stopped` before the container is gone.
 Ended servers stay as they are.
 No container without a live record is listed as `unmanaged` until the next agent restart.
 The exited container of an ended server is removed once Docker answers again.
-A live server whose game definition is missing is listed as `unmanaged` when its record names a container.
+A live server whose saved definition the agent cannot read is listed as `unmanaged` when its record names a container.
 
 ## Broker duties
 
-The agent trusts its broker with everything a game definition allows.
-That includes the URLs in `files`: the agent sends a GET to each one, so a broker can make an agent reach any HTTP or HTTPS address the box can reach.
-The agent keeps a download only when its SHA-256 matches, and reports nothing from the response but a status code.
+The agent trusts its broker with every package below its trusted prefixes.
+The broker can run any of them, with the settings their definitions declare, and nothing else.
+It cannot send an image name with a `/`, a command line or a mount.
 A broker must in turn protect the agents.
 
 - Issue enrollment tokens that work once, and let them expire.
@@ -749,6 +723,18 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.4
+
+- A game is a package. `spawn.game` names a package as `repository:tag`, and an agent no longer reads game definitions from a directory. [Packages](packages.md) describes the contract.
+- `hello.games` is gone. `hello.packages` replaces it and lists the package names on the box.
+- `spawn` loses the member `files`.
+- A `spawn` names a package at the request only by its form. The agent checks the rest in `fetching`.
+- A server in `fetching` has no `port`. It gets the port in `starting`.
+- New end reasons: `no_definition`, `setting_not_allowed` and `no_free_port`.
+- Removed end reasons: `fetch_failed` and `checksum_mismatch`.
+- Removed error codes: `unknown_game`, `missing_file`, `file_not_allowed`, `setting_not_allowed` and `no_free_port`. The last two are end reasons now.
+- A running server keeps the definition text it started with. After an agent restart the agent handles it by that text.
 
 ## Changes in 0.3
 

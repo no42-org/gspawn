@@ -1,0 +1,54 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+# Quake 3 Arena on ioquake3. The image holds the engine only. The game data is licensed,
+# so every spawn names it in `files`. docs/quake3.md has the steps.
+name = "quake3"
+version = "1"
+image = "ghcr.io/no42-org/gspawn-quake3:1"
+console = "quake3"
+ports = { first = 27960, last = 27999 }
+user = "10001:10001"
+data_dir = "/data"
+config_path = "baseq3/server.cfg"
+agent_config_mount = "/usr/lib/ioquake3/baseq3/gspawn.cfg"
+# The engine's base path. A broker may add .pk3 files to any game directory below it,
+# such as maps in baseq3 or the files of a mod.
+content_dir = "/usr/lib/ioquake3"
+required_files = [
+  { path = "baseq3/pak0.pk3", description = "Quake 3 Arena game data, from the retail disc" },
+  { path = "baseq3/pak1.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak2.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak3.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak4.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak5.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak6.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak7.pk3", description = "point release 1.32" },
+  { path = "baseq3/pak8.pk3", description = "point release 1.32" },
+]
+allowed_files = ["*/*.pk3"]
+ready_command = "echo gspawn-ready"
+quit_command = "quit"
+password_line = "set rconpassword \"{password}\""
+command = [
+  "/usr/lib/ioquake3/ioq3ded",
+  "+set", "fs_homepath", "/data",
+  "+set", "fs_game", "{fs_game}",
+  "+set", "dedicated", "{dedicated}",
+  "+set", "net_port", "{port}",
+  "+set", "net_port6", "{port}",
+  "+set", "vm_game", "2",
+  "+set", "logfile", "2",
+  "+exec", "server.cfg",
+  "+exec", "gspawn.cfg",
+]
+
+# The game directory of a mod, such as cpma or osp. Its .pk3 files come in `files`.
+[settings.fs_game]
+default = "baseq3"
+free = true
+
+# 1 is a LAN server. 2 also announces the server to the master servers.
+[settings.dedicated]
+default = "1"
+values = ["1", "2"]

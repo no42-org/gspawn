@@ -14,3 +14,7 @@ updates:
     directory: /images/openarena
     schedule:
       interval: weekly
+  - package-ecosystem: docker
+    directory: /images/quake3
+    schedule:
+      interval: weekly

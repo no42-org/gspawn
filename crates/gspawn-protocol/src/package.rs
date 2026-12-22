@@ -40,7 +40,7 @@ mod tests {
             "quake3:",
             ":1",
             "quake3:1:2",
-            "mcl2k/quake3:1",
+            "games/quake3:1",
             "Quake3:1",
             "quake3:latest ",
             "-quake3:1",

@@ -390,7 +390,7 @@ fn valid_config(dir: &Path) -> std::path::PathBuf {
 fn run_refuses_a_prefix_without_a_registry_host() {
     let dir = tempfile::tempdir().unwrap();
     let config = valid_config(dir.path());
-    for prefix in ["mcl2k", "Code.no42.org/mcl2k/"] {
+    for prefix in ["games", "Registry.example.org/games/"] {
         let out = gspawn()
             .args(["run", "--config"])
             .arg(&config)

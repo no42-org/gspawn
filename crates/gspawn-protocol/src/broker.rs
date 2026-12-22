@@ -532,7 +532,7 @@ mod tests {
             spawn_with(json!({"game": "g".repeat(65)})),
             spawn_with(json!({"game": "OpenArena"})),
             spawn_with(json!({"game": "open.arena"})),
-            spawn_with(json!({"game": "mcl2k/arena:1"})),
+            spawn_with(json!({"game": "games/arena:1"})),
             spawn_with(json!({"game": "openarena"})),
             spawn_with(json!({"game": format!("{}:1", "g".repeat(65))})),
             spawn_with(json!({"config": "c".repeat(65537)})),

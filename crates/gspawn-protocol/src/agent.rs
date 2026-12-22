@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ProtocolVersion, ServerStatus, ServerSummary};
+use crate::{GameStatus, ProtocolVersion, ServerSummary};
 
 /// A message the agent sends to the broker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -83,7 +83,7 @@ pub enum ReplyBody {
     /// What the server's console printed in answer to the command.
     Command { output: String },
     /// What the server reports about itself.
-    Status(ServerStatus),
+    Status(GameStatus),
 }
 
 /// Why the agent could not answer a request.
@@ -131,7 +131,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{PROTOCOL_VERSION, Player, ServerState, ServerStatus};
+    use crate::{GameStatus, PROTOCOL_VERSION, Player, ServerState};
 
     fn assert_wire(msg: AgentMessage, wire: Value) {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn status_reply_wire_format() {
-        let body = ReplyBody::Status(ServerStatus {
+        let body = ReplyBody::Status(GameStatus {
             name: Some("Final".into()),
             map: Some("oa_dm1".into()),
             max_players: Some(8),

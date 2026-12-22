@@ -241,6 +241,45 @@
         }
       ]
     },
+    "GameStatus": {
+      "description": "What a running game server reports about itself.",
+      "properties": {
+        "map": {
+          "description": "The map being played.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_players": {
+          "description": "The most players the server admits.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The server's host name as players see it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "players": {
+          "description": "The players on the server now. Empty when nobody plays.",
+          "items": {
+            "$ref": "#/$defs/Player"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "players"
+      ],
+      "type": "object"
+    },
     "Hello": {
       "description": "What an agent tells the broker about itself when a connection opens.",
       "properties": {
@@ -468,7 +507,7 @@
           "type": "object"
         },
         {
-          "$ref": "#/$defs/ServerStatus",
+          "$ref": "#/$defs/GameStatus",
           "description": "What the server reports about itself.",
           "properties": {
             "kind": {
@@ -631,45 +670,6 @@
           "type": "string"
         }
       ]
-    },
-    "ServerStatus": {
-      "description": "What a running game server reports about itself.",
-      "properties": {
-        "map": {
-          "description": "The map being played.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "max_players": {
-          "description": "The most players the server admits.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "name": {
-          "description": "The server's host name as players see it.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "players": {
-          "description": "The players on the server now. Empty when nobody plays.",
-          "items": {
-            "$ref": "#/$defs/Player"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "players"
-      ],
-      "type": "object"
     },
     "ServerSummary": {
       "description": "One game server as the agent reports it to the broker.\nThe members after `state` are its state detail. Each is left out when it does not apply.",

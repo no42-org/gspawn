@@ -18,7 +18,7 @@ use crate::printable::printable;
 use crate::store::{Record, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
-    EndReason, ErrorCode, Event, ProtocolError, ServerState, ServerStatus, ServerSummary, Spawn,
+    EndReason, ErrorCode, Event, GameStatus, ProtocolError, ServerState, ServerSummary, Spawn,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -364,7 +364,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     }
 
     /// Reads the status of a ready server.
-    pub async fn status(&self, server_id: &str) -> Result<ServerStatus, ProtocolError> {
+    pub async fn status(&self, server_id: &str) -> Result<GameStatus, ProtocolError> {
         let console = self.shared.ready_console(server_id)?;
         console.status().await.map_err(console_error)
     }

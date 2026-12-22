@@ -918,7 +918,7 @@ async fn a_rejected_password_is_console_locked() {
 async fn status_returns_name_map_and_players() {
     let mut rig = Rig::new().await;
     let server_id = rig.ready("k1").await;
-    let status = ServerStatus {
+    let status = GameStatus {
         name: Some("Final".into()),
         map: Some("oa_dm1".into()),
         max_players: Some(12),

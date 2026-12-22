@@ -23,5 +23,5 @@ pub use close::CloseReason;
 pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};
 pub use package::is_package_name;
 pub use schema::schema;
-pub use server::{EndReason, Player, ServerState, ServerStatus, ServerSummary};
+pub use server::{EndReason, GameStatus, Player, ServerState, ServerSummary};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

@@ -106,7 +106,7 @@ pub enum EndReason {
 
 /// What a running game server reports about itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ServerStatus {
+pub struct GameStatus {
     /// The server's host name as players see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

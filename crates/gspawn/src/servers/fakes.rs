@@ -10,7 +10,7 @@ use crate::console::{Console, Consoles};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, Image, LABEL_AGENT, LABEL_SERVER, Labelled,
 };
-use gspawn_protocol::ServerStatus;
+use gspawn_protocol::GameStatus;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -497,7 +497,7 @@ struct ConsolesState {
     failures_left: usize,
     panics_next: bool,
     scripted: HashMap<String, VecDeque<Result<String, gcon::Error>>>,
-    status: Result<ServerStatus, gcon::Error>,
+    status: Result<GameStatus, gcon::Error>,
 }
 
 /// Game consoles in memory. All consoles share one script.
@@ -544,7 +544,7 @@ impl FakeConsoles {
             .push_back(result);
     }
 
-    pub fn set_status(&self, status: Result<ServerStatus, gcon::Error>) {
+    pub fn set_status(&self, status: Result<GameStatus, gcon::Error>) {
         self.lock().status = status;
     }
 
@@ -585,7 +585,7 @@ impl Console for FakeConsoles {
             .unwrap_or(Ok(String::new()))
     }
 
-    async fn status(&self) -> Result<ServerStatus, gcon::Error> {
+    async fn status(&self) -> Result<GameStatus, gcon::Error> {
         self.lock().status.clone()
     }
 }

@@ -15,8 +15,9 @@ use std::time::Duration;
 use bollard::Docker;
 use bollard::models::ContainerInspectResponse;
 use bollard::query_parameters::{
-    InspectContainerOptions, KillContainerOptions, ListContainersOptionsBuilder,
-    RemoveContainerOptionsBuilder,
+    InspectContainerOptions, InspectImageOptions, KillContainerOptions,
+    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
+    TagImageOptionsBuilder,
 };
 use gspawn::containers::LABEL_AGENT;
 use gspawn_devbroker::DevBroker;
@@ -463,5 +464,80 @@ async fn a_spawn_sets_a_startup_setting() {
     assert_eq!(
         failed.reason,
         Some(gspawn_protocol::EndReason::SettingNotAllowed)
+    );
+}
+
+const IMAGE: &str = "ghcr.io/no42-org/gspawn-openarena:1";
+
+/// Puts the image tag back on drop, also when the test fails.
+/// A drop cannot await, and may run inside a runtime, so this gets a thread of its own.
+struct TagRestorer {
+    image_id: String,
+}
+
+impl Drop for TagRestorer {
+    fn drop(&mut self) {
+        let image_id = self.image_id.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (repo, tag) = IMAGE.rsplit_once(':').unwrap();
+                    let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
+                    let _ = docker().tag_image(&image_id, Some(options)).await;
+                });
+        })
+        .join();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_found_again_without_its_image_tag() {
+    let broker = start_broker().await;
+    let mut agent = agent(&broker, "info", &[]).await;
+    let server_id = spawn_ready(&broker, &agent, "k-untagged").await;
+    agent.terminate().await;
+
+    // -f, because Docker refuses to untag an image a running container uses.
+    // --no-prune keeps the image itself. Only the tag goes.
+    let image_id = docker()
+        .inspect_image(IMAGE, None::<InspectImageOptions>)
+        .await
+        .unwrap()
+        .id
+        .expect("the image has an ID");
+    let _restore = TagRestorer { image_id };
+    let untag = RemoveImageOptionsBuilder::new()
+        .force(true)
+        .noprune(true)
+        .build();
+    docker()
+        .remove_image(IMAGE, Some(untag), None)
+        .await
+        .unwrap();
+
+    let mut events = broker.events();
+    agent.restart(&broker).await;
+    let hello = next_hello(&mut events, EVENT_WITHIN).await;
+    let listed = hello.servers.iter().find(|s| s.server_id == server_id);
+    assert_eq!(
+        listed.map(|s| &s.state),
+        Some(&ServerState::Ready),
+        "{hello:?}"
+    );
+    let call = Call::Command {
+        server_id: server_id.clone(),
+        command: "echo untagged".into(),
+    };
+    let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
+        panic!("expected a command reply");
+    };
+    assert!(output.contains("untagged"), "{output}");
+    let stop = Call::Stop { server_id };
+    assert_eq!(
+        result(request(&broker, &agent, stop).await),
+        ReplyBody::Stop
     );
 }

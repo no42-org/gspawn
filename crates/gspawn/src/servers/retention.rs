@@ -5,7 +5,7 @@
 
 //! How long an ended server stays, and the sweep that drops it.
 
-use super::{Entry, Shared, Table, container_of};
+use super::{Entry, Shared, Table, container_ref};
 use crate::console::Consoles;
 use crate::containers::Containers;
 use std::io;
@@ -67,7 +67,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                     && (entry.retention.as_ref()).is_some_and(|r| !r.container_removed)
             })
             .map(|(name, entry)| {
-                let container = container_of(&entry.record);
+                let container = container_ref(&entry.record);
                 (name.clone(), container, entry.stop.clone())
             })
             .collect();

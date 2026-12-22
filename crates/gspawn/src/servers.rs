@@ -475,7 +475,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 if let Some(mark) = &entry.dropping {
                     return Ok(Placed::Wait(mark.clone()));
                 }
-                let (stop, container) = (entry.stop.clone(), container_of(&entry.record));
+                let (stop, container) = (entry.stop.clone(), container_ref(&entry.record));
                 let (done, mark) = watch::channel(());
                 if let Some(entry) = table.get_mut(&spawn.name) {
                     entry.dropping = Some(mark);
@@ -631,7 +631,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             return;
         }
         tracing::error!(server = %name, "the server's task failed, so the server is ended");
-        let container = container_of(&record);
+        let container = container_ref(&record);
         let mut exit = pin!(exit_code(&self.containers, &container, name));
         kill(&self.containers, &container, name, &mut exit).await;
         let message = "the agent failed while it ran the server";
@@ -1293,7 +1293,7 @@ fn container_name(name: &str) -> String {
 /// What Docker knows the server's container as: the ID the record names, else the name.
 /// Docker may have started a container that the record does not name yet, and it answers
 /// to the name as it does to the ID.
-fn container_of(record: &Record) -> String {
+fn container_ref(record: &Record) -> String {
     let named = record.container_id.clone();
     named.unwrap_or_else(|| container_name(&record.server.spec.name))
 }

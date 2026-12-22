@@ -774,6 +774,7 @@ async fn a_set_argument_with_a_missing_value_shows_the_help() {
         "--set dedicated",
         "--set",
         "match-7 extra --set dedicated 2",
+        "--set dedicated 1 --set dedicated 2",
     ] {
         let out = command(
             &broker,

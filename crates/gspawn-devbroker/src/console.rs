@@ -16,7 +16,8 @@ const HELP: &str = "commands:
   list <agent_id>    ask an agent for its servers
   spawn <agent_id> <game> <config-file> [label] [--file <path> <sha256> <url>]... [--set <name> <value>]...
                      start a server with the text of the config file,
-                     and with each file fetched from its URL
+                     with each file fetched from its URL,
+                     and with each startup setting of the game
   stop <agent_id> <server_id>
   cmd <agent_id> <server_id> <command...>
                      run a console command on a ready server
@@ -208,7 +209,10 @@ fn spawn_options(mut args: &[&str]) -> Option<(Vec<SpawnFile>, BTreeMap<String, 
                 rest
             }
             ["--set", name, value, rest @ ..] => {
-                settings.insert((*name).into(), (*value).into());
+                // A name set twice is a typing mistake, not a choice of the last one.
+                if settings.insert((*name).into(), (*value).into()).is_some() {
+                    return None;
+                }
                 rest
             }
             _ => return None,

@@ -24,7 +24,7 @@ Its `user` must have a uid other than 0.
 A prefix must start with a registry host.
 Its first component holds a `.` or a `:`, or is `localhost`.
 This keeps Docker from falling back to Docker Hub.
-`gspawn run` exits with status 2 on any other prefix, on a prefix that ends in `/`, and on one with whitespace or an uppercase letter.
+`gspawn run` exits with status 2 on any other prefix, on a prefix that ends in `/` or holds `//`, and on one with whitespace or an uppercase letter.
 
 The image of a package is `<prefix>/<package>`.
 The agent looks for the image on the box under each prefix, in the order given.

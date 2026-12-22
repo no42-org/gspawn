@@ -118,6 +118,7 @@ The broker sends no requests before it has sent the welcome.
 `packages` lists the packages on the box that a `spawn` can run without a pull.
 Each is a name as `spawn.game` takes it, `repository:tag`, sorted and without repeats.
 A package is listed when its image is on the box below a trusted prefix and carries a valid definition label.
+When several trusted prefixes hold the name on the box, the image below the first of them decides, as it does for a `spawn`.
 The broker can prefer a box that needs no pull.
 The agent asks Docker for the list at each connect and waits 5 seconds for the answer.
 The list is empty when Docker does not answer in time, and the agent logs a warning.
@@ -678,6 +679,7 @@ A broker must in turn protect the agents.
 - Issue enrollment tokens that work once, and let them expire.
 - Store the credentials you issue hashed, never in plain text.
 - Put a timeout on the first frame, and close a connection that sends no valid `hello` soon after the upgrade.
+  Make that timeout longer than 5 seconds: the agent asks Docker for `packages` before it sends the `hello`.
 - Wait for a `stop` reply as long as [stop](#stop) says.
 - Treat `log_tail`, `output` and `message` as untrusted text.
 - Escape them before you show them or log them, and cap their length.

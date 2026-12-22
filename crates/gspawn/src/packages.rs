@@ -412,10 +412,10 @@ pub async fn resolve(
         return Err(ResolveError::NotFound("no trusted registry is set".into()));
     }
     let lookup_failed = |e: ContainerError| ResolveError::NotFound(e.to_string());
-    for name in &names {
-        if let Some(image) = containers.image(name).await.map_err(lookup_failed)? {
-            return with_definition(name, image);
-        }
+    if let Some((name, image)) =
+        (on_the_box(containers, registries, package).await).map_err(lookup_failed)?
+    {
+        return with_definition(&name, image);
     }
     let mut last_pull_error = None;
     for name in &names {
@@ -431,6 +431,44 @@ pub async fn resolve(
     Err(ResolveError::NotFound(last_pull_error.unwrap_or_else(
         || format!("no trusted registry has the package {}", printable(package)),
     )))
+}
+
+/// The packages on the box that `resolve` gives without a pull, sorted and without repeats.
+pub async fn runnable(
+    containers: &impl Containers,
+    registries: &Registries,
+) -> Result<Vec<String>, ContainerError> {
+    let labelled = containers.packaged().await?;
+    let mut names: Vec<&str> = (labelled.iter())
+        .filter_map(|(image, _)| registries.package_of(image))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut runnable = Vec::new();
+    for package in names {
+        // A labelled image does not decide when an earlier prefix has the name too.
+        if let Some((name, image)) = on_the_box(containers, registries, package).await?
+            && with_definition(&name, image).is_ok()
+        {
+            runnable.push(package.to_owned());
+        }
+    }
+    Ok(runnable)
+}
+
+/// The image of `package` on the box and its name: the one under the earliest prefix that
+/// has it.
+async fn on_the_box(
+    containers: &impl Containers,
+    registries: &Registries,
+    package: &str,
+) -> Result<Option<(String, Image)>, ContainerError> {
+    for name in registries.images(package) {
+        if let Some(image) = containers.image(&name).await? {
+            return Ok(Some((name, image)));
+        }
+    }
+    Ok(None)
 }
 
 /// The package that `image`, found under `name`, makes.
@@ -520,9 +558,15 @@ command = ["/bin/arena", "--port", "{port}"]
 
     #[test]
     fn a_definition_past_the_size_limit_is_refused_and_not_repeated() {
-        let huge = format!("{OPENARENA}\n# {}", "x".repeat(MAX_DEFINITION_BYTES));
+        let filled = |bytes: usize| {
+            let comment = format!("{OPENARENA}\n# ");
+            format!("{comment}{}", "x".repeat(bytes - comment.len()))
+        };
+        assert!(Definition::parse(&filled(MAX_DEFINITION_BYTES)).is_ok());
         assert_eq!(
-            Definition::parse(&huge).err().unwrap(),
+            Definition::parse(&filled(MAX_DEFINITION_BYTES + 1))
+                .err()
+                .unwrap(),
             "is larger than 65536 bytes"
         );
     }
@@ -530,7 +574,7 @@ command = ["/bin/arena", "--port", "{port}"]
     #[test]
     fn a_prefix_needs_a_registry_host() {
         for good in [
-            "code.no42.org/mcl2k",
+            "registry.example.org/games",
             "ghcr.io/no42-org",
             "localhost/games",
             "registry:5000",
@@ -539,12 +583,14 @@ command = ["/bin/arena", "--port", "{port}"]
             assert!(Registries::new(vec![good.into()]).is_ok(), "{good}");
         }
         for bad in [
-            "mcl2k",
-            "mcl2k/games",
+            "games",
+            "games/arena",
+            "games/a.b",
+            "games/localhost",
             "",
-            "code.no42.org/mcl2k/",
-            "Code.no42.org/mcl2k",
-            "code.no42.org/ mcl2k",
+            "registry.example.org/games/",
+            "Registry.example.org/games",
+            "code.no42.org/ games",
             "ghcr.io//x",
             "Ghcr.io/\u{1b}[2J",
         ] {
@@ -568,27 +614,27 @@ command = ["/bin/arena", "--port", "{port}"]
     fn images_follow_the_order_of_the_prefixes() {
         let registries = Registries::new(vec![
             "ghcr.io/no42-org".into(),
-            "code.no42.org/mcl2k".into(),
+            "registry.example.org/games".into(),
         ])
         .unwrap();
         assert_eq!(
             registries.images("quake3-ioq3:1"),
             [
                 "ghcr.io/no42-org/quake3-ioq3:1",
-                "code.no42.org/mcl2k/quake3-ioq3:1"
+                "registry.example.org/games/quake3-ioq3:1"
             ]
         );
         assert_eq!(
-            registries.package_of("code.no42.org/mcl2k/quake3-ioq3:1"),
+            registries.package_of("registry.example.org/games/quake3-ioq3:1"),
             Some("quake3-ioq3:1")
         );
         assert_eq!(
-            registries.package_of("code.no42.org/mcl2k/sub/quake3-ioq3:1"),
+            registries.package_of("registry.example.org/games/sub/quake3-ioq3:1"),
             None
         );
-        assert_eq!(registries.package_of("docker.io/mcl2k/quake3-ioq3:1"), None);
+        assert_eq!(registries.package_of("docker.io/games/quake3-ioq3:1"), None);
         assert_eq!(
-            registries.package_of("code.no42.org/mcl2k/quake3-ioq3"),
+            registries.package_of("registry.example.org/games/quake3-ioq3"),
             None
         );
     }
@@ -596,8 +642,8 @@ command = ["/bin/arena", "--port", "{port}"]
     #[test]
     fn a_docker_hub_package_is_known_by_the_name_docker_lists() {
         for (prefix, listed) in [
-            ("docker.io/mcl2k", "mcl2k/arena:1"),
-            ("index.docker.io/mcl2k", "mcl2k/arena:1"),
+            ("docker.io/games", "games/arena:1"),
+            ("index.docker.io/games", "games/arena:1"),
             ("docker.io/library", "arena:1"),
             ("docker.io", "arena:1"),
         ] {
@@ -606,10 +652,10 @@ command = ["/bin/arena", "--port", "{port}"]
             assert_eq!(registries.package_of("other/arena:1"), None, "{prefix}");
         }
         // A host that only starts like Docker Hub keeps its name on the box.
-        let other = Registries::new(vec!["docker.io.example/mcl2k".into()]).unwrap();
-        assert_eq!(other.package_of("mcl2k/arena:1"), None);
+        let other = Registries::new(vec!["docker.io.example/games".into()]).unwrap();
+        assert_eq!(other.package_of("games/arena:1"), None);
         assert_eq!(
-            other.package_of("docker.io.example/mcl2k/arena:1"),
+            other.package_of("docker.io.example/games/arena:1"),
             Some("arena:1")
         );
         assert_eq!(two().package_of("arena:1"), None);
@@ -900,6 +946,20 @@ free = true
 
     fn two() -> Registries {
         Registries::new(vec!["a.example/x".into(), "b.example/y".into()]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_package_is_runnable_when_resolve_gives_it_without_a_pull() {
+        let c = FakeContainers::new();
+        c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
+        c.add_image("a.example/x/arena:1", "sha256:a1", Some(DEF));
+        c.add_image("b.example/y/zone:2", "sha256:b2", Some(DEF));
+        c.add_image("b.example/y/broken:1", "sha256:b3", Some("nope"));
+        c.add_image("other.example/arena:9", "sha256:o1", Some(DEF));
+        // The earlier prefix decides, and its image has no valid definition.
+        c.add_image("b.example/y/shadowed:1", "sha256:b4", Some(DEF));
+        c.add_image("a.example/x/shadowed:1", "sha256:a4", None);
+        assert_eq!(runnable(&c, &two()).await.unwrap(), ["arena:1", "zone:2"]);
     }
 
     #[tokio::test]

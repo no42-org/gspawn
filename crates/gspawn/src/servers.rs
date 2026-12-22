@@ -376,31 +376,23 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         (servers, self.shared.events.subscribe())
     }
 
-    /// The name of each package on the box below a trusted prefix whose definition is valid,
-    /// as a spawn names it, sorted and without repeats. Asks Docker each time.
+    /// The name of each package a spawn can run without a pull, as a spawn names it, sorted
+    /// and without repeats. Asks Docker each time.
     /// Empty when Docker fails or takes longer than `PACKAGES_TIMEOUT`, which is logged.
     pub async fn packages(&self) -> Vec<String> {
         let shared = &self.shared;
-        let listed = tokio::time::timeout(PACKAGES_TIMEOUT, shared.containers.packaged()).await;
-        let images = match listed {
-            Ok(Ok(images)) => images,
+        let runnable = packages::runnable(&shared.containers, &shared.registries);
+        match tokio::time::timeout(PACKAGES_TIMEOUT, runnable).await {
+            Ok(Ok(names)) => names,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "cannot list the packages on the box");
-                return Vec::new();
+                Vec::new()
             }
             Err(_) => {
                 tracing::warn!("Docker did not list the packages on the box in time");
-                return Vec::new();
+                Vec::new()
             }
-        };
-        let mut names: Vec<String> = (images.iter())
-            .filter(|(_, definition)| Definition::parse(definition).is_ok())
-            .filter_map(|(image, _)| shared.registries.package_of(image))
-            .map(str::to_owned)
-            .collect();
-        names.sort();
-        names.dedup();
-        names
+        }
     }
 }
 

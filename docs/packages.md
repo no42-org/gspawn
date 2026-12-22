@@ -64,9 +64,10 @@ docker build -t ghcr.io/no42-org/gspawn-openarena:1 \
 `make images` runs this command.
 A label larger than 65536 bytes is invalid.
 
-The agent reads the label once, when it starts a server, after the image is on the box.
+For a server, the agent reads the label once, when it starts the server, after the image is on the box.
 It stores the full image name, the image ID and the definition text in the server's record.
 The container starts from the image ID, not from the tag, so the definition and the image cannot drift apart.
+The agent also reads the labels of the images on the box at each connect to a broker, to list the packages in its `hello`.
 
 ## Keys
 

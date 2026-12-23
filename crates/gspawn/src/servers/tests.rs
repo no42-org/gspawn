@@ -19,7 +19,6 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing_subscriber::EnvFilter;
 
 const KEEP: Duration = Duration::from_secs(4 * 60 * 60);
 /// Long enough after an end for the sweep to have dropped the server.
@@ -1478,22 +1477,9 @@ async fn a_failed_save_fails_the_server() {
     settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
 }
 
-/// Everything the unit tests log, kept in memory.
-/// The logs of every test in this binary from the first call on.
-/// A global subscriber, because tracing caches per call site whether anyone listens,
-/// and a subscriber for one thread races with the tests on other threads.
-fn global_logs() -> &'static Logs {
-    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
-    LOGS.get_or_init(|| {
-        let logs = Logs::default();
-        tracing::subscriber::set_global_default(logs.subscriber(EnvFilter::new("info"))).unwrap();
-        logs
-    })
-}
-
 #[tokio::test(start_paused = true)]
 async fn the_log_says_why_a_server_failed() {
-    let logs = global_logs();
+    let logs = Logs::global();
     let mut rig = Rig::new().await;
     rig.containers
         .fail_start(Some("the disk under the log test is full"));
@@ -1928,7 +1914,7 @@ async fn a_dropped_link_keeps_the_logins() {
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_pull_names_no_password() {
-    let logs = global_logs();
+    let logs = Logs::global();
     let mut rig = Rig::new().await;
     rig.servers
         .welcomed(vec![registry_login("marker-password")]);
@@ -3911,7 +3897,7 @@ async fn a_server_found_ended_at_restart_loses_its_config_file() {
 
 #[tokio::test(start_paused = true)]
 async fn an_end_without_a_readable_definition_keeps_going() {
-    let logs = global_logs();
+    let logs = Logs::global();
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     rig.save(&unreadable(stored(
@@ -4187,7 +4173,7 @@ async fn upload_checks_in_the_documented_order() {
 
 #[tokio::test]
 async fn a_failed_upload_reports_its_error_and_nothing_else() {
-    let logs = global_logs();
+    let logs = Logs::global();
     let mut rig = Rig::new().await;
     ended_with_games_log(&mut rig).await;
     let (url, _) = answering_store(403).await;

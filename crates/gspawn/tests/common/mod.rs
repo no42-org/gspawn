@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use std::io::Read;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
@@ -36,13 +37,34 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(30);
 
 /// A dev broker on a free port of 127.0.0.1, with token `t0ken`.
 /// A request waits up to 60 seconds, longer than the slowest stop.
-pub async fn start_broker() -> DevBroker {
-    DevBroker::start(DevBrokerOptions {
+/// It writes uploads into a temporary directory that lives as long as it does.
+pub async fn start_broker() -> TestBroker {
+    let uploads = tempfile::tempdir().unwrap();
+    let broker = DevBroker::start(DevBrokerOptions {
         request_timeout: Duration::from_secs(60),
+        uploads: Some(uploads.path().to_owned()),
         ..Default::default()
     })
     .await
-    .unwrap()
+    .unwrap();
+    TestBroker {
+        broker,
+        _uploads: uploads,
+    }
+}
+
+/// A dev broker and the directory of its uploads. Derefs to the broker.
+pub struct TestBroker {
+    broker: DevBroker,
+    _uploads: TempDir,
+}
+
+impl Deref for TestBroker {
+    type Target = DevBroker;
+
+    fn deref(&self) -> &DevBroker {
+        &self.broker
+    }
 }
 
 /// The environment of an agent process that must not reach a Docker daemon,

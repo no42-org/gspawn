@@ -196,3 +196,113 @@ fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
         "agent-1: srv-1 is failed\n  reason: start_timeout\n  message: late\n  exit_code: 1\n  log: one\n  log: \\u{1b}[2Jtwo\\nthree"
     );
 }
+
+#[tokio::test]
+async fn the_help_lists_logs_purge_and_the_lifetime() {
+    let out = command(&start().await, "help").await;
+    for usage in [
+        "logs <agent_id> <name> [lines]",
+        "purge <agent_id> <name>",
+        "--lifetime <secs>",
+    ] {
+        assert!(out.contains(usage), "{usage}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn logs_asks_for_the_lines_it_names() {
+    let broker = start().await;
+    let (mut socket, _) = connect_agent(&broker).await;
+    let logs = json!({"kind": "logs", "lines": ["one", "\u{1b}[2Jtwo"]});
+    let (out, call) = answered(&broker, &mut socket, "logs agent-1 s", logs.clone()).await;
+    assert_eq!(
+        call,
+        Call::Logs {
+            name: "s".into(),
+            lines: None
+        }
+    );
+    // One line per log line, each made safe to print.
+    assert_eq!(out, "one\n\\u{1b}[2Jtwo");
+    let none = json!({"kind": "logs", "lines": []});
+    let (out, call) = answered(&broker, &mut socket, "logs agent-1 s 200", none).await;
+    assert_eq!(out, "no log lines");
+    assert_eq!(
+        call,
+        Call::Logs {
+            name: "s".into(),
+            lines: Some(200)
+        }
+    );
+}
+
+#[tokio::test]
+async fn logs_with_a_count_that_is_not_a_number_prints_the_usage() {
+    let broker = start().await;
+    for line in [
+        "logs agent-1 s x",
+        "logs agent-1 s -1",
+        "logs agent-1 s 1 2",
+        "logs agent-1",
+    ] {
+        let out = command(&broker, line).await;
+        assert!(
+            out.contains("logs <agent_id> <name> [lines]"),
+            "{line}: {out}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn purge_asks_for_the_server() {
+    let broker = start().await;
+    let (mut socket, _) = connect_agent(&broker).await;
+    let (out, call) = answered(
+        &broker,
+        &mut socket,
+        "purge agent-1 s",
+        json!({"kind": "purge"}),
+    )
+    .await;
+    assert_eq!(call, Call::Purge { name: "s".into() });
+    let shown: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(shown, json!({"kind": "purge"}));
+}
+
+#[tokio::test]
+async fn spawn_takes_a_lifetime_alone_and_next_to_settings() {
+    let broker = start().await;
+    let (mut socket, _) = connect_agent(&broker).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("oa.cfg");
+    std::fs::write(&config, "map oa_dm1\n").unwrap();
+    let config = config.display();
+    let reply = json!({"kind": "stop"});
+    for (options, settings) in [
+        ("--lifetime 600", vec![]),
+        ("--set dedicated 2 --lifetime 600", vec![("dedicated", "2")]),
+        ("--lifetime 600 --set dedicated 2", vec![("dedicated", "2")]),
+    ] {
+        let line = format!("spawn agent-1 s gspawn-openarena:1 {config} {options}");
+        let (_, call) = answered(&broker, &mut socket, &line, reply.clone()).await;
+        let Call::Spawn { spec } = call else {
+            panic!("{options}: expected a spawn, got {call:?}");
+        };
+        assert_eq!(spec.max_lifetime_secs, Some(600), "{options}");
+        let settings = settings
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        assert_eq!(spec.settings, settings, "{options}");
+    }
+}
+
+#[tokio::test]
+async fn spawn_with_a_bad_lifetime_prints_the_usage() {
+    let broker = start().await;
+    for options in ["--lifetime", "--lifetime x", "--lifetime 60 --lifetime 70"] {
+        let line = format!("spawn agent-1 s gspawn-openarena:1 /nonexistent {options}");
+        let out = command(&broker, &line).await;
+        assert!(out.contains("--lifetime <secs>"), "{options}: {out}");
+    }
+}

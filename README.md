@@ -198,7 +198,18 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    }
    ```
 
-8. Check that no container is left.
+8. Read the log of the stopped server, then purge it.
+
+   ```text
+   logs agent-1 demo 20
+   purge agent-1 demo
+   ```
+
+   `logs` prints the last 20 lines the server wrote, one per line.
+   The agent saved them when the server ended.
+   `purge` answers `{"kind": "purge"}`, and the server is no longer in `list`.
+
+9. Check that no container is left.
 
    ```sh
    docker ps -a --filter label=org.no42.gspawn.agent --format '{{.ID}}'
@@ -219,8 +230,10 @@ After you stop the agent and start it again, it finds the running servers again 
 | --- | --- |
 | `agents` | List the connected agents. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
-| `spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]...` | Start a server named `<name>`. `package` is a package name, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. |
+| `spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]... [--lifetime <secs>]` | Start a server named `<name>`. `package` is a package name, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. The agent stops the server after `--lifetime` seconds, 60 to 604800, or after 12 hours. |
 | `stop <agent_id> <name>` | Stop a server. |
+| `purge <agent_id> <name>` | Delete an ended server with its container and its files. |
+| `logs <agent_id> <name> [lines]` | Print the newest log lines of a server, 1 to 1000, 50 if left out. |
 | `cmd <agent_id> <name> <command...>` | Run a console command on a ready server. |
 | `status <agent_id> <name>` | Ask a ready server what it reports about itself. |
 | `help` | Show the commands. |

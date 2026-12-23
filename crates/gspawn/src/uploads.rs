@@ -240,6 +240,7 @@ fn lock(progress: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_logs::Logs;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::net::SocketAddr;
@@ -546,31 +547,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Everything logged on this thread while the guard lives, as the agent filters it at its
-    /// most verbose.
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn no_failure_text_and_no_log_line_holds_the_url() {
         let logs = Logs::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_env_filter(without_client_detail(EnvFilter::new("trace")))
-            .with_ansi(false)
-            .finish();
+        let subscriber = logs.subscriber(without_client_detail(EnvFilter::new("trace")));
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::trace!("the capture listens");
         for failure in [
@@ -586,7 +566,7 @@ pub(crate) mod tests {
                 assert!(!text.contains(marker), "{failure:?}: {text}");
             }
         }
-        let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        let logged = logs.text();
         // The capture works: the upload code itself logs nothing, the HTTP client may.
         assert!(logged.contains("the capture listens"), "{logged}");
         for marker in MARKERS {

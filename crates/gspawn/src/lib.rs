@@ -22,3 +22,6 @@ pub mod store;
 pub mod tls;
 pub mod up;
 pub mod uploads;
+
+#[cfg(test)]
+mod test_logs;

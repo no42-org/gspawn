@@ -5,7 +5,7 @@
 
 //! The registry logins the broker sent, kept for the pulls of images.
 
-use crate::packages::is_registry_host;
+use crate::packages::{host_of, is_registry_host};
 use crate::printable::printable;
 use gspawn_protocol::RegistryLogin;
 use std::sync::Arc;
@@ -71,13 +71,12 @@ impl Logins {
     /// `None` means the pull is anonymous.
     /// Waits until the first `welcomed` of this process.
     pub async fn for_image(&self, image: &str) -> Option<RegistryLogin> {
-        let host = image.split('/').next().unwrap_or_default();
+        let host = host_of(image);
         let mut current = self.current.subscribe();
         let ready = current.wait_for(Option::is_some).await.ok()?;
         let list = ready.as_ref()?;
-        list.iter()
-            .find(|l| l.registry.eq_ignore_ascii_case(host))
-            .cloned()
+        // Both are lowercase: the list by `welcomed`, the image by the rule of trusted prefixes.
+        list.iter().find(|l| l.registry == host).cloned()
     }
 }
 

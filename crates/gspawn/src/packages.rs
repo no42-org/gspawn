@@ -329,9 +329,9 @@ pub fn is_registry_host(host: &str) -> bool {
         && (host.contains(['.', ':']) || host == "localhost")
 }
 
-/// The first `/`-separated component of `prefix`.
-fn host_of(prefix: &str) -> &str {
-    prefix.split('/').next().unwrap_or_default()
+/// The first `/`-separated component of `name`: the registry host of a prefix or an image name.
+pub fn host_of(name: &str) -> &str {
+    name.split('/').next().unwrap_or_default()
 }
 
 /// The registry prefixes an agent trusts, in the order it tries them.

@@ -5,6 +5,7 @@
 
 //! What the agent keeps about its servers in the state directory.
 
+use crate::beneath::{self, Beneath};
 use crate::printable::printable;
 use gspawn_protocol::{EndReason, Server, is_server_ref};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 /// What the agent remembers about one server across a restart.
@@ -199,39 +200,11 @@ impl Store {
     /// parser reads `config_path`: a `.` component is skipped, and an absolute path or one
     /// with `..` is `InvalidInput`.
     pub fn remove_config(&self, name: &str, relative: &Path) -> io::Result<()> {
-        let leaves = |part: &Component<'_>| {
-            matches!(
-                part,
-                Component::RootDir | Component::Prefix(_) | Component::ParentDir
-            )
-        };
-        if relative.components().any(|part| leaves(&part)) {
-            let message = "the config path is absolute or leaves the server directory";
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        beneath::check_relative(relative)?;
+        match Beneath::open(&self.server_dir(name))? {
+            Some(dir) => dir.remove_file(relative),
+            None => Ok(()),
         }
-        let relative: PathBuf = (relative.components())
-            .filter(|part| *part != Component::CurDir)
-            .collect();
-        // The game wrote this directory, and the agent may delete as root. Mostly the walk is
-        // not raced, because the server's container has exited when its config file goes.
-        // The exception is an ended record found at start beside a running container of its
-        // name. That game can swap a directory for a link between the check and the unlink,
-        // and then a file of the config's name in a directory outside is unlinked.
-        let mut at = self.server_dir(name);
-        for part in relative.parent().into_iter().flat_map(Path::components) {
-            at.push(part);
-            match fs::symlink_metadata(&at) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-                Ok(meta) if meta.is_symlink() => {
-                    let message = "a directory on the way to the config file is a link";
-                    return Err(io::Error::other(message));
-                }
-                Ok(_) => {}
-            }
-        }
-        // Removing a link removes the link, not what it points to.
-        missing_is_ok(fs::remove_file(self.server_dir(name).join(&relative)))
     }
 
     /// Where the server log of a server is kept: `<name>.log` beside its record.
@@ -735,6 +708,18 @@ mod tests {
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{relative}");
         }
         assert!(server_dir.join(CONFIG_PATH).exists());
+    }
+
+    #[test]
+    fn remove_config_refuses_a_path_that_leaves_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for relative in ["../s-two/server.cfg", "/etc/server.cfg"] {
+            let refused = store
+                .remove_config("s-none", relative.as_ref())
+                .unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{relative}");
+        }
     }
 
     #[test]

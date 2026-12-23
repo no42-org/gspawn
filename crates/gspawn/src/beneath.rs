@@ -193,6 +193,13 @@ fn kind(stat: &Stat) -> FileType {
     FileType::from_raw_mode(stat.st_mode as _)
 }
 
+/// Refuses `relative` as `Beneath::open_file` and `Beneath::remove_file` do: `InvalidInput`
+/// when it is absolute, has a `..` component or names no entry. For a caller that must
+/// refuse such a path even when the directory it is below does not exist.
+pub fn check_relative(relative: &Path) -> io::Result<()> {
+    split(relative).map(|_| ())
+}
+
 /// The directories on the way to `relative` and its last component, `.` left out.
 /// `InvalidInput` when `relative` is absolute, has a `..` component or names no entry.
 fn split(relative: &Path) -> io::Result<(Vec<&OsStr>, &OsStr)> {

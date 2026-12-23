@@ -6,9 +6,10 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 5 of 6.
-Milestone 5 is artifacts and housekeeping, and it is complete.
-Milestone 6 is bootstrap and release.
+This is milestone 6 of 6, and it is under way.
+Milestone 6 is registry login, bootstrap and release.
+Registry login is done.
+Bootstrap and release follow.
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
 
@@ -20,6 +21,7 @@ The agent does this today:
 - runs console commands and reads the status of a ready server
 - finds its servers again after an agent restart, and carries on with a server that was still fetching its image
 - runs the Docker images below the registry prefixes the operator trusts, and reads the definition of a game from the image's label
+- pulls a package from a registry that needs a login, with a login the broker sends
 - lists the packages on the box in its `hello`
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
 - stops a server when its lifetime runs out
@@ -315,8 +317,9 @@ The default is `info`.
 A game is a Docker image that carries its definition as the label `org.no42.gspawn.definition`.
 `packages/openarena` is the sample.
 [docs/packages.md](docs/packages.md) describes the label, the trust rules and how to name a package.
-The agent pulls without credentials.
-An image comes from a registry that needs none, or you put it on the box with `docker pull` or `docker load`.
+The broker can send a login for a registry host.
+The agent then pulls from that host with it.
+`docker pull` and `docker load` by hand still work.
 
 ## Makefile targets
 

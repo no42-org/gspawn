@@ -693,6 +693,7 @@ async fn a_purged_server_is_gone() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &[]).await;
     let name = spawn_ready(&broker, &agent, "k-purged").await;
+    let container = container_of(&agent, &name);
     stop(&broker, &agent, &name).await;
 
     let call = Call::Purge { name: name.clone() };
@@ -712,6 +713,10 @@ async fn a_purged_server_is_gone() {
     ] {
         assert!(!gone.exists(), "{} is deleted", gone.display());
     }
+    assert!(
+        inspect(&container).await.is_none(),
+        "Docker has no container of the server"
+    );
 
     // The name is free again, also for another config.
     let mut events = broker.events();
@@ -756,10 +761,14 @@ async fn an_exited_container_without_a_record_is_removed() {
         .kill_container(&container, None::<KillContainerOptions>)
         .await
         .unwrap();
-    assert!(
-        inspect(&container).await.is_some(),
-        "the killed container stays"
-    );
+    // The kill returns once the signal is sent, so the exit can come a moment later.
+    let exited = tokio::time::timeout(EVENT_WITHIN, async {
+        while running(&container).await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    assert!(exited.is_ok(), "the killed container has exited and stays");
     agent.restart(&broker).await;
     // The agent removes it as it starts, which `restart` does not wait for.
     let removed = tokio::time::timeout(EVENT_WITHIN, async {

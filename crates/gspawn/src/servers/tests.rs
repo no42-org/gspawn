@@ -3252,6 +3252,38 @@ async fn purge_waits_for_the_sweep() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn purge_waits_for_the_removal_by_the_server_task() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.hold_remove(true);
+    let servers = Arc::clone(&rig.servers);
+    let stop = tokio::spawn(async move { servers.stop("k1").await });
+    rig.until(ServerState::Stopped).await;
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    let files = purged_files(&rig, &name);
+    let purge = purge_task(&rig, &name);
+    let_others_run().await;
+    assert!(!purge.is_finished());
+    assert_eq!(
+        rig.calls(is_remove).len(),
+        1,
+        "no removal while the task's runs"
+    );
+    rig.containers.hold_remove(false);
+    purge.await.unwrap().unwrap();
+    stop.await.unwrap().unwrap();
+    assert!(rig.servers.attach().0.is_empty());
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    // The task's removal, then one by the purge.
+    assert_eq!(
+        rig.calls(is_remove),
+        [Call::Remove("c1".into()), Call::Remove("c1".into())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn purge_after_a_spawn_took_the_name() {
     let mut rig = Rig::new().await;
     rig.fail_before_ready("k1").await;

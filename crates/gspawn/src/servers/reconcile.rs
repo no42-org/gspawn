@@ -27,8 +27,8 @@ pub(super) enum Found {
     Starting(String),
     /// Watched again.
     Ready(String),
-    /// Its stop had begun. The container is killed.
-    Stopping(String),
+    /// Its stop had begun, for this reason. The container is killed.
+    Stopping(String, EndReason),
 }
 
 /// What happens to one server when the agent starts.
@@ -207,18 +207,17 @@ fn definition_of(record: &Record) -> Option<Box<Definition>> {
 /// `Err` is how it ended while the agent was away.
 pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found, End> {
     let state = &record.server.status.state;
-    // A stop asked for wins over the state it met.
-    let stopping = record.stop_asked.is_some() || *state == ServerState::Stopping;
+    // A stop asked for wins over the state it met. One in `stopping` without a reason was
+    // requested.
+    let stopping = (record.stop_asked.clone())
+        .or_else(|| (*state == ServerState::Stopping).then_some(EndReason::Requested));
     let container = container.map(str::to_owned);
-    match (state, container) {
-        (_, Some(container)) if stopping => Ok(Found::Stopping(container)),
-        (_, None) if stopping => {
-            let reason = record.stop_asked.clone();
-            Err(End::stopped(reason.unwrap_or(EndReason::Requested)))
-        }
-        (ServerState::Starting, Some(container)) => Ok(Found::Starting(container)),
-        (ServerState::Ready, Some(container)) => Ok(Found::Ready(container)),
-        (ServerState::Ready, None) => Err(End::crashed(None)),
+    match (state, container, stopping) {
+        (_, Some(container), Some(reason)) => Ok(Found::Stopping(container, reason)),
+        (_, None, Some(reason)) => Err(End::stopped(reason)),
+        (ServerState::Starting, Some(container), None) => Ok(Found::Starting(container)),
+        (ServerState::Ready, Some(container), None) => Ok(Found::Ready(container)),
+        (ServerState::Ready, None, None) => Err(End::crashed(None)),
         // `starting` without a container, whose record holds no `config` text any more,
         // or `fetching` that `plan` does not start again.
         _ => Err(restarted()),

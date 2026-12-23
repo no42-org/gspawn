@@ -188,11 +188,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         .open(definition.console, port, &record.password);
                     let console = Arc::new(console);
                     let (stop, stop_asked) = watch::channel(false);
-                    let life = Life {
-                        shared: Arc::clone(&shared),
-                        record: record.clone(),
-                        stop: stop_asked,
-                    };
+                    let life = Life::new(Arc::clone(&shared), record.clone(), stop_asked);
                     let game = Game {
                         definition: *definition,
                         console: Arc::clone(&console),
@@ -203,11 +199,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 Plan::Fetching { mut record } => {
                     readdress(&mut record);
                     let (stop, stop_asked) = watch::channel(false);
-                    fetches.push(Life {
-                        shared: Arc::clone(&shared),
-                        record: record.clone(),
-                        stop: stop_asked,
-                    });
+                    fetches.push(Life::new(Arc::clone(&shared), record.clone(), stop_asked));
                     (record, None, stop)
                 }
                 Plan::Unmanaged {
@@ -299,12 +291,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         // The new server holds the name, so waiting spawns answer by it.
         drop(dropping);
         let server = record.server.clone();
-        let life = Life {
-            shared: Arc::clone(shared),
-            record,
-            stop,
-        };
-        life.launch(Life::run);
+        Life::new(Arc::clone(shared), record, stop).launch(Life::run);
         Ok(server)
     }
 
@@ -797,7 +784,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let exited = tokio::select! {
             biased;
             code = &mut exit => Some(code),
-            () = asked_to_stop(&mut stop) => None,
+            // The table keeps the sender while the server is listed, so the channel stays open.
+            _ = stop.wait_for(|asked| *asked) => None,
         };
         // The crash of an unmanaged server reports its exit code but no log tail.
         let (end, exit_code) = match exited {
@@ -967,12 +955,28 @@ impl<C: Containers, K: Consoles> Drop for Dropping<'_, C, K> {
 /// What ended the start probe.
 enum Probe {
     Exited(Option<i64>),
-    Stop,
+    Stop(EndReason),
     Ready,
     TimedOut,
 }
 
 impl<C: Containers, K: Consoles> Life<C, K> {
+    /// The task of the server of `record`, which stops when `stop` turns true.
+    fn new(shared: Arc<Shared<C, K>>, record: Record, stop: watch::Receiver<bool>) -> Self {
+        Life {
+            shared,
+            record,
+            stop,
+        }
+    }
+
+    /// Resolves once this server is to stop, with the reason of the stop.
+    async fn asked_to_stop(&mut self) -> EndReason {
+        // The table keeps the sender while the server is listed, so the channel stays open.
+        let _ = self.stop.wait_for(|asked| *asked).await;
+        EndReason::Requested
+    }
+
     /// Runs `task` in the background as this server's task. A panic in it ends the server
     /// through `end_abandoned`. A `stop` waits until the task is over, panic or not.
     fn launch<F>(self, task: impl FnOnce(Self) -> F)
@@ -1010,10 +1014,10 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             Err(end) => end,
             Ok(Found::Starting(container)) => self.watch(&game, &container, true).await,
             Ok(Found::Ready(container)) => self.watch(&game, &container, false).await,
-            Ok(Found::Stopping(container)) => {
+            Ok(Found::Stopping(container, reason)) => {
                 let name = self.record.server.spec.name.clone();
                 let mut exit = pin!(exit_code(&shared.containers, &container, &name));
-                self.stop_container(&game, &container, &mut exit, false)
+                self.stop_container(&game, &container, &mut exit, false, reason)
                     .await
             }
         };
@@ -1054,29 +1058,30 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// server ends.
     async fn start(&mut self) -> End {
         let shared = Arc::clone(&self.shared);
-        let package = &self.record.server.spec.package;
+        // A copy, because the wait for a stop borrows all of `self`.
+        let package = self.record.server.spec.package.clone();
         let resolved = tokio::select! {
             biased;
-            () = asked_to_stop(&mut self.stop) => None,
-            resolved = packages::resolve(&shared.containers, &shared.registries, package) => {
-                Some(resolved)
+            reason = self.asked_to_stop() => Err(reason),
+            resolved = packages::resolve(&shared.containers, &shared.registries, &package) => {
+                Ok(resolved)
             }
         };
         let package = match resolved {
-            Some(Ok(package)) => package,
-            Some(Err(ResolveError::NotFound(message))) => {
+            Ok(Ok(package)) => package,
+            Ok(Err(ResolveError::NotFound(message))) => {
                 return End::failed(EndReason::ImagePullFailed, message, None);
             }
-            Some(Err(ResolveError::NoDefinition(message))) => {
+            Ok(Err(ResolveError::NoDefinition(message))) => {
                 return End::failed(EndReason::NoDefinition, message, None);
             }
             // No container exists yet, so dropping the pull is the whole stop.
-            None => return self.stopped_before_start(),
+            Err(reason) => return self.stopped_before_start(reason),
         };
         // A stop may have arrived while the pull finished, and the start below is not
         // raced against one. Only a runtime with several threads gets here with a stop.
         if *self.stop.borrow() {
-            return self.stopped_before_start();
+            return self.stopped_before_start(EndReason::Requested);
         }
         let definition = package.definition;
         // The settings are checked before a port is taken, so a spawn the package never
@@ -1131,10 +1136,10 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         self.watch(&game, &container, true).await
     }
 
-    /// The end of a server that was asked to stop before it had a container.
-    fn stopped_before_start(&mut self) -> End {
-        self.record.stop_asked = Some(EndReason::Requested);
-        End::stopped(EndReason::Requested)
+    /// The end of a server that was to stop, for `reason`, before it had a container.
+    fn stopped_before_start(&mut self, reason: EndReason) -> End {
+        self.record.stop_asked = Some(reason.clone());
+        End::stopped(reason)
     }
 
     /// Creates the server directory, writes the broker's `config` and the agent's secret file,
@@ -1196,7 +1201,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             let probe = tokio::select! {
                 biased;
                 code = &mut exit => Probe::Exited(code),
-                () = asked_to_stop(&mut self.stop) => Probe::Stop,
+                reason = self.asked_to_stop() => Probe::Stop(reason),
                 () = probe(&*game.console, &game.definition.ready_command) => Probe::Ready,
                 () = sleep_until(deadline) => Probe::TimedOut,
             };
@@ -1206,7 +1211,11 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                     let message = "the container exited before the server was ready";
                     return End::failed(EndReason::ExitedBeforeReady, message, exit);
                 }
-                Probe::Stop => return self.stop_container(game, container, &mut exit, false).await,
+                Probe::Stop(reason) => {
+                    return self
+                        .stop_container(game, container, &mut exit, false, reason)
+                        .await;
+                }
                 Probe::TimedOut => {
                     let code = self.kill(container, &mut exit).await;
                     let exit = self.exit(container, code).await;
@@ -1223,25 +1232,29 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         }
         let exited = tokio::select! {
             biased;
-            code = &mut exit => Some(code),
-            () = asked_to_stop(&mut self.stop) => None,
+            code = &mut exit => Ok(code),
+            reason = self.asked_to_stop() => Err(reason),
         };
         match exited {
-            Some(code) => End::crashed(self.exit(container, code).await),
-            None => self.stop_container(game, container, &mut exit, true).await,
+            Ok(code) => End::crashed(self.exit(container, code).await),
+            Err(reason) => {
+                self.stop_container(game, container, &mut exit, true, reason)
+                    .await
+            }
         }
     }
 
-    /// Stops a server whose container runs. A ready server is asked to quit and has
-    /// `STOP_GRACE` to exit. Then, or at once for a starting server, the container is killed.
+    /// Stops a server whose container runs, for `reason`. A ready server is asked to quit and
+    /// has `STOP_GRACE` to exit. Then, or at once for a starting server, the container is killed.
     async fn stop_container(
         &mut self,
         game: &Game<K::Console>,
         container: &str,
         exit: &mut (impl Future<Output = Option<i64>> + Unpin),
         ready: bool,
+        reason: EndReason,
     ) -> End {
-        self.record.stop_asked = Some(EndReason::Requested);
+        self.record.stop_asked = Some(reason.clone());
         self.record.server.status.state = ServerState::Stopping;
         // A stop goes on when the save fails. The broker asked for it and gets it.
         let _ = self.shared.commit(&self.record);
@@ -1258,11 +1271,11 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 () = quit => false,
             };
             if quit_in_time {
-                return End::stopped(EndReason::Requested);
+                return End::stopped(reason);
             }
         }
         self.kill(container, exit).await;
-        End::stopped(EndReason::Requested)
+        End::stopped(reason)
     }
 
     /// Ends a starting server whose record could not be saved: kills its container and
@@ -1325,12 +1338,6 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             tracing::warn!(server = %name, error = %e, "cannot remove the container");
         }
     }
-}
-
-/// Resolves once a stop has been asked for.
-async fn asked_to_stop(stop: &mut watch::Receiver<bool>) {
-    // The table keeps the sender while the server is listed, so the channel stays open.
-    let _ = stop.wait_for(|asked| *asked).await;
 }
 
 /// Sends `command` once a second until a reply is not an error.

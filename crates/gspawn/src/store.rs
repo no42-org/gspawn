@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
 /// What the agent remembers about one server across a restart.
@@ -167,6 +167,38 @@ impl Store {
     /// Deletes the file `write_secret` wrote for a server. A missing file is not an error.
     pub fn remove_secret(&self, name: &str) -> io::Result<()> {
         missing_is_ok(fs::remove_file(self.secrets.join(format!("{name}.cfg"))))
+    }
+
+    /// Deletes the config file the agent wrote into a server's directory, at `relative` below
+    /// it, and never touches a file outside that directory. A link in place of the file is
+    /// removed itself. A link in place of a directory on the way is an error, and the file
+    /// stays. A missing file or directory is not an error. `InvalidInput` when `relative`
+    /// is absolute or holds `..`.
+    pub fn remove_config(&self, name: &str, relative: &Path) -> io::Result<()> {
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            let message = "the config path is absolute or leaves the server directory";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+        // The game wrote this directory, and the agent may delete as root. The walk is not
+        // raced, because the server's container has exited when its config file goes.
+        let mut at = self.servers.join(name);
+        for part in relative.parent().into_iter().flat_map(Path::components) {
+            at.push(part);
+            match fs::symlink_metadata(&at) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(meta) if meta.is_symlink() => {
+                    let message = "a directory on the way to the config file is a link";
+                    return Err(io::Error::other(message));
+                }
+                Ok(_) => {}
+            }
+        }
+        // Removing a link removes the link, not what it points to.
+        missing_is_ok(fs::remove_file(self.servers.join(name).join(relative)))
     }
 
     /// Where the server log of a server is kept: `<name>.log` beside its record.
@@ -561,6 +593,80 @@ mod tests {
             .unwrap();
         assert!(!secret.starts_with(&server_dir), "{}", secret.display());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "rcon_password x");
+    }
+
+    /// A store in `dir` whose server `s-one` has the config file `baseoa/server.cfg`.
+    fn store_with_config(dir: &Path) -> (Store, PathBuf) {
+        let store = Store::open(dir).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::fs::create_dir(server_dir.join("baseoa")).unwrap();
+        std::fs::write(server_dir.join("baseoa/server.cfg"), "set g_password x").unwrap();
+        (store, server_dir)
+    }
+
+    const CONFIG_PATH: &str = "baseoa/server.cfg";
+
+    #[test]
+    fn remove_config_deletes_the_file_and_leaves_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        std::fs::write(server_dir.join("baseoa/qconsole.log"), "log").unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        assert!(!server_dir.join(CONFIG_PATH).exists());
+        assert!(server_dir.join("baseoa/qconsole.log").exists());
+    }
+
+    #[test]
+    fn remove_config_of_a_missing_file_or_directory_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        std::fs::remove_file(server_dir.join(CONFIG_PATH)).unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        std::fs::remove_dir(server_dir.join("baseoa")).unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        store.remove_config("s-none", CONFIG_PATH.as_ref()).unwrap();
+    }
+
+    #[test]
+    fn remove_config_does_not_follow_a_linked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("server.cfg"), "keep").unwrap();
+        std::fs::remove_dir_all(server_dir.join("baseoa")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), server_dir.join("baseoa")).unwrap();
+        assert!(store.remove_config("s-one", CONFIG_PATH.as_ref()).is_err());
+        assert!(outside.path().join("server.cfg").exists());
+    }
+
+    #[test]
+    fn remove_config_removes_a_link_and_not_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("passwd");
+        std::fs::write(&target, "keep").unwrap();
+        let config = server_dir.join(CONFIG_PATH);
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        assert!(config.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn remove_config_refuses_a_path_that_leaves_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        for relative in [
+            "../s-two/server.cfg",
+            "baseoa/../server.cfg",
+            "/etc/server.cfg",
+        ] {
+            let refused = store.remove_config("s-one", relative.as_ref()).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{relative}");
+        }
+        assert!(server_dir.join(CONFIG_PATH).exists());
     }
 
     #[test]

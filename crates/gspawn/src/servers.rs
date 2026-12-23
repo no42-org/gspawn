@@ -161,16 +161,13 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             let (record, console, stop) = match plan {
                 Plan::Ended {
                     mut record,
-                    mut changed,
+                    changed,
                     remove,
                 } => {
                     // The server ended while the agent was away, or an earlier agent
                     // left a secret in place.
-                    if !record.password.is_empty() || record.config.is_some() {
+                    if changed || !record.password.is_empty() || record.config.is_some() {
                         shared.forget_secrets(&mut record);
-                        changed = true;
-                    }
-                    if changed {
                         save(&record);
                     }
                     removals.extend(remove.map(|c| (record.server.spec.name.clone(), c)));
@@ -699,14 +696,31 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     }
 
     /// Makes the agent forget the secrets of a server that has ended: empties the console
-    /// password and drops the broker's config in `record`, and deletes the server's secret
-    /// file. The caller saves the record.
+    /// password and drops the broker's config in `record`, deletes the server's secret file,
+    /// and deletes the broker's config file in the server directory. The config file stays
+    /// when the record holds no definition this agent can read, which is logged.
+    /// The caller saves the record.
     fn forget_secrets(&self, record: &mut Record) {
         record.password.clear();
         record.config = None;
         let name = &record.server.spec.name;
         if let Err(e) = self.store.remove_secret(name) {
             tracing::warn!(server = %name, error = %e.kind(), "cannot delete the secret file");
+        }
+        // A record without a package never got as far as writing the config file.
+        let Some(package) = &record.package else {
+            return;
+        };
+        match Definition::parse(&package.definition) {
+            Ok(definition) => {
+                if let Err(e) = self.store.remove_config(name, &definition.config_path) {
+                    tracing::warn!(server = %name, error = %e, "cannot delete the config file");
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(server = %name, %reason,
+                    "the definition of the server does not parse, so the config file stays");
+            }
         }
     }
 

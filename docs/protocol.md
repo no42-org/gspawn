@@ -406,6 +406,7 @@ The image carries the definition of the game as a label.
 Host name, game type, map rotation and join password belong there.
 The agent's port and console password override anything `config` sets, at start.
 The agent never logs `config`.
+It deletes the config file when the server ends.
 
 The agent does not filter `config`.
 A config must not set `net_port` or `rconpassword` after the start, and must not run `net_restart`.
@@ -897,6 +898,7 @@ The version check does not catch such a break, because it compares majors only.
 - An `unmanaged` server takes `logs` too.
 - New request `purge` with the member `name`, and its reply `purge`. It deletes an ended server now.
 - `spawn` and the server spec gain the optional member `max_lifetime_secs`, 60 to 604800 and 43200 by default. It counts for the spec. A server that reaches it ends `stopped` with the new reason `lifetime`.
+- The agent deletes the file at the package's `config_path` when a server ends.
 
 ## Changes in 0.4
 

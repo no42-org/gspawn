@@ -678,8 +678,7 @@ async fn a_failed_server_is_dropped_with_its_container_and_its_files() {
     let container = rig.record("match-1").container_id.unwrap();
     let secret = rig.root.path().join("secrets/match-1.cfg");
     std::fs::write(&secret, "rcon_password x").unwrap();
-    let old = std::fs::read_to_string(rig.config_file("match-1")).unwrap();
-    assert_eq!(old, CONFIG);
+    leave_config_file(&rig, "match-1");
     let other = Spawn {
         config: "map other\n".into(),
         ..spec("match-1")
@@ -3455,4 +3454,96 @@ async fn a_fetching_record_with_a_stop_asked_for_and_an_exited_container_fails()
     assert_eq!(rig.record("match-1").config, None);
     settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
     assert!(rig.calls(is_pull).is_empty());
+}
+
+/// Writes a config file for the server `name` where `prepare` puts one, as an earlier run of
+/// the agent left it, with a log beside it.
+fn leave_config_file(rig: &Rig, name: &str) {
+    let config = rig.config_file(name);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, CONFIG).unwrap();
+    std::fs::write(config.with_file_name("qconsole.log"), "log").unwrap();
+}
+
+/// The config file of `name` is gone, and the rest of its server directory is there.
+fn assert_config_file_gone(rig: &Rig, name: &str) {
+    let config = rig.config_file(name);
+    assert!(!config.exists(), "{name}");
+    assert!(config.parent().unwrap().is_dir(), "{name}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_config_file_is_gone_after_each_end() {
+    let mut rig = Rig::new().await;
+    // A stop.
+    let name = rig.ready("k1").await;
+    assert!(rig.config_file(&name).exists());
+    rig.servers.stop(&name).await.unwrap();
+    assert_config_file_gone(&rig, &name);
+    // A crash.
+    let name = rig.ready("k2").await;
+    let container = rig.record(&name).container_id.unwrap();
+    rig.containers.exit(&container, 139);
+    rig.until(ServerState::Crashed).await;
+    assert_config_file_gone(&rig, &name);
+    // A start timeout.
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(spec("k3")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::StartTimeout));
+    assert_config_file_gone(&rig, "k3");
+    rig.consoles.fail_next(0);
+    // A task that panics, which `end_abandoned` ends.
+    rig.consoles.panic_next();
+    rig.servers.spawn(spec("k4")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::StartFailed));
+    assert_config_file_gone(&rig, "k4");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_found_ended_at_restart_loses_its_config_file() {
+    let mut rig = Rig::new().await;
+    // Its container exited while the agent was away.
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 1);
+    rig.save(&stored(STORED, ServerState::Ready, Some(&container)));
+    leave_config_file(&rig, STORED);
+    // Its container is gone, and an earlier agent forgot the password already.
+    let mut gone = stored("stored-2", ServerState::Ready, None);
+    gone.password.clear();
+    rig.save(&gone);
+    leave_config_file(&rig, "stored-2");
+    rig.reopen().await;
+    assert_config_file_gone(&rig, "stored-2");
+    rig.until(ServerState::Crashed).await;
+    assert_config_file_gone(&rig, STORED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_without_a_readable_definition_keeps_going() {
+    let logs = Logs::global();
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.save(&unreadable(stored(
+        STORED,
+        ServerState::Ready,
+        Some(&container),
+    )));
+    leave_config_file(&rig, STORED);
+    rig.reopen().await;
+    rig.servers.stop(STORED).await.unwrap();
+    let saved = rig.record(STORED);
+    assert_eq!(saved.server.status.state, ServerState::Stopped);
+    assert_eq!(saved.password, "");
+    assert!(rig.config_file(STORED).exists(), "nothing names the file");
+    let text = logs.text();
+    let warning = text
+        .lines()
+        .find(|line| line.contains("the config file stays"))
+        .expect("a warning");
+    assert!(
+        warning.contains("WARN") && warning.contains(STORED),
+        "{warning}"
+    );
 }

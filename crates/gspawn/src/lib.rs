@@ -15,6 +15,7 @@ pub mod enroll;
 mod hex;
 pub mod host;
 pub mod link;
+pub mod logins;
 pub mod packages;
 mod printable;
 pub mod servers;

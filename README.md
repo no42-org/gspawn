@@ -6,9 +6,9 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 4 of 6.
-Milestone 4 is packages and the server spec, and it is complete.
-Milestone 5 is artifacts and housekeeping, and milestone 6 is bootstrap and release.
+This is milestone 5 of 6.
+Milestone 5 is artifacts and housekeeping, and it is complete.
+Milestone 6 is bootstrap and release.
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
 
@@ -22,6 +22,9 @@ The agent does this today:
 - runs the Docker images below the registry prefixes the operator trusts, and reads the definition of a game from the image's label
 - lists the packages on the box in its `hello`
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
+- stops a server when its lifetime runs out
+- keeps the log of an ended server and reads the newest lines of a server's log
+- keeps an ended server for a retention time, or until the broker purges it
 - lists the files an ended server left, with size and SHA-256: what the globs of its package's `artifacts` match, and its server log
 - uploads one of those files to a URL the broker names, with HTTP PUT, and reports the size and SHA-256 it sent
 
@@ -299,6 +302,7 @@ The default config path is `/etc/gspawn/agent.toml`.
 Use `--listen <addr>` to change that.
 Use `--tls-cert <file> --tls-key <file>` to serve HTTPS.
 Use `--uploads <dir>` to receive uploads into `<dir>`, which it creates when missing.
+Ticket numbers start at 1 with each start of the broker, so a second run writes over the files of an earlier run in the same directory.
 The upload URL names the scheme and the address the broker listens on, so listen on an address the agent can reach.
 
 Set `GSPAWN_LOG` to change the agent's log level.

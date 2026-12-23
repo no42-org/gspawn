@@ -3760,3 +3760,30 @@ fn the_config_file_that_prepare_writes_is_the_one_its_end_deletes() {
         assert!(!dir.join(relative).exists(), "{}", relative.display());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_does_not_keep_the_log_of_a_leftover_container() {
+    let mut rig = Rig::new().await;
+    // A server in `fetching` has started no container, so this one is an earlier server's.
+    let container = rig.containers.place(Some("match-1"));
+    rig.containers.exit(&container, 1);
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.config = Some(CONFIG.into());
+    rig.save(&record);
+    // An ended server whose record names no container did not start this one either.
+    let other = rig.containers.place(Some(STORED));
+    rig.containers.exit(&other, 1);
+    rig.save(&stored(STORED, ServerState::Failed, None));
+    rig.reopen().await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    assert!(rig.calls(is_save_log).is_empty());
+    for name in ["match-1", STORED] {
+        assert_eq!(server_log(&rig, name), None, "{name}");
+        assert_eq!(rig.record(name).container_id, None, "{name}");
+        assert_eq!(
+            rig.servers.logs(name, 50).await.unwrap(),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
+}

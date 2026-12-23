@@ -65,7 +65,9 @@ pub(super) enum Plan {
 /// stands in for the listing, ended servers are left as they are, and no container without a
 /// live record is listed as unmanaged.
 /// Each record has a name of its own, as `Store::load` checked.
-/// Also returns the ID of each stray: an exited container in `listing` that no record claims.
+/// Also returns the ID of each stray: an exited container in `listing` that no record claims,
+/// or that carries the name of a server which did not start it. A stray goes without a copy
+/// of its log.
 /// One whose server label names an entry of `unreadable`, the file stems of the records that
 /// `Store::load` could not read, is no stray. It holds the only log of that server.
 pub(super) fn plan(
@@ -83,11 +85,18 @@ pub(super) fn plan(
         if ended(&record.server.status.state) {
             // Only an exited container is the ended server's. A running one may hold a match
             // and is listed as unmanaged, so the broker can stop it.
-            let remove = listing
+            let exited = listing
                 .and_then(|listing| container_of(&record, listing))
                 .filter(|c| !c.running)
                 .map(|c| c.container_id.clone());
-            claimed.extend(remove.clone());
+            claimed.extend(exited.clone());
+            // One the record does not name is a leftover of an earlier server under the name.
+            // It goes as a stray, so its log is never kept as this server's.
+            let (remove, leftover) = match exited {
+                Some(c) if record.container_id.as_ref() == Some(&c) => (Some(c), None),
+                leftover => (None, leftover),
+            };
+            strays.extend(leftover);
             plans.push(Plan::Ended {
                 record,
                 changed: false,
@@ -128,6 +137,10 @@ pub(super) fn plan(
             plans.push(Plan::Fetching { record });
             continue;
         }
+        // A server in `fetching` has started no container. One with its label is a leftover of
+        // an earlier server under the name. It ends this server as before, and goes as a
+        // stray, so its log is never kept as this server's.
+        let leftover = record.server.status.state == ServerState::Fetching;
         // A server that may hold a match is not ended on the word of a Docker that is down.
         let unknown = listing.is_none() && container.is_none();
         let found = if unknown
@@ -137,7 +150,9 @@ pub(super) fn plan(
             ) {
             Ok(None)
         } else {
-            record.container_id = container.clone().or(record.container_id);
+            if !leftover {
+                record.container_id = container.clone().or(record.container_id);
+            }
             carry_on(&record, container.as_deref()).map(Some)
         };
         // A record has a port from `starting` on, and the package with it.
@@ -158,10 +173,16 @@ pub(super) fn plan(
             (Err(end), _) => end,
         };
         end.write_into(&mut record.server.status);
+        let remove = if leftover {
+            strays.extend(container);
+            None
+        } else {
+            container
+        };
         plans.push(Plan::Ended {
             record,
             changed: true,
-            remove: container,
+            remove,
         });
     }
     for labelled in listing.unwrap_or_default() {

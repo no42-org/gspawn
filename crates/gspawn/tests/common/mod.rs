@@ -39,11 +39,17 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(30);
 /// A request waits up to 60 seconds, longer than the slowest stop.
 /// It writes uploads into a temporary directory that lives as long as it does.
 pub async fn start_broker() -> TestBroker {
+    start_broker_with(DevBrokerOptions::default()).await
+}
+
+/// `start_broker`, with everything but the request timeout and the uploads taken from
+/// `options`.
+pub async fn start_broker_with(options: DevBrokerOptions) -> TestBroker {
     let uploads = tempfile::tempdir().unwrap();
     let broker = DevBroker::start(DevBrokerOptions {
         request_timeout: Duration::from_secs(60),
         uploads: Some(uploads.path().to_owned()),
-        ..Default::default()
+        ..options
     })
     .await
     .unwrap();
@@ -206,8 +212,11 @@ async fn recv(events: &mut Receiver<BrokerEvent>) -> BrokerEvent {
     }
 }
 
+/// The registry prefix an agent process trusts unless its test names another.
+const TRUSTED_PREFIX: &str = "ghcr.io/no42-org";
+
 /// An enrolled `gspawn run` process with its own config and state, trusting
-/// `ghcr.io/no42-org`.
+/// one registry prefix.
 /// Killed when dropped.
 pub struct AgentProcess {
     /// Holds the config file and the state directory.
@@ -215,6 +224,8 @@ pub struct AgentProcess {
     state_dir: PathBuf,
     agent_id: String,
     log: String,
+    /// The `--registry` prefix.
+    registry: String,
     env: Vec<(String, String)>,
     child: Option<Child>,
     /// Drains stderr on its own thread, so a chatty log never blocks the agent on a full pipe.
@@ -222,7 +233,8 @@ pub struct AgentProcess {
 }
 
 impl AgentProcess {
-    /// Enrolls with `broker` and starts `gspawn run` with `GSPAWN_LOG=<log>`.
+    /// Enrolls with `broker` and starts `gspawn run` with `GSPAWN_LOG=<log>`, trusting
+    /// `ghcr.io/no42-org`.
     /// Returns once the agent is connected and answers requests.
     /// The state directory is below `GSPAWN_TEST_STATE_ROOT` when that is set,
     /// else in a temporary directory.
@@ -235,6 +247,17 @@ impl AgentProcess {
         broker: &DevBroker,
         log: &str,
         env: &[(&str, &str)],
+    ) -> AgentProcess {
+        AgentProcess::start_trusting(broker, log, env, TRUSTED_PREFIX).await
+    }
+
+    /// `start_with_env`, trusting the registry prefix `registry` in place of
+    /// `ghcr.io/no42-org`.
+    pub async fn start_trusting(
+        broker: &DevBroker,
+        log: &str,
+        env: &[(&str, &str)],
+        registry: &str,
     ) -> AgentProcess {
         let dir = match std::env::var_os("GSPAWN_TEST_STATE_ROOT") {
             Some(root) => {
@@ -257,6 +280,7 @@ impl AgentProcess {
             dir,
             agent_id: config.agent_id,
             log: log.into(),
+            registry: registry.into(),
             env: env
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -293,7 +317,7 @@ impl AgentProcess {
             .arg(self.dir.path().join("agent.toml"))
             .arg("--state-dir")
             .arg(&self.state_dir)
-            .args(["--registry", "ghcr.io/no42-org"])
+            .args(["--registry", &self.registry])
             .env("GSPAWN_LOG", &self.log)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stderr(Stdio::piped())

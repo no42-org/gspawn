@@ -15,6 +15,7 @@ use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
+use crate::hex::lower_hex;
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
 use crate::store::{Record, StopReason, Store};
@@ -1708,11 +1709,7 @@ fn spec_digest(spawn: &Spawn) -> String {
         add(name);
         add(value);
     }
-    sha.finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    lower_hex(sha.finish().as_ref())
 }
 
 /// The wall clock in Unix seconds. A clock before 1970 reads as 0.

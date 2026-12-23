@@ -6,6 +6,7 @@
 //! The files a server leaves behind, named by the globs of a package's `artifacts` key.
 
 use crate::beneath::Beneath;
+use crate::hex::lower_hex;
 use gspawn_protocol::Artifact;
 use std::fs::File;
 use std::io;
@@ -312,13 +313,7 @@ fn digest(opened: Opened) -> io::Result<(u64, String)> {
         sha.update(&buffer[..n]);
         read += n as u64;
     }
-    let hex = sha
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok((read, hex))
+    Ok((read, lower_hex(sha.finish().as_ref())))
 }
 
 #[cfg(test)]

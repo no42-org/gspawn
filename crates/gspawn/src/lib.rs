@@ -12,6 +12,7 @@ pub mod config;
 pub mod console;
 pub mod containers;
 pub mod enroll;
+mod hex;
 pub mod host;
 pub mod link;
 pub mod packages;

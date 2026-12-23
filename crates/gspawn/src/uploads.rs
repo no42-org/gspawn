@@ -9,6 +9,7 @@
 //! A failure is one of a fixed set of lines, never the text of reqwest or of the receiver.
 
 use crate::artifacts::Opened;
+use crate::hex::lower_hex;
 use crate::tls::Trust;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use std::io;
@@ -89,7 +90,8 @@ impl Uploads {
     }
 
     /// For tests: another limit for a transfer that moves no byte.
-    pub fn with_stall_limit(self, limit: Duration) -> Uploads {
+    #[cfg(test)]
+    fn with_stall_limit(self, limit: Duration) -> Uploads {
         Uploads {
             stall_limit: limit,
             ..self
@@ -216,8 +218,7 @@ impl Reading {
 
 /// What was sent: `size_bytes` bytes, hashed into `sha`.
 fn sent(sha: &ring::digest::Context, size_bytes: u64) -> Sent {
-    let digest = sha.clone().finish();
-    let sha256 = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let sha256 = lower_hex(sha.clone().finish().as_ref());
     Sent { size_bytes, sha256 }
 }
 

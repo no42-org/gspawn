@@ -673,17 +673,24 @@ Any other state answers `not_ready`.
   The globs are those of the definition the server started with, so a listing works after the image is gone.
   The [package format](packages.md#artifacts) says how a glob matches.
 - `name` is the path below the server's directory, with `/`.
-- The agent follows no symbolic link, neither at the file nor in a directory on the way. A link is skipped, and so is any file that is not a regular file.
+- The agent follows no symbolic link, neither at the file nor in a directory on the way.
+  A link is skipped, and so is any file that is not a regular file.
 - A file whose path is not UTF-8, is longer than 255 bytes or holds a control character is skipped.
-- The server log is the artifact `server.log`, when it exists. A file of the game with that name at the top of the server's directory is skipped.
-- `size_bytes` is the size of the file and `sha256` the SHA-256 of its content, as 64 lower-case hex digits. The agent reads each file anew for every listing.
+- The server log is the artifact `server.log`, when it exists.
+  A file of the game with that name at the top of the server's directory is skipped.
+- `size_bytes` is the size of the file and `sha256` the SHA-256 of its content, as 64 lower-case hex digits.
+  The agent reads each file anew for every listing.
 - The list is sorted by name.
   It holds at most 256 artifacts.
   The server log is always among them when it exists, so the game's files then fill at most 255 places.
   When more of the game's files match, it holds the first of them by name and the reply carries `"more": true`.
   Otherwise `more` is left out.
-- An ended server can still have a running container, listed as a second, `unmanaged` server. The game may then write a file while the agent reads it. A file that is gone by the time the agent opens it is left out.
-- The agent walks at most 16 directories deep and reads at most 65536 directory entries. Past either bound the answer is `internal`. So is a file it cannot read.
+- An ended server can still have a running container, listed as a second, `unmanaged` server.
+  The game may then write a file while the agent reads it.
+  A file that is gone by the time the agent opens it is left out.
+- The agent walks at most 16 directories deep and reads at most 65536 directory entries.
+  Past either bound the answer is `internal`.
+  So is a file it cannot read.
 
 A record whose definition this agent cannot read has no globs, and its listing holds only the server log.
 The list is empty when the server has neither artifacts nor a server log.
@@ -710,16 +717,27 @@ The transfer runs in the background, and one [`upload_done`](#upload_done) event
   An `upload` of `server.log` works even when a listing of the server answers `internal`.
 - The agent checks in this order: `unknown_server`, `not_ready` for a server that has not ended, `bad_request` for a URL that does not parse or is not `http` or `https`, `unknown_artifact`, and `busy`.
 - The agent sends one `PUT` with `Content-Length` and `Content-Type: application/octet-stream`, and the file as the body.
-- The body is the file as it was when the agent opened it for the upload. A file the game still writes is sent up to the size it had then. A file that shrank since fails the upload.
-- A status of 200 to 299 is success. Anything else is a failure. The agent follows no redirect and retries nothing.
-- It sends no credentials. Whatever grants access is in the URL.
+- The body is the file as it was when the agent opened it for the upload.
+  A file the game still writes is sent up to the size it had then.
+  A file that shrank since fails the upload.
+- A status of 200 to 299 is success.
+  Anything else is a failure.
+  The agent follows no redirect and retries nothing.
+- It sends no credentials.
+  Whatever grants access is in the URL.
 - It connects to the host of the URL directly and ignores proxy settings.
-- Uploads trust what the broker link trusts: the system's roots and the `ca_cert` of the agent's config. `http` is allowed too.
-- At most 4 uploads run at once. A fifth `upload` answers `busy`.
-- Connecting may take 10 seconds. A transfer that moves no byte for 60 seconds fails, and so does a receiver that gives no answer for 60 seconds after the whole body. There is no total time limit.
-- A `purge` or the retention sweep may delete the server while an upload runs. The upload holds the file open and finishes.
+- Uploads trust what the broker link trusts: the system's roots and the `ca_cert` of the agent's config.
+  `http` is allowed too.
+- At most 4 uploads run at once.
+  A fifth `upload` answers `busy`.
+- Connecting may take 10 seconds.
+  A transfer that moves no byte for 60 seconds fails, and so does a receiver that gives no answer for 60 seconds after the whole body.
+  There is no total time limit.
+- A `purge` or the retention sweep may delete the server while an upload runs.
+  The upload holds the file open and finishes.
 - The agent writes the URL into no log line, no error message, no event and no record.
-- The receiver learns the box's address. That is the broker's choice of URL.
+- The receiver learns the box's address.
+  That is the broker's choice of URL.
 
 ### Limits
 
@@ -827,20 +845,25 @@ On failure it carries `error` and neither of the two:
 {"type": "upload_done", "name": "match-7", "artifact": "baseoa/games.log", "error": "the server answered 403"}
 ```
 
-- `error` is one short line in the agent's words. It never holds the URL, a query string or a response body.
+- `error` is one short line in the agent's words.
+  It never holds the URL, a query string or a response body.
   Examples are `the server answered 403`, `cannot connect to the server`, `the transfer stalled` and `the file changed while it was sent`.
-  These texts are for people. They are no contract, and a later agent may word them differently.
-- The event is sent once. It is lost when the link is down at that moment, or when the agent restarts during the upload.
+  These texts are for people.
+  They are no contract, and a later agent may word them differently.
+- The event is sent once.
+  It is lost in three cases: the link is down when the upload ends, the agent restarts during the upload, or the agent drops the connection because the broker reads too slowly.
+  No `hello` carries it.
 
 Events are not sent again after a reconnect.
 Changes that happen while the link is down produce no event for that connection.
-The `hello` on the new connection carries every server's current state and detail, so the broker loses nothing.
+The `hello` on the new connection carries every server's current state and detail, so the broker loses no `server_state`.
 The `hello` is the truth.
 Compare it with what the broker knows and settle the difference.
 
 The agent reconnects when it cannot keep up with its own events.
 This happens when the broker reads too slowly.
-The `hello` on the new connection carries what the dropped events would have said.
+The `hello` on the new connection carries what the dropped `server_state` events would have said.
+A dropped `upload_done` is lost, as [upload_done](#upload_done) says.
 
 ## Agent restarts
 
@@ -955,7 +978,8 @@ A broker must in turn protect the agents.
 - Fetch the artifacts of an ended server within the retention time.
   When it is dropped, its files go with it.
 - Treat an `upload` with no `upload_done` at the next `hello` as unknown.
-  Check the store or send `upload` again. A PUT of the same file to the same URL is safe to repeat.
+  Check the store or send `upload` again.
+  A PUT of the same file to the same URL is safe to repeat.
 - Compare the SHA-256 of `upload_done` with what the store received.
 - Purge or spawn again only after the uploads you want are done.
 - Treat `log_tail`, `output`, `message` and the names of artifacts as untrusted text.

@@ -18,9 +18,12 @@ mod schema;
 mod server;
 mod version;
 
-pub use agent::{AgentMessage, ErrorCode, Event, Hello, Outcome, ProtocolError, Reply, ReplyBody};
+pub use agent::{
+    AgentMessage, Artifact, ErrorCode, Event, Hello, Outcome, ProtocolError, Reply, ReplyBody,
+    UploadOutcome,
+};
 pub use broker::{
-    BrokerMessage, Call, DEFAULT_MAX_LIFETIME_SECS, Request, Spawn, Unreadable, Welcome,
+    BrokerMessage, Call, DEFAULT_MAX_LIFETIME_SECS, Request, Spawn, Unreadable, UploadUrl, Welcome,
 };
 pub use close::CloseReason;
 pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};

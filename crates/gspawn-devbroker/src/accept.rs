@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, post, put};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -25,7 +26,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
-use crate::{App, Shared, TlsFiles, enroll, session};
+use crate::{App, Shared, TlsFiles, enroll, session, uploads};
 
 /// The pause after a failed accept, so a persistent error does not spin the loop.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
@@ -63,6 +64,11 @@ impl Acceptor {
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// `https` when serving TLS, else `http`.
+    pub(crate) fn scheme(&self) -> &'static str {
+        if self.tls.is_some() { "https" } else { "http" }
     }
 
     /// Stops accepting connections, drops every open connection, HTTP and agent alike,
@@ -123,6 +129,11 @@ fn serve(listener: TcpListener, shared: &Arc<Shared>, tls: Option<TlsAcceptor>) 
     let app = Router::new()
         .route("/enroll", post(enroll::enroll))
         .route("/agent", get(session::connect))
+        // An artifact can be far larger than any other request.
+        .route(
+            "/uploads/{token}/{ticket}",
+            put(uploads::receive).layer(DefaultBodyLimit::disable()),
+        )
         .with_state(App {
             shared: shared.clone(),
             stop: stop_tx.subscribe(),

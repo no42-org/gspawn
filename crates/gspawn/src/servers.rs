@@ -9,17 +9,21 @@
 //! A stop request, the container's exit and the start timeout meet in that task's
 //! `select!`, so they cannot interleave.
 
+use crate::artifacts::Artifacts;
+use crate::beneath::is_walk_too_large;
 use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
+use crate::hex::lower_hex;
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
 use crate::store::{Record, StopReason, Store};
+use crate::uploads::{MAX_UPLOADS, Sent, Uploads};
 use futures_util::FutureExt;
 use gspawn_protocol::{
-    EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState, ServerStatus,
-    Spawn,
+    Artifact, EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState,
+    ServerStatus, Spawn, UploadOutcome, UploadUrl,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -34,6 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
+use url::Url;
 
 #[cfg(test)]
 pub(crate) mod fakes;
@@ -77,6 +82,8 @@ pub struct ServersOptions {
     /// How long an ended server stays listed and keeps its files, counted while the
     /// agent runs.
     pub keep_ended: Duration,
+    /// Sends the artifacts an `upload` asks for.
+    pub uploads: Uploads,
 }
 
 /// Every game server on this box.
@@ -466,6 +473,85 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         Ok(tail)
     }
 
+    /// The files an ended server left, as `Artifacts::list` gives them: the first 256 by name,
+    /// each hashed now, and whether more matched. The globs come from the definition the
+    /// server started with. A record without one this agent can read lists only the server log.
+    /// `unknown_server` for a name no server holds, and also when a purge and a spawn put
+    /// another server under the name while the files were read. `not_ready` for a server that
+    /// has not ended. `internal` when a file cannot be read, or the server's directory is too
+    /// deep or holds too many entries.
+    pub async fn artifacts(&self, name: &str) -> Result<(Vec<Artifact>, bool), ProtocolError> {
+        let files = self.shared.ended_files(name)?;
+        let failed = match self.shared.read_ended(name, files, Artifacts::list).await? {
+            Ok(listing) => return Ok(listing),
+            Err(e) => read_failure(&e),
+        };
+        tracing::warn!(server = %name, error = %failed, "cannot list the artifacts");
+        let message = format!("cannot list the artifacts: {failed}");
+        Err(error(ErrorCode::Internal, message))
+    }
+
+    /// Starts to send the artifact `artifact` of the ended server `name` to `url` with one HTTP
+    /// PUT, and returns at once. When the transfer ends, one `upload_done` event says how.
+    /// The file stays open for the transfer, so a purge or the sweep meanwhile does not cut it.
+    /// The checks, in this order: `unknown_server` for a name no server holds, `not_ready` for a
+    /// server that has not ended, `bad_request` for a URL that is not http or https,
+    /// `unknown_artifact` for a name the listing would not return now, and `busy` while
+    /// `MAX_UPLOADS` uploads run. `unknown_server` also when a purge and a spawn put another
+    /// server under the name meanwhile. `internal` when the files cannot be read.
+    pub async fn upload(
+        &self,
+        name: &str,
+        artifact: &str,
+        url: &UploadUrl,
+    ) -> Result<(), ProtocolError> {
+        let files = self.shared.ended_files(name)?;
+        let url = Url::parse(url.as_str())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| error(ErrorCode::BadRequest, "url must be an http or https URL"))?;
+        let wanted = artifact.to_owned();
+        let read = move |artifacts: &Artifacts| artifacts.open(&wanted);
+        let opened = match self.shared.read_ended(name, files, read).await? {
+            Ok(Some(opened)) => opened,
+            Ok(None) => {
+                let message = "the server has no artifact of this name";
+                return Err(error(ErrorCode::UnknownArtifact, message));
+            }
+            Err(e) => {
+                let failed = read_failure(&e);
+                tracing::warn!(server = %name, error = %failed, "cannot open an artifact");
+                let message = format!("cannot open the artifact: {failed}");
+                return Err(error(ErrorCode::Internal, message));
+            }
+        };
+        let Some(slot) = self.shared.options.uploads.slot() else {
+            let message = format!("{MAX_UPLOADS} uploads run already");
+            return Err(error(ErrorCode::Busy, message));
+        };
+        let events = self.shared.events.clone();
+        let (name, artifact) = (name.to_owned(), artifact.to_owned());
+        tokio::spawn(async move {
+            let outcome = match slot.send(url, opened).await {
+                Ok(Sent { size_bytes, sha256 }) => {
+                    tracing::info!(server = %name, %artifact, size_bytes, "an upload is done");
+                    UploadOutcome::Sent { size_bytes, sha256 }
+                }
+                Err(error) => {
+                    tracing::warn!(server = %name, %artifact, %error, "an upload failed");
+                    UploadOutcome::Failed { error }
+                }
+            };
+            // No receiver is not an error: nobody is attached.
+            let _ = events.send(Event::UploadDone {
+                name,
+                artifact,
+                outcome,
+            });
+        });
+        Ok(())
+    }
+
     /// All servers now, and every state change after this moment, taken in one step.
     pub fn attach(&self) -> (Vec<Server>, broadcast::Receiver<Event>) {
         let table = self.shared.lock();
@@ -505,6 +591,13 @@ struct Shared<C: Containers, K: Consoles> {
     /// so `attach` finds each change either in its list or in its stream.
     table: Mutex<Table<K::Console>>,
     events: broadcast::Sender<Event>,
+}
+
+/// The files of one ended server, as the artifact requests read them.
+struct EndedFiles {
+    artifacts: Artifacts,
+    /// The `stop` sender of that server, which tells it from a later one of the same name.
+    stop: watch::Sender<bool>,
 }
 
 /// Every server by name.
@@ -839,6 +932,52 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let _ = self.events.send(Event::ServerState {
             server: server.clone(),
         });
+    }
+
+    /// The files of the ended server `name`, found under the lock.
+    /// `unknown_server` for a name no server holds. `not_ready` for a server that has not ended.
+    fn ended_files(&self, name: &str) -> Result<EndedFiles, ProtocolError> {
+        let table = self.lock();
+        let entry = table.get(name).ok_or_else(unknown_server)?;
+        let record = &entry.record;
+        let state = &record.server.status.state;
+        if !ended(state) {
+            let message = format!("the server is {}", state_name(state));
+            return Err(error(ErrorCode::NotReady, message));
+        }
+        let globs = (record.package.as_ref())
+            .and_then(|p| Definition::parse(&p.definition).ok())
+            .map(|definition| definition.artifacts)
+            .unwrap_or_default();
+        let artifacts = Artifacts::new(
+            self.store.server_dir(name),
+            self.store.log_path(name),
+            globs,
+        );
+        Ok(EndedFiles {
+            artifacts,
+            stop: entry.stop.clone(),
+        })
+    }
+
+    /// Runs `read` on `files` off the async threads, without a mark that would hold off a
+    /// purge. So a purge and a spawn can put another server under `name` meanwhile, and what
+    /// `read` saw may belong to that one: then `unknown_server`, as the server read is gone.
+    /// `internal` when the task that runs `read` fails.
+    async fn read_ended<T: Send + 'static>(
+        &self,
+        name: &str,
+        files: EndedFiles,
+        read: impl FnOnce(&Artifacts) -> io::Result<T> + Send + 'static,
+    ) -> Result<io::Result<T>, ProtocolError> {
+        let artifacts = files.artifacts;
+        let read = tokio::task::spawn_blocking(move || read(&artifacts)).await;
+        let table = self.lock();
+        let entry = table.get(name).filter(|e| e.stop.same_channel(&files.stop));
+        if !entry.is_some_and(|e| ended(&e.record.server.status.state)) {
+            return Err(unknown_server());
+        }
+        read.map_err(|_| error(ErrorCode::Internal, "the task that reads the files failed"))
     }
 
     /// The console of a ready server.
@@ -1570,11 +1709,7 @@ fn spec_digest(spawn: &Spawn) -> String {
         add(name);
         add(value);
     }
-    sha.finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    lower_hex(sha.finish().as_ref())
 }
 
 /// The wall clock in Unix seconds. A clock before 1970 reads as 0.
@@ -1610,6 +1745,15 @@ fn setting_refused(refusal: SettingRefusal) -> String {
         SettingRefusal::BadValue(name) => {
             format!("the game does not admit that value for the setting {name}")
         }
+    }
+}
+
+/// What a failed read of a server's files says, without a path.
+fn read_failure(e: &io::Error) -> String {
+    if is_walk_too_large(e) {
+        e.to_string()
+    } else {
+        e.kind().to_string()
     }
 }
 

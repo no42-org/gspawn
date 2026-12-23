@@ -73,11 +73,52 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lines: Option<u32>,
     },
+    /// The files an ended server left: what its package's globs match, and its server log.
+    /// A server that has not ended answers `not_ready`.
+    Artifacts { name: String },
+    /// Send one artifact of an ended server to `url` with HTTP PUT. The reply comes at once,
+    /// the outcome follows as one `upload_done` event.
+    Upload {
+        name: String,
+        /// A name the `artifacts` listing returns now.
+        artifact: String,
+        url: UploadUrl,
+    },
+}
+
+/// Where an upload goes: an `http` or `https` URL. Whatever grants access to the store is in it.
+// The URL is a secret, so Debug prints `UploadUrl(..)` and nothing of it.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct UploadUrl(String);
+
+impl UploadUrl {
+    pub fn new(url: impl Into<String>) -> UploadUrl {
+        UploadUrl(url.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for UploadUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UploadUrl(..)")
+    }
 }
 
 /// The `type` of each `Call`. Every `Call` wire test goes through `parse`, which keeps this complete.
-const CALLS: [&str; 7] = [
-    "list", "spawn", "stop", "purge", "command", "status", "logs",
+const CALLS: [&str; 9] = [
+    "list",
+    "spawn",
+    "stop",
+    "purge",
+    "command",
+    "status",
+    "logs",
+    "artifacts",
+    "upload",
 ];
 
 /// What a `spawn` asks for: the server's spec and the text of its config file.
@@ -243,15 +284,28 @@ impl Call {
                     "max_lifetime_secs must be 60 to 604800",
                 ),
             ],
-            Call::Stop { name } | Call::Purge { name } | Call::Status { name } => {
-                &[(is_server_ref(name), NAME_LIMIT)]
-            }
+            Call::Stop { name }
+            | Call::Purge { name }
+            | Call::Status { name }
+            | Call::Artifacts { name } => &[(is_server_ref(name), NAME_LIMIT)],
             Call::Command { name, command } => &[
                 (is_server_ref(name), NAME_LIMIT),
                 (
                     (1..=1024).contains(&command.len()) && !has_control(command),
                     "command must be 1 to 1024 bytes without control characters",
                 ),
+            ],
+            Call::Upload {
+                name,
+                artifact,
+                url,
+            } => &[
+                (is_server_ref(name), NAME_LIMIT),
+                (
+                    (1..=255).contains(&artifact.len()) && !has_control(artifact),
+                    "artifact must be 1 to 255 bytes without control characters",
+                ),
+                (is_upload_url(url.as_str()), URL_LIMIT),
             ],
             Call::Logs { name, lines } => &[
                 (is_server_ref(name), NAME_LIMIT),
@@ -269,6 +323,15 @@ impl Call {
 }
 
 const NAME_LIMIT: &str = "name must be a server name";
+const URL_LIMIT: &str =
+    "url must start with http:// or https:// and be at most 2048 bytes without control characters";
+
+/// A URL the agent may try to parse for an upload. The agent parses it fully.
+fn is_upload_url(url: &str) -> bool {
+    url.len() <= 2048
+        && !has_control(url)
+        && (url.starts_with("http://") || url.starts_with("https://"))
+}
 
 /// The first 64 characters of an unknown `type`, with control characters escaped,
 /// so the broker's text cannot reach a log or a terminal raw.
@@ -448,6 +511,130 @@ mod tests {
             request(1, call),
             json!({"type": "logs", "id": 1, "name": "duel-1", "lines": 200}),
         );
+    }
+
+    #[test]
+    fn artifacts_request_wire_format() {
+        let call = Call::Artifacts {
+            name: "duel-1".into(),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "artifacts", "id": 1, "name": "duel-1"}),
+        );
+    }
+
+    #[test]
+    fn artifacts_takes_a_server_name() {
+        let reply = answer(&json!({"type": "artifacts", "id": 9, "name": "s/1"}));
+        assert_eq!(
+            reply.outcome,
+            Outcome::Error(ProtocolError {
+                code: ErrorCode::BadRequest,
+                message: format!("bad artifacts request: {NAME_LIMIT}"),
+            })
+        );
+        let frame = json!({"type": "artifacts", "id": 9, "name": "unmanaged.0123456789ab"});
+        assert!(BrokerMessage::parse(&frame.to_string()).is_ok());
+    }
+
+    /// An upload of `baseoa/games.log` of `duel-1` to `url`, as a frame with the `id` 9.
+    fn upload_with(url: &str) -> Value {
+        json!({"type": "upload", "id": 9, "name": "duel-1", "artifact": "baseoa/games.log",
+               "url": url})
+    }
+
+    #[test]
+    fn upload_request_wire_format() {
+        let call = Call::Upload {
+            name: "duel-1".into(),
+            artifact: "baseoa/games.log".into(),
+            url: UploadUrl::new("https://store.example.org/put/abc"),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "upload", "id": 1, "name": "duel-1", "artifact": "baseoa/games.log",
+                   "url": "https://store.example.org/put/abc"}),
+        );
+        assert!(CALLS.contains(&"upload"));
+    }
+
+    #[test]
+    fn an_upload_in_debug_output_hides_the_url() {
+        let url = "https://marker-host.example.org/marker-path?sig=marker-query";
+        let call = Call::Upload {
+            name: "duel-1".into(),
+            artifact: "baseoa/games.log".into(),
+            url: UploadUrl::new(url),
+        };
+        let shown = format!("{call:?}");
+        assert!(shown.contains("UploadUrl(..)"), "{shown}");
+        for marker in ["marker-host", "marker-path", "marker-query"] {
+            assert!(!shown.contains(marker), "{shown}");
+        }
+        assert_eq!(UploadUrl::new(url).as_str(), url);
+    }
+
+    #[test]
+    fn upload_limits_the_url_without_repeating_it() {
+        let long = format!("https://store.example.org/{}", "u".repeat(2049 - 26));
+        assert_eq!(long.len(), 2049);
+        let refused = [
+            long.clone(),
+            "https://store.example.org/a\nb".to_string(),
+            "https://store.example.org/a\u{7f}b".to_string(),
+            "ftp://x".to_string(),
+            "store.example.org/x".to_string(),
+        ];
+        for url in &refused {
+            let reply = answer(&upload_with(url));
+            assert_eq!(
+                reply.outcome,
+                Outcome::Error(ProtocolError {
+                    code: ErrorCode::BadRequest,
+                    message: format!("bad upload request: {URL_LIMIT}"),
+                }),
+                "{url:?}"
+            );
+        }
+        for url in [
+            &long[..2048],
+            "http://store.example.org/x",
+            "https://store.example.org/put/abc?sig=1",
+        ] {
+            let parsed = BrokerMessage::parse(&upload_with(url).to_string());
+            assert!(parsed.is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn upload_limits_the_artifact_and_the_name() {
+        let with = |artifact: &str| {
+            let mut frame = upload_with("https://store.example.org/x");
+            frame["artifact"] = json!(artifact);
+            frame
+        };
+        let long = "a".repeat(256);
+        for artifact in ["", &long, "games\n.log", "games\u{1b}.log"] {
+            let reply = answer(&with(artifact));
+            assert_eq!(
+                reply.outcome,
+                Outcome::Error(ProtocolError {
+                    code: ErrorCode::BadRequest,
+                    message: "bad upload request: artifact must be 1 to 255 bytes \
+                              without control characters"
+                        .into(),
+                }),
+                "{artifact:?}"
+            );
+        }
+        for artifact in [&long[..255], "server.log", "baseoa/games.log"] {
+            let parsed = BrokerMessage::parse(&with(artifact).to_string());
+            assert!(parsed.is_ok(), "{artifact}");
+        }
+        let mut frame = with("server.log");
+        frame["name"] = json!("s/1");
+        assert_answer(&frame, ErrorCode::BadRequest);
     }
 
     #[test]

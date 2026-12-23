@@ -14,6 +14,7 @@ mod enroll;
 mod session;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod uploads;
 
 use std::io;
 use std::net::SocketAddr;
@@ -21,12 +22,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gspawn_protocol::{Call, Event, Hello, Outcome, Reply};
+use gspawn_protocol::{Call, Event, Hello, Outcome, Reply, UploadUrl};
 use tokio::sync::{broadcast, watch};
 
 use accept::Acceptor;
 use enroll::Enrollment;
 use session::Sessions;
+use uploads::Uploads;
 
 /// Capacity of the event channel. A receiver that falls further behind loses the oldest events.
 const EVENT_BACKLOG: usize = 1024;
@@ -41,16 +43,20 @@ pub struct DevBrokerOptions {
     pub tls: Option<TlsFiles>,
     /// How long [`DevBroker::request`] waits for a reply.
     pub request_timeout: Duration,
+    /// Where received uploads are written. `None` answers 404 on the upload path.
+    pub uploads: Option<PathBuf>,
 }
 
 impl Default for DevBrokerOptions {
-    /// Listens on a free port of 127.0.0.1 with token `t0ken`, no TLS and a 30 second timeout.
+    /// Listens on a free port of 127.0.0.1 with token `t0ken`, no TLS, a 30 second timeout
+    /// and no uploads.
     fn default() -> Self {
         DevBrokerOptions {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             token: "t0ken".into(),
             tls: None,
             request_timeout: Duration::from_secs(30),
+            uploads: None,
         }
     }
 }
@@ -80,6 +86,14 @@ pub enum BrokerEvent {
     Rejected { why: String },
     /// A frame from an agent could not be used. `why` never repeats the frame.
     Dropped { agent_id: String, why: String },
+    /// A PUT on a ticket was written to `path`.
+    Uploaded {
+        server: String,
+        artifact: String,
+        size_bytes: u64,
+        sha256: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -103,6 +117,8 @@ struct Shared {
     events: broadcast::Sender<BrokerEvent>,
     enrollment: Enrollment,
     sessions: Sessions,
+    /// `None` without an uploads directory.
+    uploads: Option<Uploads>,
 }
 
 /// Router state: the broker, and the signal that ends the run serving this router.
@@ -117,11 +133,17 @@ impl DevBroker {
     /// With `tls: Some(..)` it serves HTTPS and WSS.
     /// A certificate or key file that is missing or holds no usable PEM
     /// gives an `InvalidInput` error naming the file.
+    /// An uploads directory that is missing is created.
     pub async fn start(options: DevBrokerOptions) -> io::Result<DevBroker> {
         let events = broadcast::channel(EVENT_BACKLOG).0;
+        let uploads = options
+            .uploads
+            .map(|dir| Uploads::open(dir, events.clone()))
+            .transpose()?;
         let shared = Arc::new(Shared {
             enrollment: Enrollment::new(options.token, events.clone()),
             sessions: Sessions::new(events.clone(), options.request_timeout),
+            uploads,
             events,
         });
         let acceptor =
@@ -132,6 +154,14 @@ impl DevBroker {
     /// The address the broker listens on, with the real port when port 0 was asked for.
     pub fn addr(&self) -> SocketAddr {
         self.acceptor.addr()
+    }
+
+    /// A URL that takes a PUT for this artifact, or `None` without an uploads directory.
+    /// Each call issues a new ticket. The broker writes what it receives into the uploads
+    /// directory and reports it as [`BrokerEvent::Uploaded`].
+    pub fn upload_url(&self, server: &str, artifact: &str) -> Option<UploadUrl> {
+        let base = format!("{}://{}", self.acceptor.scheme(), self.addr());
+        Some(self.shared.uploads.as_ref()?.issue(&base, server, artifact))
     }
 
     /// Broker events in order. Each call returns a fresh receiver that sees later events only.

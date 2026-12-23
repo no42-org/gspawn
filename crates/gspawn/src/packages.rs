@@ -6,6 +6,7 @@
 //! The contract of a game package: the definition its image carries, the names a package
 //! goes by and the registries an agent trusts.
 
+use crate::artifacts::Globs;
 use crate::containers::{ContainerError, Containers, Image};
 use crate::printable::printable;
 use crate::store::Packaged;
@@ -28,6 +29,8 @@ pub struct Definition {
     pub data_dir: String,
     /// Where the broker's config text is written, relative to the server directory.
     pub config_path: PathBuf,
+    /// The files the server leaves behind, relative to the server directory.
+    pub artifacts: Globs,
     /// Absolute path in the container where the agent's own config file is mounted read-only.
     pub agent_config_mount: String,
     pub ready_command: String,
@@ -233,12 +236,14 @@ impl Definition {
         if raw.password_line.matches("{password}").count() != 1 {
             return Err("needs exactly one {password} in password_line".into());
         }
+        let artifacts = Globs::parse(&raw.artifacts)?;
         Ok(Definition {
             console,
             ports: raw.ports.first..=raw.ports.last,
             user,
             data_dir: raw.data_dir,
             config_path: raw.config_path,
+            artifacts,
             agent_config_mount: raw.agent_config_mount,
             ready_command: raw.ready_command,
             quit_command: raw.quit_command,
@@ -258,6 +263,8 @@ struct Raw {
     user: String,
     data_dir: String,
     config_path: PathBuf,
+    #[serde(default)]
+    artifacts: Vec<String>,
     agent_config_mount: String,
     ready_command: String,
     quit_command: String,
@@ -528,6 +535,29 @@ command = ["/bin/arena", "--port", "{port}"]
         let definition = Definition::parse(OPENARENA).unwrap();
         assert_eq!(definition.ports, 27960..=27999);
         assert_eq!(definition.user, (10001, 10001));
+        assert!(definition.artifacts.matches("baseoa/games.log"));
+    }
+
+    #[test]
+    fn a_definition_without_artifacts_has_none() {
+        let definition = Definition::parse(VALID).unwrap();
+        assert_eq!(definition.artifacts, Globs::default());
+    }
+
+    #[test]
+    fn a_definition_carries_its_artifacts() {
+        let text = format!("{VALID}\nartifacts = [\"logs/*.log\", \"demos/**\"]\n");
+        let definition = Definition::parse(&text).unwrap();
+        assert!(definition.artifacts.matches("logs/a.log"));
+        assert!(definition.artifacts.matches("demos/x/y"));
+        assert!(!definition.artifacts.matches("logs/a.txt"));
+    }
+
+    #[test]
+    fn a_refused_glob_makes_the_definition_unreadable() {
+        let text = format!("{VALID}\nartifacts = [\"../x\"]\n");
+        let reason = Definition::parse(&text).err().expect("a refusal");
+        assert!(reason.starts_with("has an artifacts glob"), "{reason}");
     }
 
     #[test]

@@ -237,7 +237,8 @@ async fn serve(
             Some(reply) = replies.recv() => text(&AgentMessage::Reply(reply)),
             event = events.recv() => match event {
                 Ok(event) => text(&AgentMessage::Event(event)),
-                // The next hello carries the current state, so a reconnect loses nothing.
+                // The next hello carries every server's state, so no `server_state` is lost.
+                // A dropped `upload_done` is lost, which the protocol tells the broker.
                 Err(RecvError::Lagged(missed)) => {
                     return format!("the link fell {missed} events behind");
                 }

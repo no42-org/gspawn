@@ -83,6 +83,18 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
                     .await
                     .map(|lines| ReplyBody::Logs { lines })
             }
+            Call::Artifacts { name } => servers
+                .artifacts(&name)
+                .await
+                .map(|(artifacts, more)| ReplyBody::Artifacts { artifacts, more }),
+            Call::Upload {
+                name,
+                artifact,
+                url,
+            } => servers
+                .upload(&name, &artifact, &url)
+                .await
+                .map(|()| ReplyBody::Upload),
         };
         match body {
             Ok(body) => Outcome::Result(body),
@@ -101,6 +113,8 @@ mod tests {
     use crate::servers::fakes::{FakeConsoles, FakeContainers, GAME};
     use crate::servers::{Servers, ServersOptions};
     use crate::store::Store;
+    use crate::tls::Trust;
+    use crate::uploads::Uploads;
 
     type TestAgent = Agent<FakeContainers, FakeConsoles>;
 
@@ -126,6 +140,7 @@ mod tests {
             max_servers: max_servers(&config, &host),
             address: "192.0.2.10".into(),
             keep_ended: std::time::Duration::from_secs(4 * 60 * 60),
+            uploads: Uploads::new(&Trust::new(None).unwrap()),
         };
         let servers = Servers::with_port_check(
             options,
@@ -195,6 +210,52 @@ mod tests {
             matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::UnknownServer),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_artifacts_request_is_answered_by_the_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(root.path()).await;
+        spawn(&agent).await;
+        let call = Call::Artifacts {
+            name: "match-7".into(),
+        };
+        let outcome = agent.handle(Request { id: 2, call }).await;
+        // The server is known, and has not ended.
+        assert!(
+            matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::NotReady),
+            "{outcome:?}"
+        );
+        let call = Call::Artifacts {
+            name: "match-8".into(),
+        };
+        let outcome = agent.handle(Request { id: 3, call }).await;
+        assert!(
+            matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::UnknownServer),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_request_is_answered_by_the_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(root.path()).await;
+        spawn(&agent).await;
+        for (name, code) in [
+            ("match-7", ErrorCode::NotReady),
+            ("match-8", ErrorCode::UnknownServer),
+        ] {
+            let call = Call::Upload {
+                name: name.into(),
+                artifact: "server.log".into(),
+                url: gspawn_protocol::UploadUrl::new("https://store.example.org/put/abc"),
+            };
+            let outcome = agent.handle(Request { id: 2, call }).await;
+            assert!(
+                matches!(&outcome, Outcome::Error(e) if e.code == code),
+                "{outcome:?}"
+            );
+        }
     }
 
     #[tokio::test]

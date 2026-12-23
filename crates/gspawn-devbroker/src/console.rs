@@ -5,8 +5,8 @@
 
 //! The text a person sees at the dev broker: event lines and command answers.
 
-use gspawn_protocol::{Call, Event, Outcome, ReplyBody, Server, Spawn};
-use std::collections::BTreeMap;
+use gspawn_protocol::{Call, Event, Outcome, ReplyBody, Server, Spawn, UploadOutcome};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{BrokerEvent, DevBroker, RequestError};
 
@@ -25,6 +25,11 @@ const HELP: &str = "commands:
   cmd <agent_id> <name> <command...>
                      run a console command on a ready server
   status <agent_id> <name>
+  artifacts <agent_id> <name>
+                     list the files an ended server left, with size and SHA-256
+  upload <agent_id> <name> <artifact>
+                     have the agent send one of those files to this broker.
+                     Needs --uploads
   help               show this text";
 
 /// The longest single piece of agent text shown, in characters.
@@ -65,31 +70,118 @@ fn shown_reply(text: &str) -> String {
     sanitise(text, MAX_REPLY, true)
 }
 
-/// One entry for an event, without a trailing newline.
-/// An agent event is several lines: the state, then each detail the agent sent.
-pub fn describe(event: &BrokerEvent) -> String {
-    match event {
-        BrokerEvent::Enrolled { agent_id } => format!("enrolled {agent_id}"),
-        BrokerEvent::Connected { hello } => format!(
-            "connected {} (agent {}, protocol {}, {}, {} cores, {} bytes of memory)",
-            hello.agent_id,
-            shown(&hello.agent_version),
-            hello.protocol,
-            shown(&hello.arch),
-            hello.cores,
-            hello.memory_bytes
-        ),
-        BrokerEvent::Disconnected { agent_id } => format!("disconnected {agent_id}"),
-        BrokerEvent::Reply { agent_id, reply } => format!(
-            "reply from {agent_id}: {}",
-            shown_reply(&serde_json::to_string(reply).expect("replies serialise"))
-        ),
-        BrokerEvent::Agent {
-            agent_id,
-            event: Event::ServerState { server },
-        } => describe_server(agent_id, server),
-        BrokerEvent::Rejected { why } => format!("rejected a connection: {why}"),
-        BrokerEvent::Dropped { agent_id, why } => format!("dropped a frame from {agent_id}: {why}"),
+/// Turns broker events into the text a person sees.
+/// It pairs each file the broker received with the agent's `upload_done` for it,
+/// and says whether the two SHA-256 agree.
+#[derive(Default)]
+pub struct Describer {
+    /// The half of a pair seen first, by server and artifact.
+    unpaired: HashMap<(String, String), Half>,
+}
+
+/// One side of an upload, with its SHA-256.
+enum Half {
+    /// The file the broker wrote.
+    Received(String),
+    /// What the agent reported as sent.
+    Reported(String),
+}
+
+impl Describer {
+    /// One entry for an event, without a trailing newline.
+    /// An agent event is several lines: the state, then each detail the agent sent.
+    /// A received file and its `upload_done` come in either order.
+    /// The second of the two gets a line that compares them.
+    pub fn describe(&mut self, event: &BrokerEvent) -> String {
+        match event {
+            BrokerEvent::Enrolled { agent_id } => format!("enrolled {agent_id}"),
+            BrokerEvent::Connected { hello } => format!(
+                "connected {} (agent {}, protocol {}, {}, {} cores, {} bytes of memory)",
+                hello.agent_id,
+                shown(&hello.agent_version),
+                hello.protocol,
+                shown(&hello.arch),
+                hello.cores,
+                hello.memory_bytes
+            ),
+            BrokerEvent::Disconnected { agent_id } => format!("disconnected {agent_id}"),
+            BrokerEvent::Reply { agent_id, reply } => format!(
+                "reply from {agent_id}: {}",
+                shown_reply(&serde_json::to_string(reply).expect("replies serialise"))
+            ),
+            BrokerEvent::Agent {
+                agent_id,
+                event: Event::ServerState { server },
+            } => describe_server(agent_id, server),
+            BrokerEvent::Agent {
+                agent_id,
+                event:
+                    Event::UploadDone {
+                        name,
+                        artifact,
+                        outcome,
+                    },
+            } => {
+                let key = (name.clone(), artifact.clone());
+                let (name, artifact) = (shown(name), shown(artifact));
+                match outcome {
+                    UploadOutcome::Sent { size_bytes, sha256 } => {
+                        let line = format!(
+                            "{agent_id}: {name} sent {artifact}: {size_bytes} bytes, sha256 {}",
+                            shown(sha256)
+                        );
+                        self.paired(line, key, Half::Reported(sha256.clone()))
+                    }
+                    UploadOutcome::Failed { error } => {
+                        // A file received before it does not belong to a later upload.
+                        self.unpaired.remove(&key);
+                        format!(
+                            "{agent_id}: {name} failed to send {artifact}: {}",
+                            shown(error)
+                        )
+                    }
+                }
+            }
+            BrokerEvent::Rejected { why } => format!("rejected a connection: {why}"),
+            BrokerEvent::Dropped { agent_id, why } => {
+                format!("dropped a frame from {agent_id}: {why}")
+            }
+            BrokerEvent::Uploaded {
+                server,
+                artifact,
+                size_bytes,
+                sha256,
+                path,
+            } => {
+                let line = format!(
+                    "received {} of {}: {size_bytes} bytes, sha256 {sha256}, in {}",
+                    shown(artifact),
+                    shown(server),
+                    shown(&path.display().to_string())
+                );
+                let key = (server.clone(), artifact.clone());
+                self.paired(line, key, Half::Received(sha256.clone()))
+            }
+        }
+    }
+
+    /// `line`, and a line that compares `half` with the other half of its pair
+    /// when that came first. Otherwise `half` waits for its other half under `key`,
+    /// the server and the artifact.
+    fn paired(&mut self, line: String, key: (String, String), half: Half) -> String {
+        let (received, reported) = match (self.unpaired.remove(&key), half) {
+            (Some(Half::Received(received)), Half::Reported(reported))
+            | (Some(Half::Reported(reported)), Half::Received(received)) => (received, reported),
+            (_, half) => {
+                self.unpaired.insert(key, half);
+                return line;
+            }
+        };
+        if received == reported {
+            format!("{line}\n  the received file has the reported sha256")
+        } else {
+            format!("{line}\n  the received file differs from the reported sha256")
+        }
     }
 }
 
@@ -197,6 +289,42 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                     .join("\n"),
                 answer => shown_answer(agent_id, answer),
             }
+        }
+        ["artifacts", agent_id, name] => {
+            let call = Call::Artifacts {
+                name: (*name).into(),
+            };
+            match broker.request(agent_id, call).await {
+                Ok(Outcome::Result(ReplyBody::Artifacts { artifacts, more })) => {
+                    let mut lines: Vec<String> = artifacts
+                        .iter()
+                        .map(|a| {
+                            let (name, sha256) = (shown(&a.name), shown(&a.sha256));
+                            format!("{name}  {} bytes  sha256 {sha256}", a.size_bytes)
+                        })
+                        .collect();
+                    if more {
+                        lines.push("and more files, which the agent does not list".into());
+                    }
+                    if lines.is_empty() {
+                        "no artifacts".into()
+                    } else {
+                        lines.join("\n")
+                    }
+                }
+                answer => shown_answer(agent_id, answer),
+            }
+        }
+        ["upload", agent_id, name, artifact] => {
+            let Some(url) = broker.upload_url(name, artifact) else {
+                return "this broker takes no uploads. Start it with --uploads <dir>".into();
+            };
+            let call = Call::Upload {
+                name: (*name).into(),
+                artifact: (*artifact).into(),
+                url,
+            };
+            ask(broker, agent_id, call).await
         }
         ["status", agent_id, name] => {
             let call = Call::Status {

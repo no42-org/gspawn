@@ -21,8 +21,12 @@ use bollard::query_parameters::{
     TagImageOptionsBuilder,
 };
 use gspawn::containers::LABEL_AGENT;
-use gspawn_devbroker::DevBroker;
-use gspawn_protocol::{Call, EndReason, ErrorCode, Outcome, ReplyBody, ServerState, Spawn};
+use gspawn_devbroker::{BrokerEvent, DevBroker};
+use gspawn_protocol::{
+    Artifact, Call, EndReason, ErrorCode, Event, Outcome, ReplyBody, ServerState, Spawn,
+    UploadOutcome,
+};
+use tokio::sync::broadcast::Receiver;
 
 mod common;
 use common::{AgentProcess, NO_DOCKER, next_hello, start_broker, wait_for_state};
@@ -717,6 +721,11 @@ async fn a_purged_server_is_gone() {
         inspect(&container).await.is_none(),
         "Docker has no container of the server"
     );
+    let call = Call::Artifacts { name: name.clone() };
+    assert_eq!(
+        error_code(request(&broker, &agent, call).await),
+        ErrorCode::UnknownServer
+    );
 
     // The name is free again, also for another config.
     let mut events = broker.events();
@@ -778,4 +787,122 @@ async fn an_exited_container_without_a_record_is_removed() {
     })
     .await;
     assert!(removed.is_ok(), "the agent removed the stray container");
+}
+
+/// The `artifacts` listing of a server.
+async fn artifacts(broker: &DevBroker, agent: &AgentProcess, name: &str) -> Vec<Artifact> {
+    let call = Call::Artifacts { name: name.into() };
+    match result(request(broker, agent, call).await) {
+        ReplyBody::Artifacts { artifacts, more } => {
+            assert!(!more);
+            artifacts
+        }
+        other => panic!("expected an artifacts reply, got {other:?}"),
+    }
+}
+
+/// An upload of `artifact` of the server `name` to the broker.
+fn upload_call(broker: &DevBroker, name: &str, artifact: &str) -> Call {
+    Call::Upload {
+        name: name.into(),
+        artifact: artifact.into(),
+        url: broker.upload_url(name, artifact).unwrap(),
+    }
+}
+
+/// What the agent reported as sent and what the broker received, for one upload:
+/// the SHA-256 of `upload_done`, and the SHA-256 and the path of `Uploaded`.
+async fn uploaded(
+    events: &mut Receiver<BrokerEvent>,
+    name: &str,
+    artifact: &str,
+) -> (String, (String, PathBuf)) {
+    let (mut reported, mut received) = (None, None);
+    let both = tokio::time::timeout(EVENT_WITHIN, async {
+        while reported.is_none() || received.is_none() {
+            match events.recv().await.unwrap() {
+                BrokerEvent::Agent {
+                    event:
+                        Event::UploadDone {
+                            name: n,
+                            artifact: a,
+                            outcome,
+                        },
+                    ..
+                } if n == name && a == artifact => match outcome {
+                    UploadOutcome::Sent { sha256, .. } => reported = Some(sha256),
+                    UploadOutcome::Failed { error } => panic!("{artifact}: {error}"),
+                },
+                BrokerEvent::Uploaded {
+                    server,
+                    artifact: a,
+                    sha256,
+                    path,
+                    ..
+                } if server == name && a == artifact => received = Some((sha256, path)),
+                _ => {}
+            }
+        }
+    });
+    both.await
+        .unwrap_or_else(|_| panic!("no upload of {artifact} in time"));
+    (reported.unwrap(), received.unwrap())
+}
+
+fn sha256_of(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_artifacts_of_a_stopped_server_are_listed_and_uploaded() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let name = spawn_ready(&broker, &agent, "k-artifacts").await;
+    stop(&broker, &agent, &name).await;
+
+    let listed = artifacts(&broker, &agent, &name).await;
+    let names: Vec<&str> = listed.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["baseoa/games.log", "server.log"]);
+    for artifact in &listed {
+        let mut events = broker.events();
+        let call = upload_call(&broker, &name, &artifact.name);
+        assert_eq!(
+            result(request(&broker, &agent, call).await),
+            ReplyBody::Upload
+        );
+        let (reported, (received, path)) = uploaded(&mut events, &name, &artifact.name).await;
+        assert_eq!(reported, artifact.sha256, "{}", artifact.name);
+        assert_eq!(received, artifact.sha256, "{}", artifact.name);
+        assert_eq!(sha256_of(&path), artifact.sha256, "{}", artifact.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_artifact_request_of_a_running_server_is_refused() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let name = spawn_ready(&broker, &agent, "k-running").await;
+
+    let call = Call::Artifacts { name: name.clone() };
+    assert_eq!(
+        error_code(request(&broker, &agent, call).await),
+        ErrorCode::NotReady
+    );
+    let call = upload_call(&broker, &name, "server.log");
+    assert_eq!(
+        error_code(request(&broker, &agent, call).await),
+        ErrorCode::NotReady
+    );
+
+    stop(&broker, &agent, &name).await;
+    let call = upload_call(&broker, &name, CONFIG_PATH);
+    assert_eq!(
+        error_code(request(&broker, &agent, call).await),
+        ErrorCode::UnknownArtifact
+    );
 }

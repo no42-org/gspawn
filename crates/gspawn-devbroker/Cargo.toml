@@ -11,16 +11,18 @@ license.workspace = true
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
 clap.workspace = true
+futures-util.workspace = true
 gspawn-protocol.workspace = true
 hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
 rand.workspace = true
 rcgen = { workspace = true, optional = true }
+ring = "0.17.14"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-std", "io-util", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-std", "io-util", "signal"] }
 tokio-rustls.workspace = true
 
 [features]
@@ -30,6 +32,5 @@ testing = ["dep:rcgen"]
 [dev-dependencies]
 gspawn-devbroker = { path = ".", features = ["testing"] }
 tempfile.workspace = true
-futures-util.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true

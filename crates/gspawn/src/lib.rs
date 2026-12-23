@@ -6,10 +6,13 @@
 //! The gspawn agent library.
 
 pub mod agent;
+pub mod artifacts;
+pub mod beneath;
 pub mod config;
 pub mod console;
 pub mod containers;
 pub mod enroll;
+mod hex;
 pub mod host;
 pub mod link;
 pub mod packages;
@@ -18,3 +21,4 @@ pub mod servers;
 pub mod store;
 pub mod tls;
 pub mod up;
+pub mod uploads;

@@ -4,6 +4,7 @@
  */
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -798,8 +799,180 @@ fn a_reply_event_is_escaped_and_capped_when_described() {
             }),
         },
     };
-    let line = gspawn_devbroker::console::describe(&event);
+    let line = gspawn_devbroker::console::Describer::default().describe(&event);
     assert!(line.contains("a\\u{7f}\\u{9b}[2Jb"), "{}", &line[..120]);
     assert!(!line.chars().any(char::is_control));
     assert!(line.chars().count() < 25_000);
+}
+
+/// A broker that writes the uploads it receives into `dir`.
+async fn start_uploads(dir: &Path) -> DevBroker {
+    DevBroker::start(DevBrokerOptions {
+        token: TOKEN.into(),
+        uploads: Some(dir.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+async fn put(url: &str, body: impl Into<reqwest::Body>) -> reqwest::StatusCode {
+    client().put(url).body(body).send().await.unwrap().status()
+}
+
+/// The next `Uploaded` event.
+async fn next_uploaded(events: &mut Receiver<BrokerEvent>) -> BrokerEvent {
+    loop {
+        let event = next_event(events).await;
+        if matches!(event, BrokerEvent::Uploaded { .. }) {
+            return event;
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_put_on_a_ticket_is_written_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = start_uploads(dir.path()).await;
+    let mut events = broker.events();
+    let url = broker.upload_url("s-1", "baseoa/games.log").unwrap();
+    let ticket = url.as_str().rsplit('/').next().unwrap().to_owned();
+    let body: Vec<u8> = (0..8 << 20).map(|i: u32| (i % 251) as u8).collect();
+
+    assert_eq!(put(url.as_str(), body.clone()).await, 200);
+    let BrokerEvent::Uploaded {
+        server,
+        artifact,
+        size_bytes,
+        sha256,
+        path,
+    } = next_uploaded(&mut events).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (server.as_str(), artifact.as_str()),
+        ("s-1", "baseoa/games.log")
+    );
+    assert_eq!(size_bytes, body.len() as u64);
+    assert_eq!(sha256, sha256_hex(&body));
+    let name = format!("{ticket}-s-1-baseoa_games.log");
+    assert_eq!(path, dir.path().join(&name));
+    assert_eq!(std::fs::read(&path).unwrap(), body);
+    // No temporary file is left behind.
+    assert_eq!(names_in(dir.path()), std::slice::from_ref(&name));
+
+    // A ticket takes another PUT, and the last one wins.
+    assert_eq!(put(url.as_str(), "again").await, 200);
+    next_uploaded(&mut events).await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"again");
+    assert_eq!(names_in(dir.path()), [name]);
+}
+
+/// The status line of a raw PUT of one byte on `path`, which no URL parser has touched.
+async fn raw_put(addr: SocketAddr, path: &str) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+    );
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(WAIT, tcp.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response.lines().next().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn a_put_without_a_ticket_is_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = start_uploads(dir.path()).await;
+    let url = broker.upload_url("s-1", "server.log").unwrap();
+    let (base, ticket) = url.as_str().rsplit_once('/').unwrap();
+    let (prefix, token) = base.rsplit_once('/').unwrap();
+    let wrong_token = format!("{prefix}/{}/{ticket}", "x".repeat(token.len()));
+    let unknown_ticket = format!("{base}/999");
+    for url in [wrong_token, unknown_ticket] {
+        assert_eq!(put(&url, "x").await, 404, "{url}");
+    }
+    let dotted = format!("/uploads/{token}/../x");
+    assert_eq!(
+        raw_put(broker.addr(), &dotted).await,
+        "HTTP/1.1 404 Not Found"
+    );
+    assert!(names_in(dir.path()).is_empty());
+
+    let without = start().await;
+    let path = format!("/uploads/{token}/{ticket}");
+    let url = format!("http://{}{path}", without.addr());
+    assert_eq!(put(&url, "x").await, 404);
+    assert!(without.upload_url("s-1", "server.log").is_none());
+}
+
+#[tokio::test]
+async fn no_part_of_the_request_becomes_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = start_uploads(dir.path()).await;
+    let mut events = broker.events();
+    let url = broker.upload_url("s-1", "../../etc/passwd").unwrap();
+    assert_eq!(put(url.as_str(), "x").await, 200);
+    let BrokerEvent::Uploaded { path, .. } = next_uploaded(&mut events).await else {
+        unreachable!()
+    };
+    assert_eq!(path.parent(), Some(dir.path()));
+    let ticket = url.as_str().rsplit('/').next().unwrap();
+    assert_eq!(
+        names_in(dir.path()),
+        [format!("{ticket}-s-1-.._.._etc_passwd")]
+    );
+}
+
+#[tokio::test]
+async fn the_upload_url_is_https_when_the_broker_serves_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::write_to(dir.path());
+    let uploads = dir.path().join("uploads");
+    let broker = DevBroker::start(DevBrokerOptions {
+        token: TOKEN.into(),
+        tls: Some(TlsFiles {
+            cert: pki.server.cert.clone(),
+            key: pki.server.key.clone(),
+        }),
+        uploads: Some(uploads.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let url = broker.upload_url("s-1", "server.log").unwrap();
+    let base = format!("https://{}/uploads/", broker.addr());
+    assert!(url.as_str().starts_with(&base), "{}", url.as_str());
+    let response = tls_client(&pki).put(url.as_str()).body("x").send().await;
+    assert_eq!(response.unwrap().status(), 200);
+    assert_eq!(names_in(&uploads).len(), 1);
+
+    let plain = tempfile::tempdir().unwrap();
+    let broker = start_uploads(plain.path()).await;
+    let url = broker.upload_url("s-1", "server.log").unwrap();
+    let base = format!("http://{}/uploads/", broker.addr());
+    assert!(url.as_str().starts_with(&base), "{}", url.as_str());
 }

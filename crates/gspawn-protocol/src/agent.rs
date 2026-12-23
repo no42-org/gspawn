@@ -27,6 +27,32 @@ pub enum AgentMessage {
 pub enum Event {
     /// A server changed state. `server` is the whole server after the change.
     ServerState { server: Server },
+    /// An upload the broker asked for has ended. Sent once.
+    UploadDone {
+        name: String,
+        artifact: String,
+        #[serde(flatten)]
+        outcome: UploadOutcome,
+    },
+}
+
+/// How an upload ended: what was sent, or why it failed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum UploadOutcome {
+    /// The receiver answered with a status of 200 to 299.
+    Sent {
+        /// The number of bytes sent.
+        size_bytes: u64,
+        /// The SHA-256 of the bytes sent, hashed while sending, as 64 lower-case hex digits.
+        sha256: String,
+    },
+    /// The upload failed: no answer in time, a status outside 200 to 299, or a file the agent
+    /// could not send whole.
+    Failed {
+        /// One short line in the agent's words. It never holds the URL or a response body.
+        error: String,
+    },
 }
 
 /// What an agent tells the broker about itself when a connection opens.
@@ -89,6 +115,26 @@ pub enum ReplyBody {
     /// The newest lines of the server's log, oldest first, each cleaned as `log_tail` is.
     /// Empty when the server has no log.
     Logs { lines: Vec<String> },
+    /// The files the ended server left, sorted by name, at most 256.
+    Artifacts {
+        artifacts: Vec<Artifact>,
+        /// True when more than 256 files matched. Left out otherwise.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    /// The upload has begun. Its outcome follows as an `upload_done` event.
+    Upload,
+}
+
+/// One file an ended server left, as it was when the agent read it for the listing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Artifact {
+    /// The path below the server's directory, with `/`. `server.log` is the server log.
+    pub name: String,
+    /// The size of the file, in bytes.
+    pub size_bytes: u64,
+    /// The SHA-256 of the file's content, as 64 lower-case hex digits.
+    pub sha256: String,
 }
 
 /// Why the agent could not answer a request.
@@ -126,6 +172,8 @@ pub enum ErrorCode {
     Timeout,
     /// The game server refused the agent's console password.
     ConsoleLocked,
+    /// The ended server has no artifact of this name now.
+    UnknownArtifact,
     /// A code this version of the protocol does not know. Never sent.
     /// A receiver reads any value a newer peer adds as this one.
     #[serde(other)]
@@ -272,6 +320,81 @@ mod tests {
     }
 
     #[test]
+    fn artifacts_reply_wire_format() {
+        let body = ReplyBody::Artifacts {
+            artifacts: vec![
+                Artifact {
+                    name: "baseoa/games.log".into(),
+                    size_bytes: 18234,
+                    sha256: "9f2c".into(),
+                },
+                Artifact {
+                    name: "server.log".into(),
+                    size_bytes: 40961,
+                    sha256: "03ab".into(),
+                },
+            ],
+            more: false,
+        };
+        assert_wire(
+            result(6, body),
+            json!({"type": "reply", "id": 6, "result": {"kind": "artifacts", "artifacts": [
+                   {"name": "baseoa/games.log", "size_bytes": 18234, "sha256": "9f2c"},
+                   {"name": "server.log", "size_bytes": 40961, "sha256": "03ab"}]}}),
+        );
+    }
+
+    #[test]
+    fn an_artifacts_reply_says_more_only_when_true() {
+        let body = ReplyBody::Artifacts {
+            artifacts: vec![],
+            more: true,
+        };
+        assert_wire(
+            result(6, body),
+            json!({"type": "reply", "id": 6,
+                   "result": {"kind": "artifacts", "artifacts": [], "more": true}}),
+        );
+    }
+
+    #[test]
+    fn upload_reply_wire_format() {
+        assert_wire(
+            result(7, ReplyBody::Upload),
+            json!({"type": "reply", "id": 7, "result": {"kind": "upload"}}),
+        );
+    }
+
+    #[test]
+    fn upload_done_event_wire_format() {
+        let sent = Event::UploadDone {
+            name: "duel-1".into(),
+            artifact: "baseoa/games.log".into(),
+            outcome: UploadOutcome::Sent {
+                size_bytes: 18234,
+                sha256: "9f2c".into(),
+            },
+        };
+        assert_wire(
+            AgentMessage::Event(sent),
+            json!({"type": "upload_done", "name": "duel-1", "artifact": "baseoa/games.log",
+                   "size_bytes": 18234, "sha256": "9f2c"}),
+        );
+        let failed = Event::UploadDone {
+            name: "duel-1".into(),
+            artifact: "baseoa/games.log".into(),
+            outcome: UploadOutcome::Failed {
+                error: "the server answered 403".into(),
+            },
+        };
+        assert_wire(
+            AgentMessage::Event(failed),
+            json!({"type": "upload_done", "name": "duel-1", "artifact": "baseoa/games.log",
+                   "error": "the server answered 403"}),
+        );
+    }
+
+    #[test]
     fn error_reply_wire_format() {
         let msg = AgentMessage::Reply(Reply {
             id: 7,
@@ -300,6 +423,7 @@ mod tests {
             (ErrorCode::NotReady, "not_ready"),
             (ErrorCode::Timeout, "timeout"),
             (ErrorCode::ConsoleLocked, "console_locked"),
+            (ErrorCode::UnknownArtifact, "unknown_artifact"),
         ];
         for (code, wire) in codes {
             assert_eq!(serde_json::to_value(&code).unwrap(), json!(wire));

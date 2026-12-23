@@ -436,7 +436,8 @@ A setting sent with its default value differs from a setting left out.
 | --- | --- |
 | No server, or a `failed` one | Starts a new server. A `failed` server is dropped first, with its container and its files. |
 | A server with the same spec, in any other state | Creates nothing. The reply holds that server as it is now. |
-| A server with another spec, or an `unmanaged` one | Refuses with `name_conflict`. |
+| A server with another spec | Refuses with `name_conflict` and the message `the name is taken by a server with another spec`. |
+| An `unmanaged` server, with any spec | Refuses with `name_conflict` and the message `the name is taken by an unmanaged server`. |
 
 A `spawn` onto the name of a `failed` server waits until that server's task is over, at most 30 seconds, so its reply can come later than at once.
 Only one `spawn` at a time drops a failed server.

@@ -467,7 +467,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             let ours = dropped.is_some_and(|d| d.same_channel(&entry.stop));
             match server.status.state {
                 ServerState::Failed => {}
-                ServerState::Unmanaged => return Err(name_taken()),
+                ServerState::Unmanaged => return Err(name_taken_unmanaged()),
                 _ if entry.record.spec_digest == digest => {
                     return Ok(Placed::Taken(server.clone()));
                 }
@@ -1361,6 +1361,13 @@ fn unknown_server() -> ProtocolError {
 fn name_taken() -> ProtocolError {
     let message = "the name is taken by a server with another spec";
     error(ErrorCode::NameConflict, message)
+}
+
+fn name_taken_unmanaged() -> ProtocolError {
+    error(
+        ErrorCode::NameConflict,
+        "the name is taken by an unmanaged server",
+    )
 }
 
 fn cannot_drop() -> ProtocolError {

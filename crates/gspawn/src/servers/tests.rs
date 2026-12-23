@@ -898,6 +898,7 @@ async fn a_name_held_by_an_unmanaged_server_is_taken() {
     assert_eq!(listed[0].status.state, ServerState::Unmanaged);
     let refused = rig.servers.spawn(spec("match-1")).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::NameConflict);
+    assert_eq!(refused.message, "the name is taken by an unmanaged server");
 }
 
 #[tokio::test(start_paused = true)]
@@ -909,6 +910,7 @@ async fn a_container_without_a_record_keeps_the_name_of_its_label() {
     assert_eq!(listed[0].status.state, ServerState::Unmanaged);
     let refused = rig.servers.spawn(spec("match-1")).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::NameConflict);
+    assert_eq!(refused.message, "the name is taken by an unmanaged server");
     assert!(rig.calls(is_start).is_empty());
 }
 

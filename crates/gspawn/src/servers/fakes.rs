@@ -28,6 +28,7 @@ ready_command = "echo ready"
 quit_command = "quit"
 password_line = "pw {password}"
 command = ["/bin/arena", "--port", "{port}", "--mode", "{mode}", "--mod", "{mod}"]
+artifacts = ["baseoa/games.log"]
 
 [settings.mode]
 default = "ffa"

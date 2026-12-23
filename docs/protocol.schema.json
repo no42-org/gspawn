@@ -37,6 +37,31 @@
       ],
       "description": "A message the agent sends to the broker."
     },
+    "Artifact": {
+      "description": "One file an ended server left, as it was when the agent read it for the listing.",
+      "properties": {
+        "name": {
+          "description": "The path below the server's directory, with `/`. `server.log` is the server log.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The SHA-256 of the file's content, as 64 lower-case hex digits.",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "The size of the file, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "size_bytes",
+        "sha256"
+      ],
+      "type": "object"
+    },
     "BrokerMessage": {
       "anyOf": [
         {
@@ -557,6 +582,30 @@
             "lines"
           ],
           "type": "object"
+        },
+        {
+          "description": "The files the ended server left, sorted by name, at most 256.",
+          "properties": {
+            "artifacts": {
+              "items": {
+                "$ref": "#/$defs/Artifact"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "artifacts",
+              "type": "string"
+            },
+            "more": {
+              "description": "True when more than 256 files matched. Left out otherwise.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "artifacts"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -682,6 +731,23 @@
             },
             "type": {
               "const": "logs",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The files an ended server left: what its package's globs match, and its server log.\nA server that has not ended answers `not_ready`.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "artifacts",
               "type": "string"
             }
           },

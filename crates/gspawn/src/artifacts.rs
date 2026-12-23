@@ -5,6 +5,19 @@
 
 //! The files a server leaves behind, named by the globs of a package's `artifacts` key.
 
+use crate::beneath::Beneath;
+use gspawn_protocol::Artifact;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The name of the server log in a listing.
+pub const SERVER_LOG: &str = "server.log";
+/// The most artifacts a listing holds.
+pub const MAX_ARTIFACTS: usize = 256;
+/// The longest artifact name, in bytes.
+const MAX_NAME_BYTES: usize = 255;
+
 /// The most globs a definition lists.
 const MAX_GLOBS: usize = 16;
 /// The longest glob, in bytes.
@@ -146,9 +159,375 @@ fn name_matches(pattern: &[char], name: &[char]) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// The files an ended server left: what its package's globs match below its directory,
+/// and its server log.
+pub struct Artifacts {
+    server_dir: PathBuf,
+    server_log: PathBuf,
+    globs: Globs,
+}
+
+/// One artifact, open. Size and content belong to this one file, whatever happens to its name.
+pub struct Opened {
+    pub file: File,
+    /// The size of the file when it was opened.
+    pub size_bytes: u64,
+}
+
+impl Artifacts {
+    /// The artifacts below `server_dir` that `globs` match, and `server_log`, which the agent
+    /// writes, under the name `SERVER_LOG`.
+    pub fn new(server_dir: PathBuf, server_log: PathBuf, globs: Globs) -> Artifacts {
+        Artifacts {
+            server_dir,
+            server_log,
+            globs,
+        }
+    }
+
+    /// The first 256 artifacts by name, each hashed now, and whether more matched.
+    /// Blocks on file reads: call it off the async threads.
+    pub fn list(&self) -> io::Result<(Vec<Artifact>, bool)> {
+        let found = self.find()?;
+        let mut artifacts = Vec::new();
+        for name in &found.names {
+            // Gone, or no longer a regular file, since the walk.
+            let Some(opened) = self.open_found(&found, name)? else {
+                continue;
+            };
+            let (size_bytes, sha256) = digest(opened)?;
+            artifacts.push(Artifact {
+                name: name.clone(),
+                size_bytes,
+                sha256,
+            });
+        }
+        Ok((artifacts, found.more))
+    }
+
+    /// The artifact `name`, if `list` would return it now.
+    pub fn open(&self, name: &str) -> io::Result<Option<Opened>> {
+        let found = self.find()?;
+        // The name opened is the one the walk found, never a path made from `name`.
+        match found.names.iter().find(|listed| *listed == name) {
+            Some(listed) => self.open_found(&found, listed),
+            None => Ok(None),
+        }
+    }
+
+    /// The names a listing holds now, sorted and cut to `MAX_ARTIFACTS`.
+    /// Each was a regular file when it was found. Blocks on the walk.
+    fn find(&self) -> io::Result<Found> {
+        let beneath = Beneath::open(&self.server_dir)?;
+        let mut names = Vec::new();
+        if let Some(beneath) = &beneath {
+            for path in beneath.files()? {
+                // A name that cannot go on the wire is skipped.
+                let Some(name) = path.to_str() else {
+                    continue;
+                };
+                if name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+                    continue;
+                }
+                // `SERVER_LOG` names the agent's log, never a file of the game.
+                if name != SERVER_LOG && self.globs.matches(name) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        if self.server_log.is_file() {
+            names.push(SERVER_LOG.to_owned());
+        }
+        names.sort_unstable();
+        let more = names.len() > MAX_ARTIFACTS;
+        names.truncate(MAX_ARTIFACTS);
+        Ok(Found {
+            beneath,
+            names,
+            more,
+        })
+    }
+
+    /// Opens `listed`, one of `found.names`. `None` when it is gone or no longer a regular file.
+    fn open_found(&self, found: &Found, listed: &str) -> io::Result<Option<Opened>> {
+        if listed == SERVER_LOG {
+            // The agent writes the log outside the directory the game can write.
+            let file = match File::open(&self.server_log) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                opened => opened?,
+            };
+            let size_bytes = file.metadata()?.len();
+            return Ok(Some(Opened { file, size_bytes }));
+        }
+        let Some(beneath) = &found.beneath else {
+            return Ok(None);
+        };
+        let opened = beneath.open_file(Path::new(listed))?;
+        Ok(opened.map(|(file, size_bytes)| Opened { file, size_bytes }))
+    }
+}
+
+/// What `find` saw: the open server directory, if it exists, and the names of a listing.
+struct Found {
+    beneath: Option<Beneath>,
+    names: Vec<String>,
+    /// More names matched than `names` holds.
+    more: bool,
+}
+
+/// The number of bytes read and their SHA-256 in lower-case hex, for at most the size the
+/// file had when it was opened. So a file the game still writes is read as it was then,
+/// and one that shrank since is reported at the size actually read.
+fn digest(opened: Opened) -> io::Result<(u64, String)> {
+    let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut file = io::Read::take(opened.file, opened.size_bytes);
+    let mut buffer = vec![0; 64 << 10];
+    let mut read = 0;
+    loop {
+        let n = match io::Read::read(&mut file, &mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        sha.update(&buffer[..n]);
+        read += n as u64;
+    }
+    let hex = sha
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((read, hex))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// SHA-256 of no bytes.
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    /// SHA-256 of `abc`.
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    /// A server directory and a log path beside it, in one temporary directory.
+    struct Dirs {
+        root: tempfile::TempDir,
+    }
+
+    impl Dirs {
+        fn new() -> Dirs {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("server")).unwrap();
+            Dirs { root }
+        }
+
+        fn server(&self) -> PathBuf {
+            self.root.path().join("server")
+        }
+
+        fn log(&self) -> PathBuf {
+            self.root.path().join("server.log")
+        }
+
+        /// Writes `text` at `relative` below the server directory, making the directories.
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.server().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn artifacts(&self, list: &[&str]) -> Artifacts {
+            Artifacts::new(self.server(), self.log(), globs(list).unwrap())
+        }
+    }
+
+    fn artifact(name: &str, size_bytes: u64, sha256: &str) -> Artifact {
+        Artifact {
+            name: name.into(),
+            size_bytes,
+            sha256: sha256.into(),
+        }
+    }
+
+    fn names(artifacts: &Artifacts) -> Vec<String> {
+        let (listed, _) = artifacts.list().unwrap();
+        listed.into_iter().map(|a| a.name).collect()
+    }
+
+    // rustix has no `mkfifoat` on macOS.
+    fn mkfifo(path: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(made.unwrap().success());
+    }
+
+    #[test]
+    fn a_listing_holds_the_matched_files_and_the_server_log_sorted() {
+        let dirs = Dirs::new();
+        dirs.write("baseoa/games.log", "abc");
+        dirs.write("baseoa/empty.log", "");
+        dirs.write("baseoa/q3config_server.cfg", "seta x 1");
+        fs::write(dirs.log(), "abc").unwrap();
+        let listing = dirs.artifacts(&["baseoa/*.log"]).list().unwrap();
+        assert_eq!(
+            listing,
+            (
+                vec![
+                    artifact("baseoa/empty.log", 0, EMPTY_SHA256),
+                    artifact("baseoa/games.log", 3, ABC_SHA256),
+                    artifact(SERVER_LOG, 3, ABC_SHA256),
+                ],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_listing_skips_links_directories_fifos_and_unmatched_files() {
+        let dirs = Dirs::new();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("games.log"), "secret").unwrap();
+        dirs.write("games.log", "kept");
+        dirs.write("other.txt", "unmatched");
+        symlink(
+            outside.path().join("games.log"),
+            dirs.server().join("link.log"),
+        )
+        .unwrap();
+        symlink(outside.path(), dirs.server().join("linked")).unwrap();
+        fs::create_dir(dirs.server().join("dir.log")).unwrap();
+        mkfifo(&dirs.server().join("fifo.log"));
+        let artifacts = dirs.artifacts(&["*.log", "**/games.log"]);
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || sent.send(names(&artifacts)).unwrap());
+        let listed = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(listed, ["games.log"]);
+    }
+
+    #[test]
+    fn the_agents_log_wins_over_a_game_file_named_server_log() {
+        let dirs = Dirs::new();
+        dirs.write(SERVER_LOG, "forged");
+        dirs.write("baseoa/server.log", "");
+        fs::write(dirs.log(), "abc").unwrap();
+        let (listed, more) = dirs.artifacts(&["**"]).list().unwrap();
+        assert_eq!(
+            listed,
+            [
+                artifact("baseoa/server.log", 0, EMPTY_SHA256),
+                artifact(SERVER_LOG, 3, ABC_SHA256),
+            ]
+        );
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_or_holds_a_control_character_is_skipped() {
+        let dirs = Dirs::new();
+        dirs.write("games.log", "");
+        dirs.write("a\nb.log", "");
+        dirs.write(&format!("{}.log", "n".repeat(251)), "");
+        let not_utf8 = std::ffi::OsStr::from_bytes(b"x\xff.log");
+        match fs::write(dirs.server().join(not_utf8), "") {
+            Ok(()) => {}
+            // APFS refuses a name that is not UTF-8.
+            Err(_) if cfg!(target_os = "macos") => {}
+            Err(e) => panic!("{e}"),
+        }
+        let artifacts = dirs.artifacts(&["*"]);
+        let long = format!("{}.log", "n".repeat(251));
+        assert_eq!(names(&artifacts), ["games.log", long.as_str()]);
+        // 256 bytes with the directory.
+        let longer = "n".repeat(254);
+        dirs.write(&format!("d/{longer}"), "");
+        assert_eq!(names(&dirs.artifacts(&["**"])).len(), 2);
+    }
+
+    #[test]
+    fn a_listing_stops_at_256_and_says_more() {
+        let dirs = Dirs::new();
+        for n in 0..256 {
+            dirs.write(&format!("{n:03}.log"), "");
+        }
+        let artifacts = dirs.artifacts(&["*.log"]);
+        let (listed, more) = artifacts.list().unwrap();
+        assert_eq!(listed.len(), 256);
+        assert!(!more);
+
+        dirs.write("256.log", "");
+        let (listed, more) = artifacts.list().unwrap();
+        assert_eq!(listed.len(), 256);
+        assert_eq!(listed[0].name, "000.log");
+        assert_eq!(listed[255].name, "255.log");
+        assert!(more);
+    }
+
+    #[test]
+    fn a_missing_directory_and_a_missing_log_give_an_empty_listing() {
+        let dirs = Dirs::new();
+        let artifacts = Artifacts::new(
+            dirs.root.path().join("none"),
+            dirs.log(),
+            globs(&["**"]).unwrap(),
+        );
+        assert_eq!(artifacts.list().unwrap(), (vec![], false));
+        assert!(artifacts.open(SERVER_LOG).unwrap().is_none());
+    }
+
+    fn opened(artifacts: &Artifacts, name: &str) -> Option<(String, u64)> {
+        let Opened {
+            mut file,
+            size_bytes,
+        } = artifacts.open(name).unwrap()?;
+        let mut text = String::new();
+        io::Read::read_to_string(&mut file, &mut text).unwrap();
+        Some((text, size_bytes))
+    }
+
+    #[test]
+    fn open_returns_a_listed_file_and_nothing_else() {
+        let dirs = Dirs::new();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("x"), "secret").unwrap();
+        fs::write(dirs.root.path().join("x"), "secret").unwrap();
+        // With the two below and the server log, 257 names, the last of them `zz/254.log`.
+        for n in 0..255 {
+            dirs.write(&format!("zz/{n:03}.log"), "");
+        }
+        dirs.write("baseoa/games.log", "kill");
+        dirs.write("baseoa/other.txt", "unlisted");
+        symlink(
+            outside.path().join("x"),
+            dirs.server().join("baseoa/link.log"),
+        )
+        .unwrap();
+        fs::write(dirs.log(), "abc").unwrap();
+        let artifacts = dirs.artifacts(&["baseoa/*.log", "zz/*.log"]);
+
+        assert_eq!(
+            opened(&artifacts, "baseoa/games.log"),
+            Some(("kill".into(), 4))
+        );
+        assert_eq!(opened(&artifacts, SERVER_LOG), Some(("abc".into(), 3)));
+        assert!(opened(&artifacts, "zz/253.log").is_some());
+        let absolute = outside.path().join("x");
+        for name in [
+            "baseoa/other.txt",
+            "../x",
+            absolute.to_str().unwrap(),
+            "baseoa/link.log",
+            "zz/254.log",
+            "baseoa/./games.log",
+        ] {
+            assert!(opened(&artifacts, name).is_none(), "{name}");
+        }
+    }
 
     fn globs(list: &[&str]) -> Result<Globs, String> {
         Globs::parse(&list.iter().map(|g| g.to_string()).collect::<Vec<_>>())

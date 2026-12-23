@@ -654,6 +654,36 @@ Each is made printable and cut to 200 characters, as in `log_tail`.
 The list is empty when the server has neither log.
 That covers a server in `fetching`, a server that ended before it had a container, and a server whose log the agent could not save.
 
+### artifacts
+
+`artifacts` lists the files that the ended server with the given `name` left.
+
+```json
+{"type": "artifacts", "id": 6, "name": "match-7"}
+```
+
+```json
+{"type": "reply", "id": 6, "result": {"kind": "artifacts", "artifacts": [{"name": "baseoa/games.log", "size_bytes": 18234, "sha256": "9f2c0b5e8d7a6c4f3e2d1c0b9a8f7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d"}, {"name": "server.log", "size_bytes": 40961, "sha256": "03ab6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b"}]}}
+```
+
+It works for a server in `stopped`, `crashed` or `failed`.
+Any other state answers `not_ready`.
+
+- An artifact is a regular file below the server's directory whose path matches a glob of the package's `artifacts` key.
+  The globs are those of the definition the server started with, so a listing works after the image is gone.
+  The [package format](packages.md#artifacts) says how a glob matches.
+- `name` is the path below the server's directory, with `/`.
+- The agent follows no symbolic link, neither at the file nor in a directory on the way. A link is skipped, and so is any file that is not a regular file.
+- A file whose path is not UTF-8, is longer than 255 bytes or holds a control character is skipped.
+- The server log is the artifact `server.log`, when it exists. A file of the game with that name at the top of the server's directory is skipped.
+- `size_bytes` is the size of the file and `sha256` the SHA-256 of its content, as 64 lower-case hex digits. The agent reads each file anew for every listing.
+- The list is sorted by name. It holds at most 256 artifacts. When more files match, it holds the first 256 by name and the reply carries `"more": true`. Otherwise `more` is left out.
+- An ended server can still have a running container, listed as a second, `unmanaged` server. The game may then write a file while the agent reads it. A file that is gone by the time the agent opens it is left out.
+- The agent walks at most 16 directories deep and reads at most 65536 directory entries. Past either bound the answer is `internal`. So is a file it cannot read.
+
+A record whose definition this agent cannot read has no globs, and its listing holds only the server log.
+The list is empty when the server has neither artifacts nor a server log.
+
 ### Limits
 
 The agent refuses a request with `bad_request` when a member breaks its limit.
@@ -667,7 +697,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `max_lifetime_secs` | 60 to 604800. May be left out, which means 43200. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
-| `name` of a `stop`, `purge`, `command`, `status` or `logs` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
+| `name` of a `stop`, `purge`, `command`, `status`, `logs` or `artifacts` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
 | `lines` | 1 to 1000. May be left out, which means 50. |
 
@@ -682,7 +712,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
 | `name_conflict` | The name of a `spawn` is held by a server with another spec, or by an `unmanaged` server. |
 | `unknown_server` | The agent has no server with this name. |
-| `not_ready` | The server is not `ready`, or for a `purge` it has not ended. The message names its state. |
+| `not_ready` | The server is not `ready`, or for a `purge` or `artifacts` it has not ended. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
 | `console_locked` | The game server refused the agent's console password. |
 
@@ -862,11 +892,13 @@ A broker must in turn protect the agents.
   Or `purge` the ended server first, which frees its name at once.
 - Read `unknown_server` from a `purge` as success.
   The server is gone.
-- Treat `log_tail`, `output` and `message` as untrusted text.
+- Fetch the artifacts of an ended server within the retention time.
+  When it is dropped, its files go with it.
+- Treat `log_tail`, `output`, `message` and the names of artifacts as untrusted text.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
 
-A game server writes `log_tail` and `output`.
+A game server writes `log_tail`, `output` and the names of its artifacts.
 An error from Docker can end up in `message`.
 A leaked credential database gives no way to impersonate an agent only when the credentials are hashed.
 
@@ -922,6 +954,8 @@ The version check does not catch such a break, because it compares majors only.
 - At start the agent removes each exited container with its label that no record claims.
 - The record format changed, and there is no migration.
   An agent of this version starts with an empty state directory.
+- New request `artifacts` with the member `name`, and its reply `artifacts` with the members `artifacts` and `more`.
+  It lists the files an ended server left, with their sizes and SHA-256 hashes.
 
 ## Changes in 0.4
 

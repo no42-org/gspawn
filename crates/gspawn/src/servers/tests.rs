@@ -3097,6 +3097,143 @@ async fn logs_of_a_server_whose_container_is_gone_come_from_its_server_log() {
     assert_eq!(rig.servers.logs(&name, 50).await.unwrap(), ["saved"]);
 }
 
+/// The names in the listing of the ended server `name`.
+async fn artifact_names(rig: &Rig, name: &str) -> Vec<String> {
+    let (listed, more) = rig.servers.artifacts(name).await.unwrap();
+    assert!(!more);
+    listed.into_iter().map(|a| a.name).collect()
+}
+
+/// Writes the game's log below the directory of `name`, as the game would.
+fn write_games_log(rig: &Rig, name: &str) {
+    let dir = files(rig, name).1.join("baseoa");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("games.log"), "Kill: 1 2 3\n").unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn artifacts_of_an_unknown_server_and_of_a_live_one_are_refused() {
+    let mut rig = Rig::new().await;
+    let refused = rig.servers.artifacts("k1").await;
+    assert_eq!(error_code(refused), ErrorCode::UnknownServer);
+
+    rig.ready("ready-1").await;
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(spec("starting-1")).await.unwrap();
+    rig.until(ServerState::Starting).await;
+    rig.consoles.fail_next(0);
+    rig.ready("stopping-1").await;
+    let servers = rig.servers.clone();
+    tokio::spawn(async move { servers.stop("stopping-1").await });
+    rig.until(ServerState::Stopping).await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("fetching-1")).await.unwrap();
+    for (name, state) in [
+        ("fetching-1", "fetching"),
+        ("starting-1", "starting"),
+        ("ready-1", "ready"),
+        ("stopping-1", "stopping"),
+    ] {
+        let refused = rig.servers.artifacts(name).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotReady, "{name}");
+        assert_eq!(refused.message, format!("the server is {state}"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_server_lists_its_game_log_and_its_server_log() {
+    for state in [
+        ServerState::Stopped,
+        ServerState::Crashed,
+        ServerState::Failed,
+    ] {
+        // A rig each, because each way to the end counts the removals from the start.
+        let mut rig = Rig::new().await;
+        match state {
+            ServerState::Stopped => stopped_server(&mut rig, "k1").await,
+            ServerState::Crashed => {
+                rig.ready("k1").await;
+                rig.containers.exit("c1", 1);
+                rig.until(ServerState::Crashed).await;
+                settle(|| rig.calls(is_remove).len() == 1).await;
+            }
+            _ => rig.fail_before_ready("k1").await,
+        }
+        assert_eq!(rig.servers.attach().0[0].status.state, state);
+        assert!(server_log(&rig, "k1").is_some(), "{state:?}");
+        write_games_log(&rig, "k1");
+        let (listed, more) = rig.servers.artifacts("k1").await.unwrap();
+        assert!(!more);
+        let names: Vec<&str> = listed.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["baseoa/games.log", "server.log"], "{state:?}");
+        assert_eq!(listed[0].size_bytes, 12);
+        assert_eq!(listed[0].sha256.len(), 64);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_server_lists_its_artifacts_after_a_restart() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    write_games_log(&rig, "k1");
+    rig.containers.remove_image(IMAGE);
+    rig.reopen().await;
+    assert_eq!(
+        artifact_names(&rig, "k1").await,
+        ["baseoa/games.log", "server.log"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_config_file_is_no_artifact() {
+    let mut rig = Rig::new().await;
+    let every_file = GAME.replace(
+        r#"artifacts = ["baseoa/games.log"]"#,
+        r#"artifacts = ["**"]"#,
+    );
+    rig.containers.add_image(IMAGE, IMAGE_ID, Some(&every_file));
+    rig.ready("k1").await;
+    assert!(rig.config_file("k1").exists());
+    write_games_log(&rig, "k1");
+    rig.servers.stop("k1").await.unwrap();
+    rig.until(ServerState::Stopped).await;
+    assert_eq!(
+        artifact_names(&rig, "k1").await,
+        ["baseoa/games.log", "server.log"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_without_a_readable_definition_lists_only_the_server_log() {
+    let mut rig = Rig::new().await;
+    let mut unpackaged = stored("bare-1", ServerState::Failed, None);
+    unpackaged.package = None;
+    rig.save(&unpackaged);
+    rig.save(&unreadable(stored("unread-1", ServerState::Stopped, None)));
+    rig.reopen().await;
+    let store = Store::open(rig.root.path()).unwrap();
+    for name in ["bare-1", "unread-1"] {
+        write_games_log(&rig, name);
+        std::fs::write(store.log_path(name), "saved\n").unwrap();
+        assert_eq!(artifact_names(&rig, name).await, ["server.log"], "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_directory_too_deep_to_walk_answers_internal() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    let deep: PathBuf = (0..17).map(|level| format!("d{level}")).collect();
+    std::fs::create_dir_all(files(&rig, "k1").1.join(deep)).unwrap();
+    let refused = rig.servers.artifacts("k1").await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Internal);
+    assert_eq!(
+        refused.message,
+        format!("cannot list the artifacts: {WALK_TOO_LARGE}")
+    );
+}
+
 /// Starts a purge of `name` in its own task.
 fn purge_task(rig: &Rig, name: &str) -> tokio::task::JoinHandle<Result<(), ProtocolError>> {
     let (servers, name) = (rig.servers.clone(), name.to_owned());
@@ -3636,10 +3773,11 @@ async fn an_end_without_a_readable_definition_keeps_going() {
     assert_eq!(saved.server.status.state, ServerState::Stopped);
     assert_eq!(saved.password, "");
     assert!(rig.config_file(STORED).exists(), "nothing names the file");
+    // The log is shared with every test, and others warn about their own config files.
     let text = logs.text();
     let warning = text
         .lines()
-        .find(|line| line.contains("the config file stays"))
+        .find(|line| line.contains("the config file stays") && line.contains(STORED))
         .expect("a warning");
     assert!(
         warning.contains("WARN") && warning.contains(STORED),

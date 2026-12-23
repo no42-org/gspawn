@@ -9,6 +9,8 @@
 //! A stop request, the container's exit and the start timeout meet in that task's
 //! `select!`, so they cannot interleave.
 
+use crate::artifacts::Artifacts;
+use crate::beneath::WALK_TOO_LARGE;
 use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
@@ -18,8 +20,8 @@ use crate::printable::printable;
 use crate::store::{Record, StopReason, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
-    EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState, ServerStatus,
-    Spawn,
+    Artifact, EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState,
+    ServerStatus, Spawn,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -464,6 +466,41 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             .count();
         tail.drain(..tail.len() - fit);
         Ok(tail)
+    }
+
+    /// The files an ended server left, as `Artifacts::list` gives them: the first 256 by name,
+    /// each hashed now, and whether more matched. The globs come from the definition the
+    /// server started with. A record without one this agent can read lists only the server log.
+    /// `unknown_server` for a name no server holds. `not_ready` for a server that has not
+    /// ended. `internal` when a file cannot be read, or the server's directory is too deep or
+    /// holds too many entries.
+    pub async fn artifacts(&self, name: &str) -> Result<(Vec<Artifact>, bool), ProtocolError> {
+        let definition = {
+            let table = self.shared.lock();
+            let record = &table.get(name).ok_or_else(unknown_server)?.record;
+            let state = &record.server.status.state;
+            if !ended(state) {
+                let message = format!("the server is {}", state_name(state));
+                return Err(error(ErrorCode::NotReady, message));
+            }
+            record.package.as_ref().map(|p| p.definition.clone())
+        };
+        let globs = definition
+            .and_then(|text| Definition::parse(&text).ok())
+            .map(|definition| definition.artifacts)
+            .unwrap_or_default();
+        let store = &self.shared.store;
+        let artifacts = Artifacts::new(store.server_dir(name), store.log_path(name), globs);
+        let listed = tokio::task::spawn_blocking(move || artifacts.list()).await;
+        let failed = match listed {
+            Ok(Ok(listing)) => return Ok(listing),
+            Ok(Err(e)) if e.to_string() == WALK_TOO_LARGE => WALK_TOO_LARGE.to_string(),
+            Ok(Err(e)) => e.kind().to_string(),
+            Err(_) => "the listing task failed".to_string(),
+        };
+        tracing::warn!(server = %name, error = %failed, "cannot list the artifacts");
+        let message = format!("cannot list the artifacts: {failed}");
+        Err(error(ErrorCode::Internal, message))
     }
 
     /// All servers now, and every state change after this moment, taken in one step.

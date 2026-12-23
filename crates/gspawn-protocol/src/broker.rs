@@ -73,11 +73,21 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lines: Option<u32>,
     },
+    /// The files an ended server left: what its package's globs match, and its server log.
+    /// A server that has not ended answers `not_ready`.
+    Artifacts { name: String },
 }
 
 /// The `type` of each `Call`. Every `Call` wire test goes through `parse`, which keeps this complete.
-const CALLS: [&str; 7] = [
-    "list", "spawn", "stop", "purge", "command", "status", "logs",
+const CALLS: [&str; 8] = [
+    "list",
+    "spawn",
+    "stop",
+    "purge",
+    "command",
+    "status",
+    "logs",
+    "artifacts",
 ];
 
 /// What a `spawn` asks for: the server's spec and the text of its config file.
@@ -243,9 +253,10 @@ impl Call {
                     "max_lifetime_secs must be 60 to 604800",
                 ),
             ],
-            Call::Stop { name } | Call::Purge { name } | Call::Status { name } => {
-                &[(is_server_ref(name), NAME_LIMIT)]
-            }
+            Call::Stop { name }
+            | Call::Purge { name }
+            | Call::Status { name }
+            | Call::Artifacts { name } => &[(is_server_ref(name), NAME_LIMIT)],
             Call::Command { name, command } => &[
                 (is_server_ref(name), NAME_LIMIT),
                 (
@@ -448,6 +459,31 @@ mod tests {
             request(1, call),
             json!({"type": "logs", "id": 1, "name": "duel-1", "lines": 200}),
         );
+    }
+
+    #[test]
+    fn artifacts_request_wire_format() {
+        let call = Call::Artifacts {
+            name: "duel-1".into(),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "artifacts", "id": 1, "name": "duel-1"}),
+        );
+    }
+
+    #[test]
+    fn artifacts_takes_a_server_name() {
+        let reply = answer(&json!({"type": "artifacts", "id": 9, "name": "s/1"}));
+        assert_eq!(
+            reply.outcome,
+            Outcome::Error(ProtocolError {
+                code: ErrorCode::BadRequest,
+                message: format!("bad artifacts request: {NAME_LIMIT}"),
+            })
+        );
+        let frame = json!({"type": "artifacts", "id": 9, "name": "unmanaged.0123456789ab"});
+        assert!(BrokerMessage::parse(&frame.to_string()).is_ok());
     }
 
     #[test]

@@ -83,6 +83,10 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
                     .await
                     .map(|lines| ReplyBody::Logs { lines })
             }
+            Call::Artifacts { name } => servers
+                .artifacts(&name)
+                .await
+                .map(|(artifacts, more)| ReplyBody::Artifacts { artifacts, more }),
         };
         match body {
             Ok(body) => Outcome::Result(body),
@@ -189,6 +193,30 @@ mod tests {
         let call = Call::Logs {
             name: "match-8".into(),
             lines: Some(1),
+        };
+        let outcome = agent.handle(Request { id: 3, call }).await;
+        assert!(
+            matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::UnknownServer),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_artifacts_request_is_answered_by_the_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(root.path()).await;
+        spawn(&agent).await;
+        let call = Call::Artifacts {
+            name: "match-7".into(),
+        };
+        let outcome = agent.handle(Request { id: 2, call }).await;
+        // The server is known, and has not ended.
+        assert!(
+            matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::NotReady),
+            "{outcome:?}"
+        );
+        let call = Call::Artifacts {
+            name: "match-8".into(),
         };
         let outcome = agent.handle(Request { id: 3, call }).await;
         assert!(

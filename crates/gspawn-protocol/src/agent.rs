@@ -89,6 +89,24 @@ pub enum ReplyBody {
     /// The newest lines of the server's log, oldest first, each cleaned as `log_tail` is.
     /// Empty when the server has no log.
     Logs { lines: Vec<String> },
+    /// The files the ended server left, sorted by name, at most 256.
+    Artifacts {
+        artifacts: Vec<Artifact>,
+        /// True when more than 256 files matched. Left out otherwise.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+}
+
+/// One file an ended server left, as it was when the agent read it for the listing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Artifact {
+    /// The path below the server's directory, with `/`. `server.log` is the server log.
+    pub name: String,
+    /// The size of the file, in bytes.
+    pub size_bytes: u64,
+    /// The SHA-256 of the file's content, as 64 lower-case hex digits.
+    pub sha256: String,
 }
 
 /// Why the agent could not answer a request.
@@ -268,6 +286,44 @@ mod tests {
         assert_wire(
             result(5, body),
             json!({"type": "reply", "id": 5, "result": {"kind": "logs", "lines": ["a"]}}),
+        );
+    }
+
+    #[test]
+    fn artifacts_reply_wire_format() {
+        let body = ReplyBody::Artifacts {
+            artifacts: vec![
+                Artifact {
+                    name: "baseoa/games.log".into(),
+                    size_bytes: 18234,
+                    sha256: "9f2c".into(),
+                },
+                Artifact {
+                    name: "server.log".into(),
+                    size_bytes: 40961,
+                    sha256: "03ab".into(),
+                },
+            ],
+            more: false,
+        };
+        assert_wire(
+            result(6, body),
+            json!({"type": "reply", "id": 6, "result": {"kind": "artifacts", "artifacts": [
+                   {"name": "baseoa/games.log", "size_bytes": 18234, "sha256": "9f2c"},
+                   {"name": "server.log", "size_bytes": 40961, "sha256": "03ab"}]}}),
+        );
+    }
+
+    #[test]
+    fn an_artifacts_reply_says_more_only_when_true() {
+        let body = ReplyBody::Artifacts {
+            artifacts: vec![],
+            more: true,
+        };
+        assert_wire(
+            result(6, body),
+            json!({"type": "reply", "id": 6,
+                   "result": {"kind": "artifacts", "artifacts": [], "more": true}}),
         );
     }
 

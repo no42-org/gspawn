@@ -1874,7 +1874,7 @@ async fn a_fetching_server_of_an_earlier_run_pulls_after_the_first_welcome() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_a_server_that_waits_for_the_first_welcome() {
-    // Review Focus 4.
+    // The wait for a welcome has no end of its own, so a stop must end it.
     let mut rig = fetching_before_the_first_welcome(&fetching_record(&spec("match-1"))).await;
     rig.servers.stop("match-1").await.unwrap();
     let stopped = rig.until(ServerState::Stopped).await;

@@ -1075,7 +1075,7 @@ free = true
 
     #[tokio::test]
     async fn a_password_reaches_the_pull_unchanged() {
-        // Review Focus 5.
+        // No escaping and no trimming on the way: Docker takes the password as it came.
         let c = FakeContainers::new();
         c.offer("a.example/x/arena:1", "sha256:a1", Some(DEF));
         let logins = welcomed(vec![login("a.example", "u", "p\"a\nß")]);

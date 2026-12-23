@@ -119,6 +119,13 @@ mod tests {
     const LOCAL: &str = "localhost:5099/arena:1";
 
     #[tokio::test(start_paused = true)]
+    async fn a_login_for_an_untrusted_host_is_never_handed_out() {
+        let logins = logins();
+        logins.welcomed(vec![login("untrusted.test", "u", "p")]);
+        assert_eq!(logins.for_image("untrusted.test/games/arena:1").await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_pull_gets_the_login_of_its_host() {
         let logins = logins();
         let a = login("registry.test", "u", "p");

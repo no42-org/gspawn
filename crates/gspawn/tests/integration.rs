@@ -1125,11 +1125,19 @@ async fn a_package_is_pulled_from_a_registry_with_a_login() {
         !stderr.to_ascii_lowercase().contains("x-registry-auth"),
         "the login header is in the log"
     );
-    // `REGISTRY_PASSWORD` in base64, without padding, so both forms match.
-    assert!(
-        !stderr.contains("Z3NwYXduLXRlc3QtcGFzc3dvcmQ"),
-        "the password is in the log in base64"
-    );
+    // `REGISTRY_PASSWORD` in base64, at each of the three places it can start in a group
+    // of three bytes. Docker's login header holds it somewhere inside a JSON text. Each
+    // marker is the part that the bytes around the password do not change.
+    for marker in [
+        "Z3NwYXduLXRlc3QtcGFzc3dv",
+        "cGF3bi10ZXN0LXBhc3N3b3Jk",
+        "c3Bhd24tdGVzdC1wYXNzd29y",
+    ] {
+        assert!(
+            !stderr.contains(marker),
+            "the password is in the log in base64"
+        );
+    }
     let record = std::fs::read_to_string(agent.state_dir().join("meta/r-login.json")).unwrap();
     assert!(
         !record.contains(REGISTRY_PASSWORD),

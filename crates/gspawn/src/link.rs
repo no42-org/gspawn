@@ -55,6 +55,9 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// What the link needs from the rest of the agent.
 pub trait LinkPeer: Send + Sync + 'static {
+    /// The broker accepted the hello of a new connection with this welcome.
+    /// Called once per connection, before any request of that connection is handled.
+    fn welcomed(&self, welcome: Welcome);
     /// The hello for a new connection and every event after it, taken in one step.
     /// No state change falls between the two, and none is in both.
     fn attach(&self) -> impl Future<Output = (Hello, broadcast::Receiver<Event>)> + Send;
@@ -140,11 +143,12 @@ async fn connect_and_serve(
     };
     // Attached only now, so events cannot pile up while the socket opens.
     let (hello, events) = peer.attach().await;
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, greet(&mut socket, hello)).await {
-        Ok(Ok(())) => {}
+    let welcome = match tokio::time::timeout(HANDSHAKE_TIMEOUT, greet(&mut socket, hello)).await {
+        Ok(Ok(welcome)) => welcome,
         Ok(Err(reason)) => return Ended::before_welcome(reason),
         Err(_) => return Ended::before_welcome("no welcome in time"),
-    }
+    };
+    peer.welcomed(welcome);
     tracing::info!("connected to the broker");
     let welcomed_at = Instant::now();
     let reason = serve(socket, peer, events, keepalive).await;
@@ -177,7 +181,7 @@ async fn open(config: &AgentConfig, trust: &Trust) -> Result<Socket, String> {
 }
 
 /// Sends the hello and waits for the broker's welcome.
-async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
+async fn greet(socket: &mut Socket, hello: Hello) -> Result<Welcome, String> {
     send(socket, text(&AgentMessage::Hello(hello)), HANDSHAKE_TIMEOUT).await?;
     loop {
         match socket.next().await {
@@ -188,7 +192,7 @@ async fn greet(socket: &mut Socket, hello: Hello) -> Result<(), String> {
                             tracing::warn!(%broker, agent = %PROTOCOL_VERSION,
                                 "the broker speaks another protocol version");
                         }
-                        Ok(())
+                        Ok(welcome)
                     }
                     _ => Err("the broker answered the hello with something else".into()),
                 };
@@ -367,6 +371,10 @@ mod tests {
         events: broadcast::Sender<Event>,
         /// Opens when `MAX_IN_FLIGHT` handlers and the test wait at it.
         gate: tokio::sync::Barrier,
+        /// The welcomes the link handed over, in order.
+        welcomes: std::sync::Mutex<Vec<Welcome>>,
+        /// For each handled request, how many welcomes had arrived by then.
+        welcomes_at_handle: std::sync::Mutex<Vec<usize>>,
     }
 
     impl Scripted {
@@ -387,15 +395,22 @@ mod tests {
                 hello,
                 events: broadcast::channel(capacity).0,
                 gate: tokio::sync::Barrier::new(MAX_IN_FLIGHT + 1),
+                welcomes: Default::default(),
+                welcomes_at_handle: Default::default(),
             })
         }
     }
 
     impl LinkPeer for Scripted {
+        fn welcomed(&self, welcome: Welcome) {
+            self.welcomes.lock().unwrap().push(welcome);
+        }
         async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
             (self.hello.clone(), self.events.subscribe())
         }
         async fn handle(&self, request: Request) -> Outcome {
+            let welcomes = self.welcomes.lock().unwrap().len();
+            self.welcomes_at_handle.lock().unwrap().push(welcomes);
             match request.call {
                 Call::Status { .. } => panic!("the scripted handler fails"),
                 Call::Stop { .. } => {
@@ -568,6 +583,21 @@ mod tests {
             .unwrap();
     }
 
+    /// Welcomes the agent with one login for `registry.test`.
+    async fn welcome_with_login(ws: &mut WebSocketStream<TcpStream>) {
+        ws.send(Message::text(WELCOME_WITH_LOGIN)).await.unwrap();
+    }
+
+    const WELCOME_WITH_LOGIN: &str = r#"{"type":"welcome","registry_logins":[{"registry":"registry.test","username":"u","password":"p"}]}"#;
+
+    /// The welcome that `WELCOME_WITH_LOGIN` parses to.
+    fn welcome_of_login() -> Welcome {
+        let Ok(BrokerMessage::Welcome(welcome)) = BrokerMessage::parse(WELCOME_WITH_LOGIN) else {
+            panic!("not a welcome");
+        };
+        welcome
+    }
+
     /// The next text frame from the agent. Answers pings on the way.
     async fn next_message(ws: &mut WebSocketStream<TcpStream>) -> AgentMessage {
         loop {
@@ -630,6 +660,74 @@ mod tests {
         let link = spawn_link(config, peer);
         let received = tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
         assert_eq!(received, AgentMessage::Event(server_state("s-1")));
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn the_peer_gets_the_logins_of_the_welcome() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(16);
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome_with_login(&mut ws).await;
+            ws.send(Message::text(r#"{"type":"list","id":1}"#))
+                .await
+                .unwrap();
+            next_message(&mut ws).await
+        });
+        let link = spawn_link(config, peer.clone());
+        tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        assert_eq!(*peer.welcomes.lock().unwrap(), [welcome_of_login()]);
+        // The welcome was there when the first request was handled.
+        assert_eq!(*peer.welcomes_at_handle.lock().unwrap(), [1]);
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn every_connection_hands_over_its_welcome() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(16);
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome_with_login(&mut ws).await;
+            drop(ws);
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            // The reply proves the agent took the second welcome.
+            ws.send(Message::text(r#"{"type":"list","id":1}"#))
+                .await
+                .unwrap();
+            next_message(&mut ws).await
+        });
+        let first = spawn_link(config.clone(), peer.clone());
+        tokio::time::timeout(WAIT, first).await.unwrap().unwrap();
+        let link = spawn_link(config, peer.clone());
+        tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        link.abort();
+        let empty = Welcome {
+            protocol: None,
+            registry_logins: vec![],
+        };
+        assert_eq!(*peer.welcomes.lock().unwrap(), [welcome_of_login(), empty]);
+    }
+
+    #[tokio::test]
+    async fn a_welcome_after_the_handshake_changes_nothing() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(16);
+        let broker = tokio::spawn(async move {
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+            welcome_with_login(&mut ws).await;
+            // The reply proves the second welcome was read.
+            ws.send(Message::text(r#"{"type":"list","id":1}"#))
+                .await
+                .unwrap();
+            next_message(&mut ws).await
+        });
+        let link = spawn_link(config, peer.clone());
+        tokio::time::timeout(WAIT, broker).await.unwrap().unwrap();
+        assert_eq!(peer.welcomes.lock().unwrap().len(), 1);
         link.abort();
     }
 

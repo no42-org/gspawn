@@ -10,7 +10,7 @@ use crate::console::{Console, Consoles};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, Image, LABEL_AGENT, LABEL_SERVER, Labelled,
 };
-use gspawn_protocol::GameStatus;
+use gspawn_protocol::{GameStatus, RegistryLogin};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,8 @@ free = true
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Image(String),
-    Pull(String),
+    /// The image, and the user name of the login sent.
+    Pull(String, Option<String>),
     Packaged,
     Start(String),
     Wait(String),
@@ -105,6 +106,8 @@ impl Step {
 
 struct ContainersState {
     calls: Vec<Call>,
+    /// The password sent with each pull, in order.
+    pull_passwords: Vec<Option<String>>,
     started: Vec<Started>,
     containers: BTreeMap<String, watch::Sender<Status>>,
     /// The server label of each container, when it has one.
@@ -147,6 +150,7 @@ impl FakeContainers {
         FakeContainers {
             state: Arc::new(Mutex::new(ContainersState {
                 calls: Vec::new(),
+                pull_passwords: Vec::new(),
                 started: Vec::new(),
                 containers: BTreeMap::new(),
                 labels: BTreeMap::new(),
@@ -178,6 +182,11 @@ impl FakeContainers {
 
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
+    }
+
+    /// The password sent with each pull, in order. `None` for an anonymous pull.
+    pub fn pull_passwords(&self) -> Vec<Option<String>> {
+        self.lock().pull_passwords.clone()
     }
 
     pub fn started(&self) -> Vec<Started> {
@@ -373,8 +382,13 @@ impl Containers for FakeContainers {
         Ok(state.images.get(name).cloned())
     }
 
-    async fn pull(&self, name: &str) -> Result<(), ContainerError> {
-        self.lock().calls.push(Call::Pull(name.into()));
+    async fn pull(&self, name: &str, login: Option<&RegistryLogin>) -> Result<(), ContainerError> {
+        {
+            let mut state = self.lock();
+            let username = login.map(|l| l.username.clone());
+            state.calls.push(Call::Pull(name.into(), username));
+            state.pull_passwords.push(login.map(|l| l.password.clone()));
+        }
         self.step(|s| &s.pull).await?;
         let mut state = self.lock();
         match state.offered.get(name).cloned() {

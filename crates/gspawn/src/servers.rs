@@ -16,14 +16,15 @@ use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
 };
 use crate::hex::lower_hex;
+use crate::logins::Logins;
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
 use crate::store::{Record, StopReason, Store};
 use crate::uploads::{MAX_UPLOADS, Sent, Uploads};
 use futures_util::FutureExt;
 use gspawn_protocol::{
-    Artifact, EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState,
-    ServerStatus, Spawn, UploadOutcome, UploadUrl,
+    Artifact, EndReason, ErrorCode, Event, GameStatus, ProtocolError, RegistryLogin, Server,
+    ServerState, ServerStatus, Spawn, UploadOutcome, UploadUrl,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -143,6 +144,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         };
         let shared = Arc::new(Shared {
             options,
+            logins: Logins::new(registries.hosts()),
             registries,
             store,
             containers,
@@ -552,6 +554,12 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         Ok(())
     }
 
+    /// Takes the registry logins of a welcome. They replace the earlier ones.
+    /// A server waits to pull its image until the first welcome of this process.
+    pub fn welcomed(&self, logins: Vec<RegistryLogin>) {
+        self.shared.logins.welcomed(logins);
+    }
+
     /// All servers now, and every state change after this moment, taken in one step.
     pub fn attach(&self) -> (Vec<Server>, broadcast::Receiver<Event>) {
         let table = self.shared.lock();
@@ -583,6 +591,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
 struct Shared<C: Containers, K: Consoles> {
     options: ServersOptions,
     registries: Registries,
+    /// The broker's registry logins. A pull waits until the first welcome brings them.
+    logins: Logins,
     store: Store,
     containers: C,
     consoles: K,
@@ -1311,7 +1321,12 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         let resolved = tokio::select! {
             biased;
             reason = self.asked_to_stop() => Err(reason),
-            resolved = packages::resolve(&shared.containers, &shared.registries, &package) => {
+            resolved = packages::resolve(
+                &shared.containers,
+                &shared.registries,
+                &shared.logins,
+                &package,
+            ) => {
                 Ok(resolved)
             }
         };

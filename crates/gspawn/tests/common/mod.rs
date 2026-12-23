@@ -26,7 +26,7 @@ use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
 use gspawn::uploads::Uploads;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
-use gspawn_protocol::{Call, Event, Hello, Server, ServerState};
+use gspawn_protocol::{Call, Event, Hello, RegistryLogin, Server, ServerState};
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 use tokio::sync::broadcast::Receiver;
@@ -79,7 +79,11 @@ impl Containers for NoDocker {
     async fn image(&self, _name: &str) -> Result<Option<Image>, ContainerError> {
         Err(ContainerError::Failed("no Docker in this test".into()))
     }
-    async fn pull(&self, _name: &str) -> Result<(), ContainerError> {
+    async fn pull(
+        &self,
+        _name: &str,
+        _login: Option<&RegistryLogin>,
+    ) -> Result<(), ContainerError> {
         Err(ContainerError::Failed("no Docker in this test".into()))
     }
     async fn packaged(&self) -> Result<Vec<(String, String)>, ContainerError> {

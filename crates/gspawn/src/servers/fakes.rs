@@ -494,6 +494,7 @@ impl Containers for FakeContainers {
 
     /// Writes each line of `set_log` with a newline.
     async fn save_log(&self, container_id: &str, to: &Path) -> Result<(), ContainerError> {
+        self.maybe_panic("save_log");
         let (mut held, text): (_, String) = {
             let mut state = self.lock();
             state.calls.push(Call::SaveLog(container_id.into()));

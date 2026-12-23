@@ -2834,6 +2834,18 @@ async fn an_abandoned_server_leaves_its_log() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_log_copy_that_panics_still_ends_the_server() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // In the end of the server's task, then again in the end of the abandoned server.
+    rig.containers.panic_on("save_log");
+    rig.servers.stop(&name).await.unwrap();
+    let state = rig.servers.attach().0[0].status.state.clone();
+    assert!(ended(&state), "{state:?}");
+    assert_eq!(server_log(&rig, &name), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_server_that_ended_in_fetching_has_no_log() {
     let mut rig = Rig::new().await;
     rig.pull_needed();

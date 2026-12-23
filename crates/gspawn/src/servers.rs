@@ -753,6 +753,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// Ends a server whose task panicked: `failed` with `start_failed` before it was ready,
     /// `crashed` after. Its container is killed first, because nothing watches it any more
     /// and a `stop` of an ended server does nothing. Returns once the container has exited.
+    /// A panic in the copy of the server log leaves the server without one, and it ends all
+    /// the same.
     async fn end_abandoned(&self, name: &str) {
         let Some(mut record) = self.lock().get(name).map(|e| e.record.clone()) else {
             return;
@@ -764,7 +766,11 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let container = container_ref(&record);
         let mut exit = pin!(exit_code(&self.containers, &container, name));
         kill(&self.containers, &container, name, &mut exit).await;
-        self.keep_log(name, &container).await;
+        // The copy may be what panicked in the task. Then it panics again here.
+        let kept = AssertUnwindSafe(self.keep_log(name, &container));
+        if kept.catch_unwind().await.is_err() {
+            tracing::error!(server = %name, "the copy of the server log failed");
+        }
         let message = "the agent failed while it ran the server";
         End::lost(&record.server.status.state, message).write_into(&mut record.server.status);
         self.forget_secrets(&mut record);

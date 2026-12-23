@@ -40,7 +40,7 @@ pub struct Image {
 
 /// What to run in a new container.
 pub struct ContainerSpec {
-    /// `gspawn-<server_id>`.
+    /// `gspawn-<name>`, after the server name.
     pub name: String,
     /// The image ID, so the container runs exactly the image whose definition was read.
     pub image: String,
@@ -65,7 +65,7 @@ pub struct Mount {
 pub struct Labelled {
     pub container_id: String,
     /// The value of `LABEL_SERVER`, when the container has one.
-    pub server_id: Option<String>,
+    pub server: Option<String>,
     /// False once the container has exited, or when it never started.
     pub running: bool,
 }
@@ -298,7 +298,7 @@ impl Containers for Docker {
             .into_iter()
             .map(|c| Labelled {
                 container_id: c.id.unwrap_or_default(),
-                server_id: c.labels.and_then(|mut labels| labels.remove(LABEL_SERVER)),
+                server: c.labels.and_then(|mut labels| labels.remove(LABEL_SERVER)),
                 // Paused and restarting containers have not exited yet.
                 running: matches!(
                     c.state,

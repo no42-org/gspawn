@@ -593,7 +593,7 @@ command = ["/bin/arena", "--port", "{port}"]
             "",
             "registry.example.org/games/",
             "Registry.example.org/games",
-            "code.no42.org/ games",
+            "registry.example.org/ games",
             "ghcr.io//x",
             "Ghcr.io/\u{1b}[2J",
         ] {

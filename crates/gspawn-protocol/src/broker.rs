@@ -10,7 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ErrorCode, Outcome, ProtocolError, ProtocolVersion, Reply, is_package_name};
+use crate::{
+    ErrorCode, Outcome, ProtocolError, ProtocolVersion, Reply, ServerSpec, is_package_name,
+    is_server_name, is_server_ref,
+};
 
 /// A message the broker sends to the agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -47,45 +50,55 @@ pub struct Request {
 pub enum Call {
     /// Every server the agent knows, whatever its state.
     List,
-    /// Start a server. The reply comes at once, progress follows as `server_state` events.
-    Spawn(Spawn),
+    /// Start a server under the name of its spec. The reply comes at once, progress follows
+    /// as `server_state` events. A repeated spawn of a name with the same spec returns the
+    /// server it made.
+    Spawn { spec: Spawn },
     /// Stop a server. Succeeds for a server that has already ended.
-    Stop { server_id: String },
+    Stop { name: String },
     /// Run one console command on a ready server and return its output.
-    Command { server_id: String, command: String },
+    Command { name: String, command: String },
     /// Read what a ready server reports about itself.
-    Status { server_id: String },
+    Status { name: String },
 }
 
 /// The `type` of each `Call`. Every `Call` wire test goes through `parse`, which keeps this complete.
 const CALLS: [&str; 5] = ["list", "spawn", "stop", "command", "status"];
 
-/// The members of a `spawn` request. Debug redacts `config`.
+/// What a `spawn` asks for: the server's spec and the text of its config file.
+/// Debug redacts `config`.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Spawn {
-    /// Chosen by the broker. A repeated spawn with the same key and parameters
-    /// returns the existing server.
-    pub request_key: String,
-    /// Free text, such as a match ID. The agent stores and returns it.
-    pub label: String,
+    /// The server's name, picked by the broker. Unique on one agent.
+    pub name: String,
     /// The package to run, as `repository:tag`.
-    pub game: String,
-    /// The text of the server config file.
-    pub config: String,
+    pub package: String,
     /// Startup settings of the game, by name. The game's definition says which exist
     /// and what values each takes. A setting left out takes the game's default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
+    /// The text of the server config file. Never sent back.
+    pub config: String,
+}
+
+impl Spawn {
+    /// The spec without the config text, as the agent reports the server.
+    pub fn spec(&self) -> ServerSpec {
+        ServerSpec {
+            name: self.name.clone(),
+            package: self.package.clone(),
+            settings: self.settings.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for Spawn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Spawn")
-            .field("request_key", &self.request_key)
-            .field("label", &self.label)
-            .field("game", &self.game)
-            .field("config", &"<redacted>")
+            .field("name", &self.name)
+            .field("package", &self.package)
             .field("settings", &self.settings)
+            .field("config", &"<redacted>")
             .finish()
     }
 }
@@ -94,7 +107,8 @@ impl fmt::Debug for Spawn {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Unreadable {
     /// The frame has an `id`. Send this reply.
-    Answer(Reply),
+    /// Boxed, because a reply can carry a whole server and the frame is rarely unreadable.
+    Answer(Box<Reply>),
     /// The frame has no usable `id`. Log this reason and drop the frame.
     Drop(String),
 }
@@ -128,10 +142,10 @@ impl BrokerMessage {
             ));
         };
         let refuse = |code, message| {
-            Err(Unreadable::Answer(Reply {
+            Err(Unreadable::Answer(Box::new(Reply {
                 id,
                 outcome: Outcome::Error(ProtocolError { code, message }),
-            }))
+            })))
         };
         if !CALLS.contains(&kind.as_str()) {
             return refuse(
@@ -161,18 +175,15 @@ impl Call {
     fn broken_limit(&self) -> Option<&'static str> {
         let rules: &[(bool, &'static str)] = match self {
             Call::List => &[],
-            Call::Spawn(spawn) => &[
+            Call::Spawn { spec: spawn } => &[
                 (
-                    visible_ascii(&spawn.request_key, 128),
-                    "request_key must be 1 to 128 bytes of visible ASCII",
+                    is_server_name(&spawn.name),
+                    "name must be 1 to 63 characters from a-z, 0-9 and -, \
+                     and start and end with a letter or digit",
                 ),
                 (
-                    spawn.label.chars().count() <= 200 && !has_control(&spawn.label),
-                    "label must be at most 200 characters without control characters",
-                ),
-                (
-                    is_package_name(&spawn.game),
-                    "game must be a package name, as repository:tag",
+                    is_package_name(&spawn.package),
+                    "package must be a package name, as repository:tag",
                 ),
                 (
                     spawn.config.len() <= 65536 && !spawn.config.contains('\0'),
@@ -196,11 +207,9 @@ impl Call {
                     "a setting value must be 1 to 64 bytes of visible ASCII",
                 ),
             ],
-            Call::Stop { server_id } | Call::Status { server_id } => {
-                &[(visible_ascii(server_id, 64), SERVER_ID_LIMIT)]
-            }
-            Call::Command { server_id, command } => &[
-                (visible_ascii(server_id, 64), SERVER_ID_LIMIT),
+            Call::Stop { name } | Call::Status { name } => &[(is_server_ref(name), NAME_LIMIT)],
+            Call::Command { name, command } => &[
+                (is_server_ref(name), NAME_LIMIT),
                 (
                     (1..=1024).contains(&command.len()) && !has_control(command),
                     "command must be 1 to 1024 bytes without control characters",
@@ -214,7 +223,7 @@ impl Call {
     }
 }
 
-const SERVER_ID_LIMIT: &str = "server_id must be 1 to 64 bytes of visible ASCII";
+const NAME_LIMIT: &str = "name must be a server name";
 
 /// The first 64 characters of an unknown `type`, with control characters escaped,
 /// so the broker's text cannot reach a log or a terminal raw.
@@ -244,7 +253,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{ErrorCode, Outcome, ProtocolError, ProtocolVersion};
+    use crate::{ErrorCode, Outcome, ProtocolError, ProtocolVersion, ServerSpec};
 
     fn assert_wire(msg: BrokerMessage, wire: Value) {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
@@ -262,7 +271,7 @@ mod tests {
     /// The error `parse` answers `frame` with. Panics when it answers nothing.
     fn answer(frame: &Value) -> Reply {
         match BrokerMessage::parse(&frame.to_string()) {
-            Err(Unreadable::Answer(reply)) => reply,
+            Err(Unreadable::Answer(reply)) => *reply,
             other => panic!("expected an answer to {frame}, got {other:?}"),
         }
     }
@@ -283,12 +292,12 @@ mod tests {
         );
     }
 
-    /// A valid spawn with `id` 9 and `members` set on top of it.
+    /// A valid spawn with `id` 9 and `members` of its spec set on top of it.
     fn spawn_with(members: Value) -> Value {
-        let mut frame = json!({"type": "spawn", "id": 9, "request_key": "match-7",
-                               "label": "Final", "game": "openarena:1", "config": "map oa_dm1\n"});
+        let mut frame = json!({"type": "spawn", "id": 9, "spec": {"name": "match-7",
+                               "package": "openarena:1", "config": "map oa_dm1\n"}});
         for (name, value) in members.as_object().unwrap() {
-            frame[name] = value.clone();
+            frame["spec"][name] = value.clone();
         }
         frame
     }
@@ -326,66 +335,146 @@ mod tests {
 
     #[test]
     fn spawn_request_wire_format() {
-        let call = Call::Spawn(Spawn {
-            request_key: "match-7".into(),
-            label: "Final".into(),
-            game: "openarena:1".into(),
-            config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
-            settings: BTreeMap::new(),
-        });
+        let call = Call::Spawn {
+            spec: Spawn {
+                name: "match-7".into(),
+                package: "openarena:1".into(),
+                settings: BTreeMap::new(),
+                config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
+            },
+        };
         assert_wire(
             request(1, call),
-            json!({"type": "spawn", "id": 1, "request_key": "match-7", "label": "Final",
-                   "game": "openarena:1", "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"}),
+            json!({"type": "spawn", "id": 1, "spec": {"name": "match-7", "package": "openarena:1",
+                   "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"}}),
         );
     }
 
     #[test]
     fn stop_request_wire_format() {
         let call = Call::Stop {
-            server_id: "s-4k2m9x7q1b3z".into(),
+            name: "match-7".into(),
         };
         assert_wire(
             request(2, call),
-            json!({"type": "stop", "id": 2, "server_id": "s-4k2m9x7q1b3z"}),
+            json!({"type": "stop", "id": 2, "name": "match-7"}),
         );
     }
 
     #[test]
     fn command_request_wire_format() {
         let call = Call::Command {
-            server_id: "s-4k2m9x7q1b3z".into(),
+            name: "match-7".into(),
             command: "map oa_dm2".into(),
         };
         assert_wire(
             request(3, call),
-            json!({"type": "command", "id": 3, "server_id": "s-4k2m9x7q1b3z", "command": "map oa_dm2"}),
+            json!({"type": "command", "id": 3, "name": "match-7", "command": "map oa_dm2"}),
         );
     }
 
     #[test]
     fn status_request_wire_format() {
         let call = Call::Status {
-            server_id: "s-4k2m9x7q1b3z".into(),
+            name: "match-7".into(),
         };
         assert_wire(
             request(4, call),
-            json!({"type": "status", "id": 4, "server_id": "s-4k2m9x7q1b3z"}),
+            json!({"type": "status", "id": 4, "name": "match-7"}),
+        );
+    }
+
+    #[test]
+    fn a_spawn_carries_a_spec() {
+        let frame = json!({"type": "spawn", "id": 7, "spec": {
+            "name": "match-1", "package": "arena:1", "config": "map q3dm17\n",
+            "settings": {"dedicated": "1"}}});
+        let Ok(BrokerMessage::Request(Request {
+            id: 7,
+            call: Call::Spawn { spec },
+        })) = BrokerMessage::parse(&frame.to_string())
+        else {
+            panic!("expected a spawn")
+        };
+        assert_eq!(
+            spec.spec(),
+            ServerSpec {
+                name: "match-1".into(),
+                package: "arena:1".into(),
+                settings: BTreeMap::from([("dedicated".into(), "1".into())]),
+            }
+        );
+        assert!(!format!("{spec:?}").contains("q3dm17"));
+    }
+
+    #[test]
+    fn a_bad_name_is_refused_without_repeating_it() {
+        let long = "a".repeat(64);
+        for name in ["", "..", "a/b", "-a", "a-", "A", &long] {
+            let frame = json!({"type": "spawn", "id": 1, "spec": {
+                "name": name, "package": "arena:1", "config": ""}});
+            let Err(Unreadable::Answer(reply)) = BrokerMessage::parse(&frame.to_string()) else {
+                panic!("{name}")
+            };
+            let Outcome::Error(e) = reply.outcome else {
+                panic!("{name}")
+            };
+            assert_eq!(e.code, ErrorCode::BadRequest);
+            assert_eq!(
+                e.message,
+                "bad spawn request: name must be 1 to 63 characters \
+                 from a-z, 0-9 and -, and start and end with a letter or digit"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_command_and_status_take_a_name() {
+        for (kind, extra) in [
+            ("stop", json!({})),
+            ("status", json!({})),
+            ("command", json!({"command": "status"})),
+        ] {
+            for (name, ok) in [
+                ("match-1", true),
+                ("unmanaged.0123456789ab", true),
+                ("s/1", false),
+                ("", false),
+            ] {
+                let mut frame = json!({"type": kind, "id": 1, "name": name});
+                let frame_members = frame.as_object_mut().unwrap();
+                frame_members.extend(extra.as_object().unwrap().clone());
+                let parsed = BrokerMessage::parse(&frame.to_string());
+                assert_eq!(parsed.is_ok(), ok, "{kind} {name}");
+            }
+        }
+        let old = json!({"type": "stop", "id": 1, "server_id": "s-abc"});
+        assert!(BrokerMessage::parse(&old.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_bad_name_to_address_is_refused_with_its_rule() {
+        let reply = answer(&json!({"type": "stop", "id": 9, "name": "s/1"}));
+        let Outcome::Error(error) = reply.outcome else {
+            panic!("expected an error");
+        };
+        assert_eq!(
+            error.message,
+            "bad stop request: name must be a server name"
         );
     }
 
     #[test]
     fn a_spawn_in_debug_output_hides_the_config() {
         let spawn = Spawn {
-            request_key: "match-7".into(),
-            label: "Final".into(),
-            game: "openarena".into(),
-            config: "set rconpassword s3cret\n".into(),
+            name: "match-7".into(),
+            package: "openarena:1".into(),
             settings: BTreeMap::new(),
+            config: "set rconpassword s3cret\n".into(),
         };
         let shown = format!("{spawn:?}");
         assert!(
-            shown.contains("match-7") && !shown.contains("s3cret"),
+            shown.contains("match-7") && shown.contains("<redacted>") && !shown.contains("s3cret"),
             "{shown}"
         );
     }
@@ -393,9 +482,9 @@ mod tests {
     fn parsed_spawn(frame: &Value) -> Spawn {
         match BrokerMessage::parse(&frame.to_string()) {
             Ok(BrokerMessage::Request(Request {
-                call: Call::Spawn(spawn),
+                call: Call::Spawn { spec },
                 ..
-            })) => spawn,
+            })) => spec,
             other => panic!("expected a spawn, got {other:?}"),
         }
     }
@@ -404,8 +493,8 @@ mod tests {
     fn a_spawn_without_settings_parses_and_serialises_without_the_key() {
         let spawn = parsed_spawn(&spawn_with(json!({})));
         assert!(spawn.settings.is_empty());
-        let sent = serde_json::to_value(Call::Spawn(spawn)).unwrap();
-        assert_eq!(sent.get("settings"), None);
+        let sent = serde_json::to_value(Call::Spawn { spec: spawn }).unwrap();
+        assert_eq!(sent["spec"].get("settings"), None);
     }
 
     #[test]
@@ -493,7 +582,7 @@ mod tests {
     fn parse_answers_a_known_type_with_a_bad_body_with_bad_request() {
         assert_answer(&json!({"type": "stop", "id": 9}), ErrorCode::BadRequest);
         assert_answer(
-            &json!({"type": "stop", "id": 9, "server_id": 7}),
+            &json!({"type": "stop", "id": 9, "name": 7}),
             ErrorCode::BadRequest,
         );
     }
@@ -507,7 +596,7 @@ mod tests {
         assert!(!shown.contains("s3cret"), "{shown}");
 
         for text in [
-            r#"{"type":"spawn","config":"s3cret"}"#.to_string(),
+            r#"{"type":"spawn","spec":{"config":"s3cret"}}"#.to_string(),
             r#"{"type":"spawn","id":"s3cret"}"#.to_string(),
             "s3cret".to_string(),
             format!(r#"{{"type":"spawn","id":1,"config":"{}"#, "s3cret"),
@@ -522,27 +611,25 @@ mod tests {
     #[test]
     fn parse_refuses_each_out_of_range_member() {
         let refused = [
-            spawn_with(json!({"request_key": ""})),
-            spawn_with(json!({"request_key": "k".repeat(129)})),
-            spawn_with(json!({"request_key": "match 7"})),
-            spawn_with(json!({"request_key": "match-ä"})),
-            spawn_with(json!({"label": "é".repeat(201)})),
-            spawn_with(json!({"label": "Final\n"})),
-            spawn_with(json!({"game": ""})),
-            spawn_with(json!({"game": "g".repeat(65)})),
-            spawn_with(json!({"game": "OpenArena"})),
-            spawn_with(json!({"game": "open.arena"})),
-            spawn_with(json!({"game": "games/arena:1"})),
-            spawn_with(json!({"game": "openarena"})),
-            spawn_with(json!({"game": format!("{}:1", "g".repeat(65))})),
+            spawn_with(json!({"name": ""})),
+            spawn_with(json!({"name": "n".repeat(64)})),
+            spawn_with(json!({"name": "match 7"})),
+            spawn_with(json!({"name": "unmanaged.0123"})),
+            spawn_with(json!({"package": ""})),
+            spawn_with(json!({"package": "g".repeat(65)})),
+            spawn_with(json!({"package": "OpenArena"})),
+            spawn_with(json!({"package": "open.arena"})),
+            spawn_with(json!({"package": "games/arena:1"})),
+            spawn_with(json!({"package": "openarena"})),
+            spawn_with(json!({"package": format!("{}:1", "g".repeat(65))})),
             spawn_with(json!({"config": "c".repeat(65537)})),
             spawn_with(json!({"config": "map oa_dm1\u{0}"})),
-            json!({"type": "stop", "id": 9, "server_id": ""}),
-            json!({"type": "stop", "id": 9, "server_id": "s".repeat(65)}),
-            json!({"type": "status", "id": 9, "server_id": "s 1"}),
-            json!({"type": "command", "id": 9, "server_id": "s-1", "command": ""}),
-            json!({"type": "command", "id": 9, "server_id": "s-1", "command": "c".repeat(1025)}),
-            json!({"type": "command", "id": 9, "server_id": "s-1", "command": "map\noa_dm2"}),
+            json!({"type": "stop", "id": 9, "name": ""}),
+            json!({"type": "stop", "id": 9, "name": "s".repeat(64)}),
+            json!({"type": "status", "id": 9, "name": "s 1"}),
+            json!({"type": "command", "id": 9, "name": "s-1", "command": ""}),
+            json!({"type": "command", "id": 9, "name": "s-1", "command": "c".repeat(1025)}),
+            json!({"type": "command", "id": 9, "name": "s-1", "command": "map\noa_dm2"}),
         ];
         for frame in &refused {
             assert_answer(frame, ErrorCode::BadRequest);
@@ -550,15 +637,13 @@ mod tests {
 
         // Each limit is inclusive.
         let accepted = [
-            spawn_with(
-                json!({"request_key": "k".repeat(128), "label": "é".repeat(200),
-                              "game": format!("{}-_09:{}", "g".repeat(60), "t".repeat(64)),
-                              "config": "c".repeat(65536)}),
-            ),
-            spawn_with(json!({"label": "", "config": ""})),
-            spawn_with(json!({"game": "arena:1"})),
-            json!({"type": "stop", "id": 9, "server_id": "s".repeat(64)}),
-            json!({"type": "command", "id": 9, "server_id": "s-1", "command": "c".repeat(1024)}),
+            spawn_with(json!({"name": "n".repeat(63),
+                              "package": format!("{}-_09:{}", "g".repeat(60), "t".repeat(64)),
+                              "config": "c".repeat(65536)})),
+            spawn_with(json!({"config": ""})),
+            spawn_with(json!({"package": "arena:1"})),
+            json!({"type": "stop", "id": 9, "name": "s".repeat(63)}),
+            json!({"type": "command", "id": 9, "name": "s-1", "command": "c".repeat(1024)}),
         ];
         for frame in &accepted {
             let result = BrokerMessage::parse(&frame.to_string());
@@ -568,16 +653,16 @@ mod tests {
 
     #[test]
     fn a_plain_game_name_is_refused() {
-        let reply = answer(&spawn_with(json!({"game": "openarena"})));
+        let reply = answer(&spawn_with(json!({"package": "openarena"})));
         let Outcome::Error(error) = reply.outcome else {
             panic!("expected an error");
         };
         assert_eq!(error.code, ErrorCode::BadRequest);
         assert_eq!(
             error.message,
-            "bad spawn request: game must be a package name, as repository:tag"
+            "bad spawn request: package must be a package name, as repository:tag"
         );
-        let frame = spawn_with(json!({"game": "arena:1"}));
+        let frame = spawn_with(json!({"package": "arena:1"}));
         assert!(BrokerMessage::parse(&frame.to_string()).is_ok());
     }
 

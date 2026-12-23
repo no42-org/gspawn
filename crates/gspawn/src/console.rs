@@ -5,14 +5,14 @@
 
 //! The console of a game server: a small trait, and gcon behind it.
 
-use gspawn_protocol::{ErrorCode, Player, ProtocolError, ServerStatus};
+use gspawn_protocol::{ErrorCode, GameStatus, Player, ProtocolError};
 use std::future::Future;
 
 /// The console of one game server.
 pub trait Console: Send + Sync + 'static {
     fn command(&self, command: &str) -> impl Future<Output = Result<String, gcon::Error>> + Send;
     /// What the server reports about itself, in protocol terms.
-    fn status(&self) -> impl Future<Output = Result<ServerStatus, gcon::Error>> + Send;
+    fn status(&self) -> impl Future<Output = Result<GameStatus, gcon::Error>> + Send;
 }
 
 /// Opens consoles. One console per server, kept for the server's whole life,
@@ -39,7 +39,7 @@ impl Console for gcon::Client {
         gcon::Client::command(self, command)
     }
 
-    async fn status(&self) -> Result<ServerStatus, gcon::Error> {
+    async fn status(&self) -> Result<GameStatus, gcon::Error> {
         gcon::Client::status(self).await.map(server_status)
     }
 }
@@ -69,8 +69,8 @@ pub fn console_error(error: gcon::Error) -> ProtocolError {
 }
 
 /// gcon's status as the protocol reports it.
-fn server_status(status: gcon::Status) -> ServerStatus {
-    ServerStatus {
+fn server_status(status: gcon::Status) -> GameStatus {
+    GameStatus {
         name: status.name,
         map: status.map,
         max_players: status.max_players,
@@ -148,7 +148,7 @@ mod tests {
 
         assert_eq!(
             status,
-            ServerStatus {
+            GameStatus {
                 name: Some("gspawn test".into()),
                 map: Some("oa_dm1".into()),
                 max_players: Some(12),

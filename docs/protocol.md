@@ -91,12 +91,8 @@ It states the agent's protocol version, ID, host facts, packages and servers.
   "packages": ["gspawn-openarena:1"],
   "servers": [
     {
-      "server_id": "s-4k2m9x7q1b3z",
-      "label": "Final",
-      "game": "openarena",
-      "state": "ready",
-      "address": "192.0.2.10",
-      "port": 27960
+      "spec": {"name": "match-4711", "package": "gspawn-openarena:1"},
+      "status": {"state": "ready", "address": "192.0.2.10", "port": 27960}
     }
   ]
 }
@@ -116,7 +112,7 @@ The agent sends nothing else until it has the welcome.
 The broker sends no requests before it has sent the welcome.
 
 `packages` lists the packages on the box that a `spawn` can run without a pull.
-Each is a name as `spawn.game` takes it, `repository:tag`, sorted and without repeats.
+Each is a name as `spec.package` takes it, `repository:tag`, sorted and without repeats.
 A package is listed when its image is on the box below a trusted prefix and carries a valid definition label.
 When several trusted prefixes hold the name on the box, the image below the first of them decides, as it does for a `spawn`.
 The broker can prefer a box that needs no pull.
@@ -124,7 +120,7 @@ The agent asks Docker for the list at each connect and waits 5 seconds for the a
 The list is empty when Docker does not answer in time, and the agent logs a warning.
 An empty list does not mean the agent refuses a `spawn`: the agent pulls the image when the box lacks it.
 
-`servers` lists every server the agent knows, in the shape described in [Servers](#servers).
+`servers` lists every server the agent knows, each as described in [Spec and status](#spec-and-status).
 
 ### Version
 
@@ -167,35 +163,49 @@ A second connection from the same agent replaces the first.
 The broker ends the old one.
 It may drop the old connection without a close frame, as the dev broker does.
 
-## Servers
+## Spec and status
 
-The agent describes each game server with the same object everywhere: in `hello.servers`, in the `list` reply and in the `server_state` event.
+A server is an object with two members, `spec` and `status`.
+The agent sends it everywhere in the same shape: in `hello.servers`, in each entry of the `list` reply, in the `spawn` reply and in the `server_state` event.
 
 ```json
 {
-  "server_id": "s-4k2m9x7q1b3z",
-  "label": "Final",
-  "game": "openarena",
-  "state": "crashed",
-  "address": "192.0.2.10",
-  "port": 27960,
-  "exit_code": 139,
-  "log_tail": ["Sys_Error: boom"]
+  "spec": {
+    "name": "match-4711",
+    "package": "gspawn-openarena:1",
+    "settings": {"dedicated": "2"}
+  },
+  "status": {
+    "state": "crashed",
+    "address": "192.0.2.10",
+    "port": 27960,
+    "exit_code": 139,
+    "log_tail": ["Sys_Error: boom"]
+  }
 }
 ```
 
-`server_id`, `label`, `game` and `state` are always present.
-`server_id` is the agent's name for the server and is unique on one agent.
-`label` is the free text the broker gave at spawn.
-The agent stores and returns it and never interprets it.
-`game` is the package of the spawn, as `repository:tag`, in the form `hello.packages` lists.
-An `unmanaged` server without a record has no label and no game, so both are empty strings.
+The `spec` says what the broker asked for.
+It has these members:
 
+| Member | Meaning |
+| --- | --- |
+| `name` | The server's name. The broker picks it, and it is unique on one agent. See [Names](#names). |
+| `package` | The package, as `repository:tag`, in the form `hello.packages` lists. |
+| `settings` | The startup settings the broker chose, by name. Left out when there are none. A setting the broker left out is not listed, even though the agent used the default. |
+
+The `config` text of a `spawn` is not part of the spec.
+The agent never sends it back, in a reply, an event or a `list`.
+It keeps the text only while the server is in `fetching`, so a restart in that state can start the server.
+
+The `status` says where the server is.
+`state` is always present.
 The other members are the state's detail.
 A member that does not apply is left out, never sent as `null`.
 
 | Member | Meaning |
 | --- | --- |
+| `state` | Where the server is in its life. See [States](#states). |
 | `address` | Where players connect. |
 | `port` | The server's UDP game port. Absent until `starting`. |
 | `reason` | Why the server ended. |
@@ -203,6 +213,22 @@ A member that does not apply is left out, never sent as `null`.
 | `exit_code` | The container's exit code. |
 | `log_tail` | At most the last 50 lines of the server's log, oldest first. |
 | `container_id` | The Docker container's ID. |
+
+An `unmanaged` server without a record has no package and no settings.
+Its `spec` holds its name and an empty `package`.
+
+### Names
+
+A server name is 1 to 63 characters from `a-z`, `0-9` and `-`.
+It starts and ends with a letter or digit.
+`match-4711-map1` is a name.
+`Match_1`, `-a` and `a.b` are not.
+
+The broker picks the name, and the agent holds it as the key of the server.
+It is also the name of the server's Docker container, `gspawn-<name>`.
+`stop`, `command` and `status` address a server by it.
+The agent names an `unmanaged` server itself, with a name that holds a `.`, which no broker can pick.
+See [Unmanaged servers](#unmanaged-servers).
 
 ### States
 
@@ -220,7 +246,7 @@ A stop in `fetching` ends the server as `stopped` at once, with no `stopping` st
 A stop in `starting` or `ready` goes through `stopping`, and a `ready` server can also end as `crashed`.
 `stopped`, `crashed` and `failed` are final.
 
-| State | Meaning | Members besides the four above |
+| State | Meaning | Members of `status` besides `state` |
 | --- | --- | --- |
 | `fetching` | The agent finds or pulls the image, reads its definition, checks the settings and picks the port. | `address` |
 | `starting` | The container runs, but the server does not answer yet. | `address`, `port` |
@@ -260,9 +286,11 @@ After that it kills the container and the server fails with `start_timeout`.
 | `no_definition` | `failed` | The image has no definition label, or the label is invalid. The message is a fixed reason, such as `the image has no definition label`. |
 | `setting_not_allowed` | `failed` | The package has no setting of that name, or does not admit the value. The message names the setting. |
 | `no_free_port` | `failed` | Every port in the definition's range is taken. |
-| `agent_restarted` | `failed` | The agent restarted while the server was `fetching`, or `starting` with no container yet, and cannot resume it. |
+| `agent_restarted` | `failed` | The agent restarted while the server was `fetching` without its config, or `starting` with no container yet, and cannot resume it. |
 
-An ended server stays in the list for the retention time.
+An ended server stays in the list for the retention time, and keeps its name.
+A `spawn` of that name returns the ended server for the same spec, and is `name_conflict` for another.
+A `failed` server is the exception: a `spawn` drops it and starts a new server.
 The retention time is 4 hours by default, and `--keep-ended-hours` on `gspawn run` sets it.
 Then the agent drops the server: it removes the record and the server directory, and the server leaves the list.
 The agent sends no event for that.
@@ -275,8 +303,9 @@ While Docker does not remove it, because it still runs or Docker is down, the re
 The server directory therefore stays while a container may use it.
 
 To clear the state directory by hand, stop every live server first, then stop the agent, remove the directory and start the agent again.
-A record holds the request key of its server, the definition text it started with, and the console password until the server ends.
+A record holds the server's spec, the definition text it started with, the console password until the server ends, and the `config` text while the server is in `fetching`.
 The agent deletes the password when the server ends.
+It deletes the config when the server leaves `fetching`.
 A server whose record is gone while its container runs shows up as `unmanaged`, and the agent can only stop it.
 
 ### Unmanaged servers
@@ -288,6 +317,7 @@ It may hold a running match, so the agent leaves it running.
 
 - It counts toward `max_servers`.
 - It takes `stop` and nothing else.
+- Its name is taken. A `spawn` of that name is refused with `name_conflict`, whatever the spec.
 - `command` and `status` answer `not_ready`.
 - When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`.
 - Then the agent drops the server from its list.
@@ -295,19 +325,27 @@ It may hold a running match, so the agent leaves it running.
 - That event carries `exit_code` when Docker gives one, and no `log_tail`.
 - Then the agent drops the server and leaves the container in place.
 
-A server whose saved definition the agent cannot read keeps its own `server_id`, `label` and `game`.
+The exited container keeps the Docker name `gspawn-<name>`, and a new server of that name needs it.
+The server's directory stays in the state directory too.
+A new server never takes over the directory of an earlier one, because a container wrote the files in it.
+So the first `spawn` of that name after the drop is accepted and then ends `failed` with `start_failed`, because the directory exists or Docker refuses the name.
+That failed server is dropped with the directory and with the container by name, so a second `spawn` of the name works.
+A broker that wants the name back at once spawns it, waits for the `failed` event and spawns again.
+
+A server whose saved definition the agent cannot read keeps its own name and spec.
 The agent leaves its record as it is.
 An agent that reads the definition manages the server again after a restart.
 When such a server is stopped or its container exits, the agent does not drop it.
 It ends as the server it was spawned as: the event and the list carry its `address` and `port` again, and no `container_id`.
 The agent saves that end in the record, and the server stays in the list like any other ended server.
 
-Any other unmanaged server has no label and no game.
-Its `server_id` is the one on the container's label when that is a valid ID that no other server uses.
-Otherwise it is `s-` and the first 12 lowercase letters and digits of the container ID.
-A container whose derived ID is already another server's is not listed.
+Any other unmanaged server has no package and no settings, so its `package` is an empty string.
+Its name is the one on the container's `org.no42.gspawn.server` label, when that is a server name that no other server holds.
+Otherwise it is `unmanaged.` and the first 12 lowercase letters and digits of the container ID.
+`stop`, `command` and `status` take both forms.
+A container whose derived name is already another server's is not listed.
 A running container whose label names a server that has already ended is not that server's.
-It shows up as `unmanaged` under the derived ID, so the broker can see and stop it.
+It shows up as `unmanaged` under the derived name, so the broker can see and stop it.
 The agent removes only the exited container of an ended server, and keeps that server until the container is removed.
 
 ## Requests and replies
@@ -340,19 +378,23 @@ A failed reply has an `error` member instead, with a `code` and a `message`.
 ### spawn
 
 `spawn` starts a server.
+The broker picks the server's name.
 
 ```json
 {
   "type": "spawn",
   "id": 1,
-  "request_key": "match-7",
-  "label": "Final",
-  "game": "gspawn-openarena:1",
-  "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"
+  "spec": {
+    "name": "match-7",
+    "package": "gspawn-openarena:1",
+    "config": "set sv_hostname \"Final\"\nmap oa_dm1\n"
+  }
 }
 ```
 
-`game` names a package as `repository:tag`.
+`spec` has the members `name`, `package`, `settings` and `config`.
+`name` follows the rule in [Names](#names).
+`package` names a package as `repository:tag`.
 A package is a Docker image below a trusted registry prefix of the agent.
 The image carries the definition of the game as a label.
 [Packages](packages.md) has the rules for the name and for the definition.
@@ -382,42 +424,65 @@ The definition of the package declares which settings exist and which values eac
 A setting that the `spawn` leaves out takes the default from the definition.
 A setting the package does not declare, or a value it does not admit, ends the server as `failed` with `setting_not_allowed`.
 The message names the setting.
-The agent does not store settings and does not return them in `list` or `status`.
+The `spec` that the agent returns lists the settings the broker sent, and not the defaults it added.
 
-The reply comes at once, with the new server's ID.
-The server starts in `fetching`, with an address and no port.
+What the agent does depends on the server that holds the name now.
+Two specs are the same when `package`, `config` and `settings` are the same.
+The name is the key and is not part of the comparison.
+Two sets of settings are the same when they hold the same names with the same values.
+A setting sent with its default value differs from a setting left out.
+
+| The name is held by | The agent |
+| --- | --- |
+| No server, or a `failed` one | Starts a new server. A `failed` server is dropped first, with its container and its files. |
+| A server with the same spec, in any other state | Creates nothing. The reply holds that server as it is now. |
+| A server with another spec | Refuses with `name_conflict` and the message `the name is taken by a server with another spec`. |
+| An `unmanaged` server, with any spec | Refuses with `name_conflict` and the message `the name is taken by an unmanaged server`. |
+
+A `spawn` onto the name of a `failed` server waits until that server's task is over, at most 30 seconds, so its reply can come later than at once.
+Only one `spawn` at a time drops a failed server.
+A second `spawn` of that name waits for the first, then decides again.
+A `spawn` also waits while the agent's retention sweep removes the container of that failed server.
+The 30 seconds count for each spawn that drops.
+A spawn that waited for another spawn's drop and then drops the server itself waits again, so a reply can take longer than 30 seconds when several spawns of one failed name arrive together.
+Two `spawn` requests with one name that arrive at the same moment create one server.
+Both replies hold it.
+When the agent cannot drop the failed server, it answers `internal` and the old server stays listed as it was.
+The server limit is checked before anything is dropped.
+
+The reply comes at once, with the server as `server`.
+A new server starts in `fetching`, with an address and no port.
 Its progress arrives as `server_state` events.
 
 ```json
-{"type": "reply", "id": 1, "result": {"kind": "spawn", "server_id": "s-4k2m9x7q1b3z"}}
+{
+  "type": "reply",
+  "id": 1,
+  "result": {
+    "kind": "spawn",
+    "server": {
+      "spec": {"name": "match-7", "package": "gspawn-openarena:1"},
+      "status": {"state": "fetching", "address": "192.0.2.10"}
+    }
+  }
+}
 ```
 
-The agent checks a spawn in this order and refuses it with the first code that applies: `request_key_conflict`, `server_limit`.
+The agent checks a spawn in this order and refuses it with the first code that applies: `name_conflict`, `server_limit`.
 It checks nothing else at the request.
 Everything that needs the image happens in `fetching`: finding or pulling the image, reading the definition, checking the settings and picking the port.
 A check that fails there ends the server as `failed`, with the reason in [States](#states).
 If the agent cannot save the new server's record, it answers `internal` and creates nothing.
-The broker may retry with the same key.
-
-#### Request keys
-
-`request_key` makes a retry after a lost reply safe.
-The broker chooses it.
-
-- A second `spawn` with the same key and the same `label`, `game`, `config` and settings creates nothing. Its reply names the server the key is bound to, whatever that server's state.
-- Two sets of settings are the same when they hold the same names with the same values. A setting sent with its default value differs from a setting left out.
-- The same key with a different `label`, `game`, `config` or set of settings is refused with `request_key_conflict`.
-- The key stays bound after an agent restart, because the agent saves it with the server.
-- A key whose server ended in `failed` is free again, so the broker can retry with a corrected request. The retry creates a new server.
-- A key is free once the agent has dropped its server after the retention time. A `spawn` with it then creates a new server.
-- Two `spawn` requests with one key that arrive at the same moment create one server. Both replies name it.
+When it had dropped a `failed` server for this `spawn`, that server is gone too, so the name is free.
+The agent sends no event for the dropped server.
+The broker may retry with the same spec.
 
 ### stop
 
-`stop` stops a server.
+`stop` stops the server with the given `name`.
 
 ```json
-{"type": "stop", "id": 2, "server_id": "s-4k2m9x7q1b3z"}
+{"type": "stop", "id": 2, "name": "match-7"}
 ```
 
 The agent asks the game server to quit, waits up to 10 seconds, then kills the container.
@@ -454,10 +519,10 @@ See [Unmanaged servers](#unmanaged-servers).
 
 ### command
 
-`command` runs one console command on a `ready` server and returns what the console printed.
+`command` runs one console command on the `ready` server with the given `name` and returns what the console printed.
 
 ```json
-{"type": "command", "id": 3, "server_id": "s-4k2m9x7q1b3z", "command": "map oa_dm2"}
+{"type": "command", "id": 3, "name": "match-7", "command": "map oa_dm2"}
 ```
 
 ```json
@@ -485,10 +550,10 @@ Every later `command` then fails with `console_locked`.
 
 ### status
 
-`status` reads what a `ready` server reports about itself.
+`status` reads what the `ready` server with the given `name` reports about itself.
 
 ```json
-{"type": "status", "id": 4, "server_id": "s-4k2m9x7q1b3z"}
+{"type": "status", "id": 4, "name": "match-7"}
 ```
 
 ```json
@@ -515,14 +580,13 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 
 | Member | Limit |
 | --- | --- |
-| `request_key` | 1 to 128 bytes of visible ASCII, so no space. |
-| `label` | At most 200 characters, no control character. May be empty. |
-| `game` | A package name: `repository:tag`, each part 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. |
+| `name` of a `spawn` | A server name: 1 to 63 characters from `a-z`, `0-9` and `-`, starting and ending with a letter or digit. |
+| `package` | A package name: `repository:tag`, each part 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. |
 | `config` | At most 65536 bytes, no NUL. May be empty. |
 | `settings` | At most 32 members. May be left out. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
-| `server_id` | 1 to 64 bytes of visible ASCII. |
+| `name` of a `stop`, `command` or `status` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
 
 ### Error codes
@@ -534,8 +598,8 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `internal` | The agent failed while handling a request that it understood. For example it could not save a new server's record, or the console failed in a way no other code names. |
 | `busy` | The agent handles 64 requests at once on this connection. Try again later. |
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
-| `request_key_conflict` | The `request_key` is bound to a server spawned with other parameters. |
-| `unknown_server` | The agent has no server with this `server_id`. |
+| `name_conflict` | The name of a `spawn` is held by a server with another spec, or by an `unmanaged` server. |
+| `unknown_server` | The agent has no server with this name. |
 | `not_ready` | The server is not `ready`. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
 | `console_locked` | The game server refused the agent's console password. |
@@ -581,18 +645,14 @@ The agent sends an event when something happens that the broker did not ask abou
 An event has no `id` and gets no answer.
 
 `server_state` reports that a server changed state.
-`server` is the whole server object after the change.
+`server` is the whole server, `spec` and `status`, after the change.
 
 ```json
 {
   "type": "server_state",
   "server": {
-    "server_id": "s-4k2m9x7q1b3z",
-    "label": "Final",
-    "game": "openarena",
-    "state": "ready",
-    "address": "192.0.2.10",
-    "port": 27960
+    "spec": {"name": "match-7", "package": "gspawn-openarena:1"},
+    "status": {"state": "ready", "address": "192.0.2.10", "port": 27960}
   }
 }
 ```
@@ -610,25 +670,34 @@ The `hello` on the new connection carries what the dropped events would have sai
 ## Agent restarts
 
 The agent keeps a record of each server on disk.
-When it restarts, it leaves the containers running, matches them to the records by the container label, and carries on.
-When no container with the agent's label carries a live record's server ID, the agent uses the container ID in the record.
+When it restarts, it leaves the containers running, matches them to the records by the container's `org.no42.gspawn.server` label, and carries on.
+When no container with the agent's label carries a live record's name, the agent uses the container ID in the record.
 It sends no event for what it finds, so the broker learns it from the `hello` of its first connection.
 An ended server is listed again, and its retention time starts over.
+The record holds the `config` only while the server is in `fetching`.
+A server that was already `starting` has none, and the agent cannot start it again.
 
 | Record before the restart | Docker has | The server is |
 | --- | --- | --- |
-| `fetching`, no stop requested | anything | `failed` with `agent_restarted`. The agent does not resume a `fetching` server. The broker spawns again. |
-| `starting`, no stop requested | no container, and the record names none | `failed` with `agent_restarted`. |
+| `fetching`, no stop requested, the record holds the `config` | no container of the server's name | `fetching` again. The agent carries on with the spawn, with the spec and the config it saved. |
+| `fetching`, no stop requested, the record holds the `config` | an exited container of the server's name | `failed` with `agent_restarted`. The start would meet the container, which the agent removes. The broker spawns again under the same name. |
+| `fetching` | a running container of the server's name | `unmanaged`. The agent keeps the record. |
+| `fetching`, no stop requested, the record holds no `config` | anything | `failed` with `agent_restarted`. The broker spawns again under the same name. |
+| `starting`, no stop requested | no container, and the record names none | `failed` with `agent_restarted`. The broker spawns again under the same name. |
 | `starting`, no stop requested | no container, but the record names one | still `starting` until Docker answers a wait on that ID. Then `failed` with `exited_before_ready` when it is gone. |
 | `starting` | a container | still `starting`. The agent probes the console again with a fresh 60 seconds. |
 | `ready` | a container | `ready` again, or `crashed` with `exit_code` and `log_tail` when the container exited meanwhile. |
 | `ready` | no container, and the record names none | `crashed` with no `exit_code` and no `log_tail`. |
 | `ready` | no container, but the record names one | still `ready` until Docker answers a wait on that ID. Then `crashed` with no `exit_code` and no `log_tail` when it is gone. |
 | `stopping`, or a stop was requested | a container | The stop finishes. The server ends as `stopped`. |
-| `stopping`, or a stop was requested | no container | `stopped` with reason `requested`. This covers `fetching` and a `starting` server with no container. |
+| `stopping`, or a stop was requested | no container | `stopped` with reason `requested`. This covers `fetching`, which the agent does not start, and a `starting` server with no container. |
 | ended | an exited container | The same state. The agent removes the container. |
 | ended | a running container | The same state. The container is listed as `unmanaged`, and the ended server is kept until the container is removed. |
 | none | a running container | `unmanaged`. |
+
+A `fetching` server that carries on needs no running container.
+When Docker cannot list containers, the agent carries on without knowing whether a container of the name is left over.
+A leftover container then fails the start.
 
 A running server is handled by the definition text in its record.
 The agent does not read the image again and makes no call to Docker for it.
@@ -637,7 +706,7 @@ A moved tag, a removed image or a Docker that does not answer about the image ch
 A live server whose record holds no definition the agent can read is not managed.
 Such a record comes from an agent upgrade that changed the contract.
 Docker may list its container as running, or not list the container its record names at all.
-Then the server is listed as `unmanaged` under its own `server_id`, and its record stays as it is.
+Then the server is listed as `unmanaged` under its own name, and its record stays as it is.
 See [Unmanaged servers](#unmanaged-servers).
 Otherwise the table applies, with one change.
 Where the table says the server carries on, it ends instead with the message `the agent cannot read the server's definition`.
@@ -681,6 +750,11 @@ A broker must in turn protect the agents.
 - Put a timeout on the first frame, and close a connection that sends no valid `hello` soon after the upgrade.
   Make that timeout longer than 5 seconds: the agent asks Docker for `packages` before it sends the `hello`.
 - Wait for a `stop` reply as long as [stop](#stop) says.
+- Use the server name as the retry key of a `spawn`. After a lost reply, send the same spec again. It is safe, and it never makes a second server.
+- Remember that a `stopped` or `crashed` server keeps its name until the retention time drops it.
+  A `spawn` of that name with the same spec returns the ended server and starts nothing.
+  With another spec it is `name_conflict`.
+  Pick a fresh name for each new match.
 - Treat `log_tail`, `output` and `message` as untrusted text.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
@@ -728,7 +802,17 @@ The version check does not catch such a break, because it compares majors only.
 
 ## Changes in 0.4
 
-- A game is a package. `spawn.game` names a package as `repository:tag`, and an agent no longer reads game definitions from a directory. [Packages](packages.md) describes the contract.
+- A server has one name, which the broker picks. `server_id`, `request_key` and `label` are gone. The name is 1 to 63 characters from `a-z`, `0-9` and `-`, and starts and ends with a letter or digit.
+- `spawn` carries `spec` with the members `name`, `package`, `settings` and `config`. `spec.package` replaces `spawn.game`.
+- `stop`, `command` and `status` carry `name` where they carried `server_id`.
+- A server is `spec` and `status`. The `spawn` reply, the `server_state` event and each entry of `list` and `hello.servers` carry it so. The `spawn` reply holds it as `server`, where it held `server_id`.
+- The `spec` lists the settings of the spawn. The agent never sends `config` back.
+- The server's `state`, `address`, `port`, `reason`, `message`, `exit_code`, `log_tail` and `container_id` moved into `status`.
+- New error code `name_conflict`. `request_key_conflict` is gone.
+- A `spawn` of the name of a `failed` server drops that server and starts a new one.
+- An `unmanaged` server keeps the name on its container's label when that is a free server name. Otherwise it is `unmanaged.` and 12 characters of the container ID. Its name is taken.
+- A `fetching` server carries on after an agent restart when its record holds the `config` and no container of its name exists.
+- A game is a package. `spec.package` names a package as `repository:tag`, and an agent no longer reads game definitions from a directory. [Packages](packages.md) describes the contract.
 - `hello.games` is gone. `hello.packages` replaces it and lists the package names on the box.
 - `spawn` loses the member `files`.
 - A `spawn` names a package at the request only by its form. The agent checks the rest in `fetching`.

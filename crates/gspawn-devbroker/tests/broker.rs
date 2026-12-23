@@ -12,8 +12,8 @@ use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
     AgentMessage, BrokerMessage, Call, CloseReason, ErrorCode, Event, Hello, Outcome,
-    PROTOCOL_VERSION, ProtocolError, ProtocolVersion, Reply, ReplyBody, Request, ServerState,
-    ServerSummary, Spawn, Welcome,
+    PROTOCOL_VERSION, ProtocolError, ProtocolVersion, Reply, ReplyBody, Request, Server,
+    ServerSpec, ServerState, ServerStatus, Spawn, Welcome,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -487,19 +487,23 @@ async fn pause_cuts_connections_a_client_already_holds() {
     assert!(enroll().await.is_err());
 }
 
-fn summary(server_id: &str, state: ServerState) -> ServerSummary {
-    ServerSummary {
-        server_id: server_id.into(),
-        label: "match-1".into(),
-        game: "openarena".into(),
-        state,
-        address: None,
-        port: None,
-        reason: None,
-        message: None,
-        exit_code: None,
-        log_tail: None,
-        container_id: None,
+fn server(name: &str, state: ServerState) -> Server {
+    Server {
+        spec: ServerSpec {
+            name: name.into(),
+            package: "openarena:1".into(),
+            settings: Default::default(),
+        },
+        status: ServerStatus {
+            state,
+            address: None,
+            port: None,
+            reason: None,
+            message: None,
+            exit_code: None,
+            log_tail: None,
+            container_id: None,
+        },
     }
 }
 
@@ -510,7 +514,7 @@ async fn an_agent_event_is_published() {
     let mut socket = welcomed(broker.addr(), &id, &credential).await;
     let mut events = broker.events();
     let event = Event::ServerState {
-        server: summary("srv-1", ServerState::Ready),
+        server: server("srv-1", ServerState::Ready),
     };
     let frame = serde_json::to_string(&AgentMessage::Event(event.clone())).unwrap();
     socket.send(Message::text(frame)).await.unwrap();
@@ -629,11 +633,11 @@ async fn the_prompt_spawns_from_a_config_file() {
     let config = "set sv_hostname \"a match\"\nset g_gametype 0\n";
     std::fs::write(&path, config).unwrap();
 
-    let line = format!("spawn agent-1 openarena {} match-7", path.display());
+    let line = format!("spawn agent-1 match-7 openarena:1 {}", path.display());
     let (out, spawn) = tokio::join!(command(&broker, &line), async {
         let BrokerMessage::Request(Request {
             id,
-            call: Call::Spawn(spawn),
+            call: Call::Spawn { spec: spawn },
         }) = next_broker_message(&mut socket).await
         else {
             panic!("expected spawn");
@@ -641,7 +645,7 @@ async fn the_prompt_spawns_from_a_config_file() {
         let reply = AgentMessage::Reply(Reply {
             id,
             outcome: Outcome::Result(ReplyBody::Spawn {
-                server_id: "srv-1".into(),
+                server: server(&spawn.name, ServerState::Fetching),
             }),
         });
         socket
@@ -651,19 +655,17 @@ async fn the_prompt_spawns_from_a_config_file() {
         spawn
     });
     let Spawn {
-        request_key,
-        label,
-        game,
-        config: sent,
+        name,
+        package,
         settings,
+        config: sent,
     } = spawn;
     assert!(settings.is_empty());
     assert_eq!(
-        (label.as_str(), game.as_str(), sent.as_str()),
-        ("match-7", "openarena", config)
+        (name.as_str(), package.as_str(), sent.as_str()),
+        ("match-7", "openarena:1", config)
     );
-    assert!(!request_key.is_empty());
-    assert!(out.contains("srv-1"), "{out}");
+    assert!(out.contains("match-7"), "{out}");
 }
 
 #[tokio::test]
@@ -675,16 +677,15 @@ async fn the_prompt_spawns_with_settings() {
     let path = dir.path().join("server.cfg");
     std::fs::write(&path, "map oa_dm1\n").unwrap();
 
-    // With a label and without one.
-    for label in ["match-7 ", ""] {
+    {
         let line = format!(
-            "spawn agent-1 openarena {} {label}--set dedicated 2 --set fs_game cpma",
+            "spawn agent-1 match-7 openarena:1 {} --set dedicated 2 --set fs_game cpma",
             path.display()
         );
         let (out, spawn) = tokio::join!(command(&broker, &line), async {
             let BrokerMessage::Request(Request {
                 id,
-                call: Call::Spawn(spawn),
+                call: Call::Spawn { spec: spawn },
             }) = next_broker_message(&mut socket).await
             else {
                 panic!("expected spawn");
@@ -692,7 +693,7 @@ async fn the_prompt_spawns_with_settings() {
             let reply = AgentMessage::Reply(Reply {
                 id,
                 outcome: Outcome::Result(ReplyBody::Spawn {
-                    server_id: "srv-1".into(),
+                    server: server(&spawn.name, ServerState::Fetching),
                 }),
             });
             socket
@@ -701,8 +702,8 @@ async fn the_prompt_spawns_with_settings() {
                 .unwrap();
             spawn
         });
-        assert!(out.contains("srv-1"), "{out}");
-        assert_eq!(spawn.label, label.trim());
+        assert!(out.contains("match-7"), "{out}");
+        assert_eq!(spawn.name, "match-7");
         let settings: Vec<(&str, &str)> = spawn
             .settings
             .iter()
@@ -723,7 +724,7 @@ async fn a_set_argument_with_a_missing_value_shows_the_help() {
     ] {
         let out = command(
             &broker,
-            &format!("spawn agent-1 openarena /nonexistent {tail}"),
+            &format!("spawn agent-1 match-7 openarena:1 /nonexistent {tail}"),
         )
         .await;
         assert!(out.starts_with("commands:"), "{tail}: {out}");
@@ -737,7 +738,10 @@ async fn a_stray_argument_shows_the_help() {
     let path = dir.path().join("server.cfg");
     std::fs::write(&path, "map oa_dm1\n").unwrap();
     for stray in ["--file baseoa/zz.pk3 abc", "one two", "m --file a b c d"] {
-        let line = format!("spawn agent-1 openarena {} {stray}", path.display());
+        let line = format!(
+            "spawn agent-1 match-7 openarena:1 {} {stray}",
+            path.display()
+        );
         let out = command(&broker, &line).await;
         assert!(out.starts_with("commands:"), "{line}: {out}");
     }

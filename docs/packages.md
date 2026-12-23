@@ -3,7 +3,7 @@
 A game is a package.
 A package is a Docker image that carries its own definition as the label `org.no42.gspawn.definition`.
 The definition is a TOML text that tells the agent how to run the game.
-A broker names a package in `spawn`, and the agent does the rest.
+A broker names a package in the spec of a `spawn`, and the agent does the rest.
 This page is for people who build packages.
 
 ## Trust
@@ -146,7 +146,7 @@ The agent's own config file, which holds the broker credential, is never mounted
 The password is never in a process argument, an environment variable, a label or a message to the broker.
 
 Each container runs with host networking, a read-only root file system, all capabilities dropped and `no-new-privileges`.
-It carries the labels `org.no42.gspawn.agent` and `org.no42.gspawn.server`, and the name `gspawn-<server_id>`.
+It carries the labels `org.no42.gspawn.agent` and `org.no42.gspawn.server`, and the name `gspawn-<name>`.
 It has two mounts: the server's directory at `data_dir` and the password file at `agent_config_mount`.
 The agent picks the port and the password.
 

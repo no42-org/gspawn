@@ -122,45 +122,46 @@ async fn agent(broker: &DevBroker, log: &str, env: &[(&str, &str)]) -> TestAgent
     }
 }
 
-fn spawn_call(key: &str, config: &str) -> Call {
-    Call::Spawn(Spawn {
-        request_key: key.into(),
-        label: "integration".into(),
-        game: "gspawn-openarena:1".into(),
-        config: config.into(),
-        settings: BTreeMap::new(),
-    })
+fn spawn_call(name: &str, config: &str) -> Call {
+    Call::Spawn {
+        spec: Spawn {
+            name: name.into(),
+            package: "gspawn-openarena:1".into(),
+            settings: BTreeMap::new(),
+            config: config.into(),
+        },
+    }
 }
 
 async fn request(broker: &DevBroker, agent: &AgentProcess, call: Call) -> Outcome {
     broker.request(agent.agent_id(), call).await.unwrap()
 }
 
-/// Sends a spawn of `CONFIG` and returns the server ID.
-async fn spawn(broker: &DevBroker, agent: &AgentProcess, key: &str) -> String {
-    match request(broker, agent, spawn_call(key, CONFIG)).await {
-        Outcome::Result(ReplyBody::Spawn { server_id }) => server_id,
+/// Sends a spawn of `CONFIG` for the server `name` and returns the name the agent answers.
+async fn spawn(broker: &DevBroker, agent: &AgentProcess, name: &str) -> String {
+    match request(broker, agent, spawn_call(name, CONFIG)).await {
+        Outcome::Result(ReplyBody::Spawn { server }) => server.spec.name,
         other => panic!("expected a spawn reply, got {other:?}"),
     }
 }
 
-/// Spawns with `key` and waits for `ready`.
-async fn spawn_ready(broker: &DevBroker, agent: &AgentProcess, key: &str) -> String {
+/// Spawns the server `name` and waits for `ready`.
+async fn spawn_ready(broker: &DevBroker, agent: &AgentProcess, name: &str) -> String {
     let mut events = broker.events();
-    let server_id = spawn(broker, agent, key).await;
-    wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
-    server_id
+    let name = spawn(broker, agent, name).await;
+    wait_for_state(&mut events, &name, ServerState::Ready, READY_WITHIN).await;
+    name
 }
 
 /// The stored record of a server, as JSON.
-fn record(agent: &AgentProcess, server_id: &str) -> serde_json::Value {
-    let path = agent.state_dir().join(format!("meta/{server_id}.json"));
+fn record(agent: &AgentProcess, name: &str) -> serde_json::Value {
+    let path = agent.state_dir().join(format!("meta/{name}.json"));
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 /// The container the stored record of a server names.
-fn container_of(agent: &AgentProcess, server_id: &str) -> String {
-    record(agent, server_id)["container_id"]
+fn container_of(agent: &AgentProcess, name: &str) -> String {
+    record(agent, name)["container_id"]
         .as_str()
         .expect("the record names a container")
         .into()
@@ -210,13 +211,13 @@ async fn a_server_is_spawned_used_and_stopped() {
         "{hello:?}"
     );
 
-    let server_id = spawn(&broker, &agent, "k-used").await;
-    let ready = wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
+    let name = spawn(&broker, &agent, "k-used").await;
+    let ready = wait_for_state(&mut events, &name, ServerState::Ready, READY_WITHIN).await;
     // The console answered on the agent's port with the agent's password.
-    assert_eq!(ready.port, Some(27960));
+    assert_eq!(ready.status.port, Some(27960));
 
     let call = Call::Command {
-        server_id: server_id.clone(),
+        name: name.clone(),
         command: "echo hello-gspawn".into(),
     };
     let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
@@ -224,9 +225,7 @@ async fn a_server_is_spawned_used_and_stopped() {
     };
     assert!(output.contains("hello-gspawn"), "{output}");
 
-    let call = Call::Status {
-        server_id: server_id.clone(),
-    };
+    let call = Call::Status { name: name.clone() };
     let ReplyBody::Status(status) = result(request(&broker, &agent, call).await) else {
         panic!("expected a status reply");
     };
@@ -234,18 +233,18 @@ async fn a_server_is_spawned_used_and_stopped() {
     assert_eq!(status.name.as_deref(), Some("gspawn test"));
 
     let again = spawn(&broker, &agent, "k-used").await;
-    assert_eq!(again, server_id);
+    assert_eq!(again, name);
     let other = spawn_call("k-used", "map oa_dm2\n");
     assert_eq!(
         error_code(request(&broker, &agent, other).await),
-        ErrorCode::RequestKeyConflict
+        ErrorCode::NameConflict
     );
 
-    let password = record(&agent, &server_id)["password"]
+    let password = record(&agent, &name)["password"]
         .as_str()
         .unwrap()
         .to_owned();
-    let container = container_of(&agent, &server_id);
+    let container = container_of(&agent, &name);
     let found = inspect(&container).await.expect("the container exists");
     let host = found.host_config.unwrap();
     assert_eq!(host.network_mode.as_deref(), Some("host"));
@@ -264,15 +263,16 @@ async fn a_server_is_spawned_used_and_stopped() {
         assert!(!shown.iter().any(|s| s.contains(secret)), "{shown:?}");
     }
 
-    let stop = || Call::Stop {
-        server_id: server_id.clone(),
-    };
+    let stop = || Call::Stop { name: name.clone() };
     assert_eq!(
         result(request(&broker, &agent, stop()).await),
         ReplyBody::Stop
     );
-    let stopped = wait_for_state(&mut events, &server_id, ServerState::Stopped, EVENT_WITHIN).await;
-    assert_eq!(stopped.reason, Some(gspawn_protocol::EndReason::Requested));
+    let stopped = wait_for_state(&mut events, &name, ServerState::Stopped, EVENT_WITHIN).await;
+    assert_eq!(
+        stopped.status.reason,
+        Some(gspawn_protocol::EndReason::Requested)
+    );
     assert!(inspect(&container).await.is_none(), "the container is gone");
     assert_eq!(
         result(request(&broker, &agent, stop()).await),
@@ -289,21 +289,87 @@ async fn a_server_is_spawned_used_and_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_spec_names_its_server() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let mut events = broker.events();
+
+    let ReplyBody::Spawn { server } =
+        result(request(&broker, &agent, spawn_call("it-spec", CONFIG)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    assert_eq!(server.spec.name, "it-spec");
+    assert_eq!(server.spec.package, "gspawn-openarena:1");
+    assert!(
+        matches!(
+            server.status.state,
+            ServerState::Fetching | ServerState::Starting | ServerState::Ready
+        ),
+        "{server:?}"
+    );
+    let ready = wait_for_state(&mut events, "it-spec", ServerState::Ready, READY_WITHIN).await;
+
+    // The same spawn again answers the server as it is now.
+    let ReplyBody::Spawn { server: again } =
+        result(request(&broker, &agent, spawn_call("it-spec", CONFIG)).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    assert_eq!(again.status.state, ServerState::Ready);
+    assert_eq!(again.status.port, ready.status.port);
+
+    let other = spawn_call("it-spec", "map oa_dm2\n");
+    assert_eq!(
+        error_code(request(&broker, &agent, other).await),
+        ErrorCode::NameConflict
+    );
+
+    let container = container_of(&agent, "it-spec");
+    let found = inspect("gspawn-it-spec")
+        .await
+        .expect("the container exists");
+    assert_eq!(found.id.as_deref(), Some(container.as_str()));
+
+    let call = Call::Command {
+        name: "it-spec".into(),
+        command: "echo hello".into(),
+    };
+    let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
+        panic!("expected a command reply");
+    };
+    assert_eq!(output, "hello\n");
+
+    let stop = Call::Stop {
+        name: "it-spec".into(),
+    };
+    assert_eq!(
+        result(request(&broker, &agent, stop).await),
+        ReplyBody::Stop
+    );
+    let stopped = wait_for_state(&mut events, "it-spec", ServerState::Stopped, EVENT_WITHIN).await;
+    assert_eq!(
+        stopped.status.reason,
+        Some(gspawn_protocol::EndReason::Requested)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_killed_container_is_reported_as_crashed() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &[]).await;
     let mut events = broker.events();
-    let server_id = spawn(&broker, &agent, "k-killed").await;
-    wait_for_state(&mut events, &server_id, ServerState::Ready, READY_WITHIN).await;
+    let name = spawn(&broker, &agent, "k-killed").await;
+    wait_for_state(&mut events, &name, ServerState::Ready, READY_WITHIN).await;
 
-    let container = container_of(&agent, &server_id);
+    let container = container_of(&agent, &name);
     docker()
         .kill_container(&container, None::<KillContainerOptions>)
         .await
         .unwrap();
-    let crashed = wait_for_state(&mut events, &server_id, ServerState::Crashed, EVENT_WITHIN).await;
-    assert_eq!(crashed.exit_code, Some(137));
-    let log_tail = crashed.log_tail.unwrap_or_default();
+    let crashed = wait_for_state(&mut events, &name, ServerState::Crashed, EVENT_WITHIN).await;
+    assert_eq!(crashed.status.exit_code, Some(137));
+    let log_tail = crashed.status.log_tail.unwrap_or_default();
     assert!(!log_tail.is_empty());
 }
 
@@ -311,30 +377,30 @@ async fn a_killed_container_is_reported_as_crashed() {
 async fn a_server_survives_an_agent_restart() {
     let broker = start_broker().await;
     let mut agent = agent(&broker, "info", &[]).await;
-    let server_id = spawn_ready(&broker, &agent, "k-restart").await;
-    let container = container_of(&agent, &server_id);
+    let name = spawn_ready(&broker, &agent, "k-restart").await;
+    let container = container_of(&agent, &name);
 
     agent.terminate().await;
     assert!(running(&container).await, "the container still runs");
     let mut events = broker.events();
     agent.restart(&broker).await;
     let hello = next_hello(&mut events, EVENT_WITHIN).await;
-    let listed = hello.servers.iter().find(|s| s.server_id == server_id);
+    let listed = hello.servers.iter().find(|s| s.spec.name == name);
     assert_eq!(
-        listed.map(|s| &s.state),
+        listed.map(|s| &s.status.state),
         Some(&ServerState::Ready),
         "{hello:?}"
     );
 
     let call = Call::Command {
-        server_id: server_id.clone(),
+        name: name.clone(),
         command: "echo still-here".into(),
     };
     let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
         panic!("expected a command reply");
     };
     assert!(output.contains("still-here"), "{output}");
-    let stop = Call::Stop { server_id };
+    let stop = Call::Stop { name };
     assert_eq!(
         result(request(&broker, &agent, stop).await),
         ReplyBody::Stop
@@ -346,14 +412,14 @@ async fn a_server_survives_an_agent_restart() {
 async fn a_server_survives_a_broken_link() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &[]).await;
-    let server_id = spawn_ready(&broker, &agent, "k-link").await;
+    let name = spawn_ready(&broker, &agent, "k-link").await;
 
     let mut events = broker.events();
     broker.disconnect(agent.agent_id());
     let hello = next_hello(&mut events, EVENT_WITHIN).await;
-    let listed = hello.servers.iter().find(|s| s.server_id == server_id);
+    let listed = hello.servers.iter().find(|s| s.spec.name == name);
     assert_eq!(
-        listed.map(|s| &s.state),
+        listed.map(|s| &s.status.state),
         Some(&ServerState::Ready),
         "{hello:?}"
     );
@@ -363,33 +429,31 @@ async fn a_server_survives_a_broken_link() {
 async fn a_container_without_its_record_is_listed_as_unmanaged() {
     let broker = start_broker().await;
     let mut agent = agent(&broker, "info", &[]).await;
-    let server_id = spawn_ready(&broker, &agent, "k-unmanaged").await;
-    let container = container_of(&agent, &server_id);
+    let name = spawn_ready(&broker, &agent, "k-unmanaged").await;
+    let container = container_of(&agent, &name);
 
     agent.terminate().await;
-    std::fs::remove_file(agent.state_dir().join(format!("meta/{server_id}.json"))).unwrap();
+    std::fs::remove_file(agent.state_dir().join(format!("meta/{name}.json"))).unwrap();
     let mut events = broker.events();
     agent.restart(&broker).await;
     let hello = next_hello(&mut events, EVENT_WITHIN).await;
     let listed = hello
         .servers
         .iter()
-        .find(|s| s.container_id.as_deref() == Some(container.as_str()))
+        .find(|s| s.status.container_id.as_deref() == Some(container.as_str()))
         .unwrap_or_else(|| panic!("the container is listed: {hello:?}"));
-    assert_eq!(listed.state, ServerState::Unmanaged);
-    let unmanaged_id = listed.server_id.clone();
+    assert_eq!(listed.status.state, ServerState::Unmanaged);
+    let unmanaged_id = listed.spec.name.clone();
 
     let call = Call::Command {
-        server_id: unmanaged_id.clone(),
+        name: unmanaged_id.clone(),
         command: "echo nobody".into(),
     };
     assert_eq!(
         error_code(request(&broker, &agent, call).await),
         ErrorCode::NotReady
     );
-    let stop = Call::Stop {
-        server_id: unmanaged_id,
-    };
+    let stop = Call::Stop { name: unmanaged_id };
     assert_eq!(
         result(request(&broker, &agent, stop).await),
         ReplyBody::Stop
@@ -402,17 +466,17 @@ async fn a_spawn_without_docker_fails_cleanly() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &NO_DOCKER).await;
     let mut events = broker.events();
-    let server_id = spawn(&broker, &agent, "k-no-docker").await;
-    let failed = wait_for_state(&mut events, &server_id, ServerState::Failed, EVENT_WITHIN).await;
+    let name = spawn(&broker, &agent, "k-no-docker").await;
+    let failed = wait_for_state(&mut events, &name, ServerState::Failed, EVENT_WITHIN).await;
     assert_eq!(
-        failed.reason,
+        failed.status.reason,
         Some(gspawn_protocol::EndReason::ImagePullFailed)
     );
-    assert!(failed.message.is_some_and(|m| !m.is_empty()));
+    assert!(failed.status.message.is_some_and(|m| !m.is_empty()));
     let ReplyBody::List { servers } = result(request(&broker, &agent, Call::List).await) else {
         panic!("expected a list reply");
     };
-    assert!(servers.iter().any(|s| s.server_id == server_id));
+    assert!(servers.iter().any(|s| s.spec.name == name));
 }
 
 #[tokio::test]
@@ -420,28 +484,28 @@ async fn a_package_the_box_lacks_is_pulled() {
     let broker = start_broker().await;
     let agent = agent(&broker, "info", &[]).await;
     let mut events = broker.events();
-    let Call::Spawn(mut absent) = spawn_call("k-absent", CONFIG) else {
+    let Call::Spawn { spec: mut absent } = spawn_call("k-absent", CONFIG) else {
         unreachable!()
     };
-    absent.game = "gspawn-absent:0".into();
-    let server_id = match request(&broker, &agent, Call::Spawn(absent)).await {
-        Outcome::Result(ReplyBody::Spawn { server_id }) => server_id,
+    absent.package = "gspawn-absent:0".into();
+    let name = match request(&broker, &agent, Call::Spawn { spec: absent }).await {
+        Outcome::Result(ReplyBody::Spawn { server }) => server.spec.name,
         other => panic!("expected a spawn reply, got {other:?}"),
     };
-    let failed = wait_for_state(&mut events, &server_id, ServerState::Failed, EVENT_WITHIN).await;
+    let failed = wait_for_state(&mut events, &name, ServerState::Failed, EVENT_WITHIN).await;
     assert_eq!(
-        failed.reason,
+        failed.status.reason,
         Some(gspawn_protocol::EndReason::ImagePullFailed)
     );
     // Docker's answer to the lookup is "No such image". The message is the pull's failure.
-    let message = failed.message.unwrap();
+    let message = failed.status.message.unwrap();
     assert!(!message.contains("No such image"), "{message}");
 }
 
 /// The value the engine reports for the cvar `dedicated`.
-async fn dedicated_of(broker: &DevBroker, agent: &AgentProcess, server_id: &str) -> String {
+async fn dedicated_of(broker: &DevBroker, agent: &AgentProcess, name: &str) -> String {
     let call = Call::Command {
-        server_id: server_id.into(),
+        name: name.into(),
         command: "dedicated".into(),
     };
     match result(request(broker, agent, call).await) {
@@ -461,15 +525,17 @@ async fn a_spawn_sets_a_startup_setting() {
     let no_masters: String = (1..=5)
         .map(|n| format!("set sv_master{n} \"\"\n"))
         .collect();
-    let Call::Spawn(mut spawn) = spawn_call("k-setting", &format!("{no_masters}{CONFIG}")) else {
+    let Call::Spawn { spec: mut spawn } = spawn_call("k-setting", &format!("{no_masters}{CONFIG}"))
+    else {
         unreachable!();
     };
     spawn.settings.insert("dedicated".into(), "2".into());
-    let ReplyBody::Spawn { server_id: set } =
-        result(request(&broker, &agent, Call::Spawn(spawn)).await)
+    let ReplyBody::Spawn { server } =
+        result(request(&broker, &agent, Call::Spawn { spec: spawn }).await)
     else {
         panic!("expected a spawn reply");
     };
+    let set = server.spec.name;
     wait_for_state(&mut events, &set, ServerState::Ready, READY_WITHIN).await;
     let output = dedicated_of(&broker, &agent, &set).await;
     assert!(output.contains("\"dedicated\" is:\"2"), "{output}");
@@ -479,18 +545,19 @@ async fn a_spawn_sets_a_startup_setting() {
     let output = dedicated_of(&broker, &agent, &default).await;
     assert!(output.contains("\"dedicated\" is:\"1"), "{output}");
 
-    let Call::Spawn(mut refused) = spawn_call("k-refused", CONFIG) else {
+    let Call::Spawn { spec: mut refused } = spawn_call("k-refused", CONFIG) else {
         unreachable!();
     };
     refused.settings.insert("dedicated".into(), "3".into());
-    let ReplyBody::Spawn { server_id: refused } =
-        result(request(&broker, &agent, Call::Spawn(refused)).await)
+    let ReplyBody::Spawn { server } =
+        result(request(&broker, &agent, Call::Spawn { spec: refused }).await)
     else {
         panic!("expected a spawn reply");
     };
+    let refused = server.spec.name;
     let failed = wait_for_state(&mut events, &refused, ServerState::Failed, EVENT_WITHIN).await;
     assert_eq!(
-        failed.reason,
+        failed.status.reason,
         Some(gspawn_protocol::EndReason::SettingNotAllowed)
     );
 }
@@ -525,7 +592,7 @@ impl Drop for TagRestorer {
 async fn a_server_is_found_again_without_its_image_tag() {
     let broker = start_broker().await;
     let mut agent = agent(&broker, "info", &[]).await;
-    let server_id = spawn_ready(&broker, &agent, "k-untagged").await;
+    let name = spawn_ready(&broker, &agent, "k-untagged").await;
     agent.terminate().await;
 
     // -f, because Docker refuses to untag an image a running container uses.
@@ -549,9 +616,9 @@ async fn a_server_is_found_again_without_its_image_tag() {
     let mut events = broker.events();
     agent.restart(&broker).await;
     let hello = next_hello(&mut events, EVENT_WITHIN).await;
-    let listed = hello.servers.iter().find(|s| s.server_id == server_id);
+    let listed = hello.servers.iter().find(|s| s.spec.name == name);
     assert_eq!(
-        listed.map(|s| &s.state),
+        listed.map(|s| &s.status.state),
         Some(&ServerState::Ready),
         "{hello:?}"
     );
@@ -561,14 +628,14 @@ async fn a_server_is_found_again_without_its_image_tag() {
         "{hello:?}"
     );
     let call = Call::Command {
-        server_id: server_id.clone(),
+        name: name.clone(),
         command: "echo untagged".into(),
     };
     let ReplyBody::Command { output } = result(request(&broker, &agent, call).await) else {
         panic!("expected a command reply");
     };
     assert!(output.contains("untagged"), "{output}");
-    let stop = Call::Stop { server_id };
+    let stop = Call::Stop { name };
     assert_eq!(
         result(request(&broker, &agent, stop).await),
         ReplyBody::Stop

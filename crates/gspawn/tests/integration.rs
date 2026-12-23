@@ -1072,10 +1072,10 @@ async fn broker_with_password(password: &str) -> common::TestBroker {
     .await
 }
 
-/// An agent with `GSPAWN_LOG=debug` that trusts only the test registry.
-async fn registry_agent(broker: &DevBroker) -> TestAgent {
+/// An agent with `GSPAWN_LOG=<log>` that trusts only the test registry.
+async fn registry_agent(broker: &DevBroker, log: &str) -> TestAgent {
     TestAgent {
-        process: Some(AgentProcess::start_trusting(broker, "debug", &[], REGISTRY_PREFIX).await),
+        process: Some(AgentProcess::start_trusting(broker, log, &[], REGISTRY_PREFIX).await),
     }
 }
 
@@ -1098,13 +1098,13 @@ async fn a_package_is_pulled_from_a_registry_with_a_login() {
     let _registry = TestRegistry::start().await;
 
     let broker = start_broker().await;
-    let agent = registry_agent(&broker).await;
+    let agent = registry_agent(&broker, "debug").await;
     let anonymous = spawn_pulled(&broker, &agent, "r-anon", ServerState::Failed).await;
     assert_eq!(anonymous.status.reason, Some(EndReason::ImagePullFailed));
 
     let wrong = "marker-wrong-password";
     let broker = broker_with_password(wrong).await;
-    let mut agent = registry_agent(&broker).await;
+    let mut agent = registry_agent(&broker, "debug").await;
     let refused = spawn_pulled(&broker, &agent, "r-wrong", ServerState::Failed).await;
     assert_eq!(refused.status.reason, Some(EndReason::ImagePullFailed));
     let message = refused.status.message.unwrap_or_default();
@@ -1113,12 +1113,22 @@ async fn a_package_is_pulled_from_a_registry_with_a_login() {
     assert!(!stderr.contains(wrong), "the password is in the log");
 
     let broker = broker_with_password(REGISTRY_PASSWORD).await;
-    let mut agent = registry_agent(&broker).await;
+    // The most verbose log, so a library that traces the welcome or the pull would show it.
+    let mut agent = registry_agent(&broker, "trace").await;
     spawn_pulled(&broker, &agent, "r-login", ServerState::Ready).await;
     let stderr = agent.terminate().await;
     assert!(
         !stderr.contains(REGISTRY_PASSWORD),
         "the password is in the log"
+    );
+    assert!(
+        !stderr.to_ascii_lowercase().contains("x-registry-auth"),
+        "the login header is in the log"
+    );
+    // `REGISTRY_PASSWORD` in base64, without padding, so both forms match.
+    assert!(
+        !stderr.contains("Z3NwYXduLXRlc3QtcGFzc3dvcmQ"),
+        "the password is in the log in base64"
     );
     let record = std::fs::read_to_string(agent.state_dir().join("meta/r-login.json")).unwrap();
     assert!(

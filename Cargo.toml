@@ -29,7 +29,9 @@ tokio-tungstenite = { version = "0.30.0" }
 tracing = "0.1.45"
 futures-util = "0.3.34"
 clap = { version = "4.6.10", features = ["derive"] }
-# No `tracing-log`: it would bring reqwest's `log` lines, which hold URLs, into the agent's log.
+# No `tracing-log`: it would bring `log` lines into the agent's log.
+# reqwest's hold URLs.
+# The WebSocket library's trace holds each message it receives, and the welcome carries registry passwords.
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 rand = "0.10.5"
 # The Unix socket only: no TLS, no HTTP.

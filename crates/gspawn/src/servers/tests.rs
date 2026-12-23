@@ -1943,6 +1943,8 @@ async fn a_refused_pull_names_no_password() {
     let saved = std::fs::read_to_string(rig.root.path().join("meta/k1.json")).unwrap();
     assert!(!saved.contains("marker-password"), "{saved}");
     let logged = logs.text();
+    // Docker's error is in the log, so the capture hears this pull.
+    assert!(logged.contains("unauthorized"), "{logged}");
     assert!(!logged.contains("marker-password"), "{logged}");
 }
 

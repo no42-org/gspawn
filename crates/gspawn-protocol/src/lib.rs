@@ -23,7 +23,8 @@ pub use agent::{
     UploadOutcome,
 };
 pub use broker::{
-    BrokerMessage, Call, DEFAULT_MAX_LIFETIME_SECS, Request, Spawn, Unreadable, UploadUrl, Welcome,
+    BrokerMessage, Call, DEFAULT_MAX_LIFETIME_SECS, RegistryLogin, Request, Spawn, Unreadable,
+    UploadUrl, Welcome,
 };
 pub use close::CloseReason;
 pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};

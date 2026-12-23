@@ -488,6 +488,26 @@
       "pattern": "^[0-9]+\\.[0-9]+$",
       "type": "string"
     },
+    "RegistryLogin": {
+      "description": "A login for one registry host, as `docker login` would take it. Debug redacts `password`.",
+      "properties": {
+        "password": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "registry",
+        "username",
+        "password"
+      ],
+      "type": "object"
+    },
     "Reply": {
       "description": "Answer to the request with the same `id`.\nCarries either a `result` or an `error` member.",
       "oneOf": [
@@ -1102,6 +1122,13 @@
             }
           ],
           "description": "The protocol version the broker speaks. A 0.1 broker leaves it out."
+        },
+        "registry_logins": {
+          "description": "The registry logins the agent uses to pull images. Left out on the wire when empty.",
+          "items": {
+            "$ref": "#/$defs/RegistryLogin"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -1109,5 +1136,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.5"
+  "x-protocol-version": "0.6"
 }

@@ -33,6 +33,27 @@ pub struct Welcome {
     /// The protocol version the broker speaks. A 0.1 broker leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ProtocolVersion>,
+    /// The registry logins the agent uses to pull images. Left out on the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_logins: Vec<RegistryLogin>,
+}
+
+/// A login for one registry host, as `docker login` would take it. Debug redacts `password`.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RegistryLogin {
+    pub registry: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for RegistryLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryLogin")
+            .field("registry", &self.registry)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// One request from the broker. On the wire `id` sits next to the members of `call`.
@@ -361,7 +382,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{ErrorCode, Outcome, ProtocolError, ProtocolVersion, ServerSpec};
+    use crate::{ErrorCode, Outcome, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, ServerSpec};
 
     fn assert_wire(msg: BrokerMessage, wire: Value) {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
@@ -413,7 +434,10 @@ mod tests {
     #[test]
     fn welcome_wire_format() {
         assert_wire(
-            BrokerMessage::Welcome(Welcome { protocol: None }),
+            BrokerMessage::Welcome(Welcome {
+                protocol: None,
+                registry_logins: vec![],
+            }),
             json!({"type": "welcome"}),
         );
     }
@@ -423,16 +447,63 @@ mod tests {
         assert_wire(
             BrokerMessage::Welcome(Welcome {
                 protocol: Some(ProtocolVersion { major: 0, minor: 2 }),
+                registry_logins: vec![],
             }),
             json!({"type": "welcome", "protocol": "0.2"}),
         );
     }
 
     #[test]
+    fn welcome_with_logins_wire_format() {
+        assert_wire(
+            BrokerMessage::Welcome(Welcome {
+                protocol: Some(PROTOCOL_VERSION),
+                registry_logins: vec![RegistryLogin {
+                    registry: "registry.example.org".into(),
+                    username: "pull".into(),
+                    password: "s3cret".into(),
+                }],
+            }),
+            json!({"type": "welcome", "protocol": "0.6", "registry_logins": [
+                {"registry": "registry.example.org", "username": "pull", "password": "s3cret"}
+            ]}),
+        );
+    }
+
+    #[test]
+    fn a_welcome_with_17_logins_and_a_long_text_is_read() {
+        let login =
+            json!({"registry": "r.example.org", "username": "u", "password": "p".repeat(5000)});
+        let frame = json!({"type": "welcome", "registry_logins": vec![login; 17]}).to_string();
+        let Ok(BrokerMessage::Welcome(welcome)) = BrokerMessage::parse(&frame) else {
+            panic!("not read as a welcome");
+        };
+        assert_eq!(welcome.registry_logins.len(), 17);
+    }
+
+    #[test]
+    fn debug_of_a_welcome_hides_the_password() {
+        let welcome = Welcome {
+            protocol: None,
+            registry_logins: vec![RegistryLogin {
+                registry: "registry.example.org".into(),
+                username: "pull".into(),
+                password: "marker-password".into(),
+            }],
+        };
+        let debug = format!("{welcome:?}");
+        assert!(!debug.contains("marker-password"), "{debug}");
+        assert!(debug.contains("registry.example.org"), "{debug}");
+    }
+
+    #[test]
     fn a_welcome_from_a_0_1_broker_still_parses() {
         assert_eq!(
             BrokerMessage::parse(r#"{"type":"welcome"}"#).unwrap(),
-            BrokerMessage::Welcome(Welcome { protocol: None })
+            BrokerMessage::Welcome(Welcome {
+                protocol: None,
+                registry_logins: vec![]
+            })
         );
     }
 

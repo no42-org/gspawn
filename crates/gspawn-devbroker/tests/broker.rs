@@ -102,7 +102,8 @@ async fn welcomed(addr: SocketAddr, agent_id: &str, credential: &str) -> Socket 
     assert_eq!(
         next_broker_message(&mut socket).await,
         BrokerMessage::Welcome(Welcome {
-            protocol: Some(PROTOCOL_VERSION)
+            protocol: Some(PROTOCOL_VERSION),
+            registry_logins: vec![],
         })
     );
     socket

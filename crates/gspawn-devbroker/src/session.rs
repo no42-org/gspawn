@@ -286,6 +286,7 @@ async fn converse(
     }
     let welcome = BrokerMessage::Welcome(Welcome {
         protocol: Some(PROTOCOL_VERSION),
+        registry_logins: vec![],
     });
     let welcome = serde_json::to_string(&welcome).expect("welcome serialises");
     if socket.send(Message::text(welcome)).await.is_err() {

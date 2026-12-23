@@ -524,7 +524,10 @@ mod tests {
     #[test]
     fn a_broker_of_another_protocol_version_is_noticed() {
         let version = |major, minor| ProtocolVersion { major, minor };
-        let welcome = |protocol| Welcome { protocol };
+        let welcome = |protocol| Welcome {
+            protocol,
+            registry_logins: vec![],
+        };
         assert_eq!(other_version(&welcome(Some(PROTOCOL_VERSION))), None);
         assert_eq!(other_version(&welcome(None)), Some(version(0, 1)));
         assert_eq!(

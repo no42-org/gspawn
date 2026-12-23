@@ -65,7 +65,15 @@ pub(super) enum Plan {
 /// stands in for the listing, ended servers are left as they are, and no container without a
 /// live record is listed as unmanaged.
 /// Each record has a name of its own, as `Store::load` checked.
-pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Plan> {
+/// Also returns the ID of each stray: an exited container in `listing` that no record claims.
+/// One whose server label names an entry of `unreadable`, the file stems of the records that
+/// `Store::load` could not read, is no stray. It holds the only log of that server.
+pub(super) fn plan(
+    records: Vec<Record>,
+    listing: Option<&[Labelled]>,
+    unreadable: &[String],
+) -> (Vec<Plan>, Vec<String>) {
+    let mut strays = Vec::new();
     let mut plans = Vec::new();
     let mut taken = BTreeSet::new();
     let mut claimed = BTreeSet::new();
@@ -157,10 +165,16 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         });
     }
     for labelled in listing.unwrap_or_default() {
-        if !labelled.running || claimed.contains(&labelled.container_id) {
+        if claimed.contains(&labelled.container_id) {
             continue;
         }
         let label = labelled.server.as_deref();
+        if !labelled.running {
+            if !label.is_some_and(|label| unreadable.iter().any(|stem| stem == label)) {
+                strays.push(labelled.container_id.clone());
+            }
+            continue;
+        }
         if let Some(label) = label.filter(|label| !is_server_name(label)) {
             tracing::warn!(label = %printable(label), container_id = %printable(&labelled.container_id),
                 "a container's server label is no server name");
@@ -187,7 +201,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             kept: None,
         });
     }
-    plans
+    (plans, strays)
 }
 
 /// The definition the record of a live server holds. `None` when it holds none, or one that

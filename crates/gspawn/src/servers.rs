@@ -89,7 +89,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// with this agent's label is listed as `unmanaged` when no readable record of a live
     /// server claims it. A live server whose record holds no definition this agent can read,
     /// and whose container may run, is listed as `unmanaged` under its own name, and its record
-    /// is left as it is. Publishes no events: the first `attach` carries the result.
+    /// is left as it is. An exited container with this agent's label that no record claims
+    /// is removed, unless its server label names a record this agent cannot read: it holds
+    /// that server's only log. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
     /// evidence. Its task asks Docker again until it gets an answer.
     /// A server that was in `fetching` starts again from there when its record still holds the
@@ -119,8 +121,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         port_free: fn(u16) -> bool,
     ) -> Servers<C, K> {
         let (records, unreadable) = store.load();
-        for file in unreadable {
-            tracing::warn!(file = %printable(&file), "cannot read a server record");
+        for file in &unreadable {
+            tracing::warn!(file = %printable(file), "cannot read a server record");
         }
         let listing = match containers.list(&options.agent_id).await {
             Ok(listing) => Some(listing),
@@ -157,7 +159,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 save(record);
             }
         };
-        for plan in reconcile::plan(records, listing.as_deref()) {
+        let (plans, strays) = reconcile::plan(records, listing.as_deref(), &unreadable);
+        for plan in plans {
             let (record, console, stop) = match plan {
                 Plan::Ended {
                     mut record,
@@ -227,6 +230,18 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             shared.keep_log(&name, &container).await;
             if let Err(e) = shared.containers.remove(&container).await {
                 tracing::warn!(server = %name, error = %e, "cannot remove the container");
+            }
+        }
+        for container in strays {
+            let id = printable(&container);
+            match shared.containers.remove(&container).await {
+                Ok(()) => {
+                    tracing::info!(container_id = %id, "removed an exited container that no record claims");
+                }
+                Err(e) => {
+                    tracing::warn!(container_id = %id, error = %e,
+                        "cannot remove an exited container that no record claims");
+                }
             }
         }
         for (life, found, game) in lives {

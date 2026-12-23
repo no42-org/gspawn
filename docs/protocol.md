@@ -769,6 +769,10 @@ A server that was already `starting` has none, and the agent cannot start it aga
 | ended | an exited container | The same state. The agent removes the container. |
 | ended | a running container | The same state. The container is listed as `unmanaged`, and the ended server is kept until the container is removed. |
 | none | a running container | `unmanaged`. |
+| none | an exited container | removed. |
+
+A record the agent cannot read counts as none, with one exception.
+An exited container whose server label names that record stays, because it holds that server's only log.
 
 A record in `fetching` holds no definition yet.
 With a running container it is `unmanaged`, as its own row says, also when a stop was asked for.
@@ -899,6 +903,7 @@ The version check does not catch such a break, because it compares majors only.
 - New request `purge` with the member `name`, and its reply `purge`. It deletes an ended server now.
 - `spawn` and the server spec gain the optional member `max_lifetime_secs`, 60 to 604800 and 43200 by default. It counts for the spec. A server that reaches it ends `stopped` with the new reason `lifetime`.
 - The agent deletes the file at the package's `config_path` when a server ends.
+- At start the agent removes each exited container with its label that no record claims.
 
 ## Changes in 0.4
 

@@ -2050,18 +2050,6 @@ async fn a_running_container_with_an_unreadable_record_is_listed_as_unmanaged() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_exited_container_without_a_record_is_left_alone() {
-    let mut rig = Rig::new().await;
-    let container = rig.containers.place(Some("s-lost00000001"));
-    rig.containers.exit(&container, 0);
-    assert!(rig.reopen().await.is_empty());
-    assert!(
-        rig.calls(|c| matches!(c, Call::Kill(_) | Call::Remove(_)))
-            .is_empty()
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_label_that_is_no_server_name_is_listed_under_the_container_id() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some("../../etc\n"));
@@ -3546,4 +3534,104 @@ async fn an_end_without_a_readable_definition_keeps_going() {
         warning.contains("WARN") && warning.contains(STORED),
         "{warning}"
     );
+}
+
+/// A container of this agent in Docker's listing.
+fn labelled(
+    container_id: &str,
+    server: Option<&str>,
+    running: bool,
+) -> crate::containers::Labelled {
+    crate::containers::Labelled {
+        container_id: container_id.into(),
+        server: server.map(Into::into),
+        running,
+    }
+}
+
+/// The strays `reconcile::plan` returns for `records` and `listing`.
+fn strays(
+    records: Vec<Record>,
+    listing: Option<&[crate::containers::Labelled]>,
+    unreadable: &[String],
+) -> Vec<String> {
+    reconcile::plan(records, listing, unreadable).1
+}
+
+#[test]
+fn an_exited_container_without_a_record_is_a_stray() {
+    let listing = [labelled("c1", Some("s-lost"), false)];
+    assert_eq!(strays(vec![], Some(&listing), &[]), ["c1"]);
+}
+
+#[test]
+fn an_exited_container_without_a_server_label_is_a_stray() {
+    let listing = [labelled("c1", None, false)];
+    assert_eq!(strays(vec![], Some(&listing), &[]), ["c1"]);
+}
+
+#[test]
+fn an_exited_container_of_an_ended_record_is_removed_with_it_and_no_stray() {
+    let listing = [labelled("c1", Some(STORED), false)];
+    let record = stored(STORED, ServerState::Crashed, Some("c1"));
+    let (plans, strays) = reconcile::plan(vec![record], Some(&listing), &[]);
+    assert!(strays.is_empty());
+    assert!(matches!(
+        &plans[..],
+        [Plan::Ended { remove: Some(c), .. }] if c == "c1"
+    ));
+}
+
+#[test]
+fn an_exited_container_of_an_unreadable_record_is_no_stray() {
+    let listing = [labelled("c1", Some(STORED), false)];
+    assert!(strays(vec![], Some(&listing), &[STORED.into()]).is_empty());
+}
+
+#[test]
+fn a_running_container_without_a_record_is_unmanaged_and_no_stray() {
+    let listing = [labelled("c1", Some("s-lost"), true)];
+    let (plans, strays) = reconcile::plan(vec![], Some(&listing), &[]);
+    assert!(strays.is_empty());
+    assert!(matches!(&plans[..], [Plan::Unmanaged { container, .. }] if container == "c1"));
+}
+
+#[test]
+fn without_a_listing_there_are_no_strays() {
+    let record = stored(STORED, ServerState::Crashed, Some("c1"));
+    assert!(strays(vec![record], None, &[]).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exited_container_without_a_record_is_removed_at_start() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some("s-lost00000001"));
+    rig.containers.exit(&container, 0);
+    let running = rig.containers.place(Some("s-live00000001"));
+    let list = rig.reopen().await;
+    assert_eq!(list, [unmanaged("s-live00000001", &running)]);
+    assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+    assert!(rig.calls(is_kill).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stray_that_docker_cannot_remove_leaves_the_agent_serving() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(None);
+    rig.containers.exit(&container, 0);
+    rig.containers.fail_removes(1);
+    assert!(rig.reopen().await.is_empty());
+    assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+    rig.ready("k1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exited_container_of_an_unreadable_record_stays() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 1);
+    let file = rig.root.path().join("meta").join(format!("{STORED}.json"));
+    std::fs::write(file, "{ not json").unwrap();
+    assert!(rig.reopen().await.is_empty());
+    assert!(rig.calls(is_remove).is_empty());
 }

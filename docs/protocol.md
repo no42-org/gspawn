@@ -677,7 +677,11 @@ Any other state answers `not_ready`.
 - A file whose path is not UTF-8, is longer than 255 bytes or holds a control character is skipped.
 - The server log is the artifact `server.log`, when it exists. A file of the game with that name at the top of the server's directory is skipped.
 - `size_bytes` is the size of the file and `sha256` the SHA-256 of its content, as 64 lower-case hex digits. The agent reads each file anew for every listing.
-- The list is sorted by name. It holds at most 256 artifacts. When more files match, it holds the first 256 by name and the reply carries `"more": true`. Otherwise `more` is left out.
+- The list is sorted by name.
+  It holds at most 256 artifacts.
+  The server log is always among them when it exists, so the game's files then fill at most 255 places.
+  When more of the game's files match, it holds the first of them by name and the reply carries `"more": true`.
+  Otherwise `more` is left out.
 - An ended server can still have a running container, listed as a second, `unmanaged` server. The game may then write a file while the agent reads it. A file that is gone by the time the agent opens it is left out.
 - The agent walks at most 16 directories deep and reads at most 65536 directory entries. Past either bound the answer is `internal`. So is a file it cannot read.
 
@@ -699,7 +703,11 @@ The list is empty when the server has neither artifacts nor a server log.
 The reply comes at once.
 The transfer runs in the background, and one [`upload_done`](#upload_done) event reports how it ended.
 
-- `artifact` is a name the `artifacts` listing would return now. The agent finds the file through the same walk. It never builds a path from the broker's text.
+- `artifact` is a name the `artifacts` listing would return now.
+  The agent finds the file through the same walk.
+  It never builds a path from the broker's text.
+- The server log needs no walk.
+  An `upload` of `server.log` works even when a listing of the server answers `internal`.
 - The agent checks in this order: `unknown_server`, `not_ready` for a server that has not ended, `bad_request` for a URL that does not parse or is not `http` or `https`, `unknown_artifact`, and `busy`.
 - The agent sends one `PUT` with `Content-Length` and `Content-Type: application/octet-stream`, and the file as the body.
 - The body is the file as it was when the agent opened it for the upload. A file the game still writes is sent up to the size it had then. A file that shrank since fails the upload.
@@ -729,7 +737,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `name` of a `stop`, `purge`, `command`, `status`, `logs`, `artifacts` or `upload` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
 | `lines` | 1 to 1000. May be left out, which means 50. |
-| `artifact` | 1 to 255 bytes, no control character. |
+| `artifact` | 1 to 255 bytes, no control character. `server.log` names the server log, whatever the game wrote. |
 | `url` | At most 2048 bytes, no control character, starting with `http://` or `https://`. The agent then parses it. |
 
 ### Error codes

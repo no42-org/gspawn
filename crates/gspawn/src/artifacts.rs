@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 /// The name of the server log in a listing.
 pub const SERVER_LOG: &str = "server.log";
-/// The most artifacts a listing holds.
+/// The most artifacts a listing holds, the server log counted.
 pub const MAX_ARTIFACTS: usize = 256;
 /// The longest artifact name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
@@ -161,6 +161,9 @@ fn name_matches(pattern: &[char], name: &[char]) -> bool {
 
 /// The files an ended server left: what its package's globs match below its directory,
 /// and its server log.
+///
+/// The server log is listed and opened whatever the game wrote to its directory: the game
+/// can neither push it out of a full listing nor block it with a directory the walk refuses.
 pub struct Artifacts {
     server_dir: PathBuf,
     server_log: PathBuf,
@@ -186,8 +189,10 @@ impl Artifacts {
         }
     }
 
-    /// The first 256 artifacts by name, each hashed now, and whether more matched.
-    /// Blocks on file reads: call it off the async threads.
+    /// At most `MAX_ARTIFACTS` artifacts sorted by name, each hashed now, and whether more of
+    /// the game's files matched. The server log is always among them when its file exists,
+    /// so the game's files then fill one place less. Blocks on file reads: call it off the
+    /// async threads.
     pub fn list(&self) -> io::Result<(Vec<Artifact>, bool)> {
         let found = self.find()?;
         let mut artifacts = Vec::new();
@@ -207,7 +212,11 @@ impl Artifacts {
     }
 
     /// The artifact `name`, if `list` would return it now.
+    /// `SERVER_LOG` opens without a walk, so it opens even when a listing would fail.
     pub fn open(&self, name: &str) -> io::Result<Option<Opened>> {
+        if name == SERVER_LOG {
+            return self.open_log();
+        }
         let found = self.find()?;
         // The name opened is the one the walk found, never a path made from `name`.
         match found.names.iter().find(|listed| *listed == name) {
@@ -216,7 +225,7 @@ impl Artifacts {
         }
     }
 
-    /// The names a listing holds now, sorted and cut to `MAX_ARTIFACTS`.
+    /// The names a listing holds now, sorted, at most `MAX_ARTIFACTS` with the server log.
     /// Each was a regular file when it was found. Blocks on the walk.
     fn find(&self) -> io::Result<Found> {
         let beneath = Beneath::open(&self.server_dir)?;
@@ -236,12 +245,16 @@ impl Artifacts {
                 }
             }
         }
-        if self.server_log.is_file() {
-            names.push(SERVER_LOG.to_owned());
-        }
         names.sort_unstable();
-        let more = names.len() > MAX_ARTIFACTS;
-        names.truncate(MAX_ARTIFACTS);
+        // The server log keeps its place however many files of the game matched.
+        let has_log = self.server_log.is_file();
+        let room = MAX_ARTIFACTS - usize::from(has_log);
+        let more = names.len() > room;
+        names.truncate(room);
+        if has_log {
+            names.push(SERVER_LOG.to_owned());
+            names.sort_unstable();
+        }
         Ok(Found {
             beneath,
             names,
@@ -252,19 +265,24 @@ impl Artifacts {
     /// Opens `listed`, one of `found.names`. `None` when it is gone or no longer a regular file.
     fn open_found(&self, found: &Found, listed: &str) -> io::Result<Option<Opened>> {
         if listed == SERVER_LOG {
-            // The agent writes the log outside the directory the game can write.
-            let file = match File::open(&self.server_log) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                opened => opened?,
-            };
-            let size_bytes = file.metadata()?.len();
-            return Ok(Some(Opened { file, size_bytes }));
+            return self.open_log();
         }
         let Some(beneath) = &found.beneath else {
             return Ok(None);
         };
         let opened = beneath.open_file(Path::new(listed))?;
         Ok(opened.map(|(file, size_bytes)| Opened { file, size_bytes }))
+    }
+
+    /// Opens the server log. `None` when it does not exist.
+    fn open_log(&self) -> io::Result<Option<Opened>> {
+        // The agent writes the log outside the directory the game can write.
+        let file = match File::open(&self.server_log) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
+        let size_bytes = file.metadata()?.len();
+        Ok(Some(Opened { file, size_bytes }))
     }
 }
 
@@ -467,6 +485,45 @@ mod tests {
         assert_eq!(listed[0].name, "000.log");
         assert_eq!(listed[255].name, "255.log");
         assert!(more);
+
+        // The server log takes one of the 256 places.
+        fs::write(dirs.log(), "").unwrap();
+        fs::remove_file(dirs.server().join("256.log")).unwrap();
+        let (listed, more) = artifacts.list().unwrap();
+        assert_eq!(listed.len(), 256);
+        assert_eq!(listed[254].name, "254.log");
+        assert_eq!(listed[255].name, SERVER_LOG);
+        assert!(more);
+        fs::remove_file(dirs.server().join("255.log")).unwrap();
+        let (listed, more) = artifacts.list().unwrap();
+        assert_eq!(listed.len(), 256);
+        assert_eq!(listed[255].name, SERVER_LOG);
+        assert!(!more);
+    }
+
+    #[test]
+    fn the_server_log_stays_listed_past_many_game_files_that_sort_before_it() {
+        let dirs = Dirs::new();
+        for n in 0..300 {
+            dirs.write(&format!("a{n:03}.log"), "");
+        }
+        fs::write(dirs.log(), "abc").unwrap();
+        let (listed, more) = dirs.artifacts(&["*.log"]).list().unwrap();
+        assert_eq!(listed.len(), 256);
+        assert_eq!(listed[254].name, "a254.log");
+        assert_eq!(listed[255], artifact(SERVER_LOG, 3, ABC_SHA256));
+        assert!(more);
+    }
+
+    #[test]
+    fn the_server_log_opens_when_the_walk_fails() {
+        let dirs = Dirs::new();
+        dirs.write(&format!("{}games.log", "d/".repeat(20)), "");
+        fs::write(dirs.log(), "abc").unwrap();
+        let artifacts = dirs.artifacts(&["**"]);
+        let refused = artifacts.list().unwrap_err();
+        assert!(crate::beneath::is_walk_too_large(&refused), "{refused}");
+        assert_eq!(opened(&artifacts, SERVER_LOG), Some(("abc".into(), 3)));
     }
 
     #[test]

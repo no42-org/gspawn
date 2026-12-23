@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bollard::Docker;
@@ -21,7 +22,7 @@ use bollard::query_parameters::{
 };
 use gspawn::containers::LABEL_AGENT;
 use gspawn_devbroker::DevBroker;
-use gspawn_protocol::{Call, ErrorCode, Outcome, ReplyBody, ServerState, Spawn};
+use gspawn_protocol::{Call, EndReason, ErrorCode, Outcome, ReplyBody, ServerState, Spawn};
 
 mod common;
 use common::{AgentProcess, NO_DOCKER, next_hello, start_broker, wait_for_state};
@@ -34,6 +35,9 @@ set net_port 28999
 set g_gametype 0
 map oa_dm1
 ";
+
+/// The `config_path` of the sample package in `packages/openarena/gspawn.toml`.
+const CONFIG_PATH: &str = "baseoa/server.cfg";
 
 const READY_WITHIN: Duration = Duration::from_secs(90);
 const EVENT_WITHIN: Duration = Duration::from_secs(60);
@@ -160,6 +164,16 @@ fn record(agent: &AgentProcess, name: &str) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// The server directory of a server.
+fn server_dir(agent: &AgentProcess, name: &str) -> PathBuf {
+    agent.state_dir().join("servers").join(name)
+}
+
+/// The server log the agent keeps for a server that has ended.
+fn log_file(agent: &AgentProcess, name: &str) -> PathBuf {
+    agent.state_dir().join(format!("meta/{name}.log"))
+}
+
 /// The container the stored record of a server names.
 fn container_of(agent: &AgentProcess, name: &str) -> String {
     record(agent, name)["container_id"]
@@ -264,17 +278,21 @@ async fn a_server_is_spawned_used_and_stopped() {
         assert!(!shown.iter().any(|s| s.contains(secret)), "{shown:?}");
     }
 
+    let config_file = server_dir(&agent, &name).join(CONFIG_PATH);
+    assert!(config_file.exists(), "the agent wrote the config file");
+
     let stop = || Call::Stop { name: name.clone() };
     assert_eq!(
         result(request(&broker, &agent, stop()).await),
         ReplyBody::Stop
     );
     let stopped = wait_for_state(&mut events, &name, ServerState::Stopped, EVENT_WITHIN).await;
-    assert_eq!(
-        stopped.status.reason,
-        Some(gspawn_protocol::EndReason::Requested)
-    );
+    assert_eq!(stopped.status.reason, Some(EndReason::Requested));
     assert!(inspect(&container).await.is_none(), "the container is gone");
+    assert!(
+        !config_file.exists(),
+        "the config file is deleted at the end"
+    );
     assert_eq!(
         result(request(&broker, &agent, stop()).await),
         ReplyBody::Stop
@@ -641,4 +659,114 @@ async fn a_server_is_found_again_without_its_image_tag() {
         result(request(&broker, &agent, stop).await),
         ReplyBody::Stop
     );
+}
+
+/// Stops a server and waits until the agent reports it `stopped`.
+async fn stop(broker: &DevBroker, agent: &AgentProcess, name: &str) {
+    let mut events = broker.events();
+    let call = Call::Stop { name: name.into() };
+    assert_eq!(result(request(broker, agent, call).await), ReplyBody::Stop);
+    wait_for_state(&mut events, name, ServerState::Stopped, EVENT_WITHIN).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_server_keeps_its_log() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let name = spawn_ready(&broker, &agent, "k-log").await;
+    stop(&broker, &agent, &name).await;
+
+    let call = Call::Logs {
+        name: name.clone(),
+        lines: None,
+    };
+    let ReplyBody::Logs { lines } = result(request(&broker, &agent, call).await) else {
+        panic!("expected a logs reply");
+    };
+    assert!(!lines.is_empty(), "the saved log has lines");
+    assert!(log_file(&agent, &name).exists(), "the server log is kept");
+    assert!(inspect(&format!("gspawn-{name}")).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purged_server_is_gone() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let name = spawn_ready(&broker, &agent, "k-purged").await;
+    stop(&broker, &agent, &name).await;
+
+    let call = Call::Purge { name: name.clone() };
+    assert_eq!(
+        result(request(&broker, &agent, call).await),
+        ReplyBody::Purge
+    );
+    let ReplyBody::List { servers } = result(request(&broker, &agent, Call::List).await) else {
+        panic!("expected a list reply");
+    };
+    assert!(!servers.iter().any(|s| s.spec.name == name), "{servers:?}");
+    let record_file = agent.state_dir().join(format!("meta/{name}.json"));
+    for gone in [
+        record_file,
+        server_dir(&agent, &name),
+        log_file(&agent, &name),
+    ] {
+        assert!(!gone.exists(), "{} is deleted", gone.display());
+    }
+
+    // The name is free again, also for another config.
+    let mut events = broker.events();
+    let other = spawn_call(&name, &CONFIG.replace("gspawn test", "gspawn again"));
+    let ReplyBody::Spawn { server } = result(request(&broker, &agent, other).await) else {
+        panic!("expected a spawn reply");
+    };
+    assert_eq!(server.spec.name, name);
+    wait_for_state(&mut events, &name, ServerState::Ready, READY_WITHIN).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_ends_at_its_lifetime() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let mut events = broker.events();
+    let Call::Spawn { spec: mut short } = spawn_call("k-lifetime", CONFIG) else {
+        unreachable!();
+    };
+    short.max_lifetime_secs = Some(60);
+    let ReplyBody::Spawn { server } =
+        result(request(&broker, &agent, Call::Spawn { spec: short }).await)
+    else {
+        panic!("expected a spawn reply");
+    };
+    let name = server.spec.name;
+    let within = Duration::from_secs(120);
+    let stopped = wait_for_state(&mut events, &name, ServerState::Stopped, within).await;
+    assert_eq!(stopped.status.reason, Some(EndReason::Lifetime));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exited_container_without_a_record_is_removed() {
+    let broker = start_broker().await;
+    let mut agent = agent(&broker, "info", &[]).await;
+    let name = spawn_ready(&broker, &agent, "k-stray").await;
+    let container = container_of(&agent, &name);
+
+    agent.terminate().await;
+    std::fs::remove_file(agent.state_dir().join(format!("meta/{name}.json"))).unwrap();
+    docker()
+        .kill_container(&container, None::<KillContainerOptions>)
+        .await
+        .unwrap();
+    assert!(
+        inspect(&container).await.is_some(),
+        "the killed container stays"
+    );
+    agent.restart(&broker).await;
+    // The agent removes it as it starts, which `restart` does not wait for.
+    let removed = tokio::time::timeout(EVENT_WITHIN, async {
+        while inspect(&container).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    assert!(removed.is_ok(), "the agent removed the stray container");
 }

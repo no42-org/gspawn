@@ -20,6 +20,7 @@ use gspawn::servers::{Servers, ServersOptions};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
+use gspawn::uploads::{self, Uploads};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -77,6 +78,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_env("GSPAWN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = uploads::without_client_detail(filter);
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -204,6 +206,7 @@ async fn run(
         max_servers: max_servers(&config, &host),
         address,
         keep_ended,
+        uploads: Uploads::new(&trust),
     };
     let servers = Servers::open(options, registries, store, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));

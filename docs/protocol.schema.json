@@ -243,6 +243,11 @@
           "type": "string"
         },
         {
+          "const": "unknown_artifact",
+          "description": "The ended server has no artifact of this name now.",
+          "type": "string"
+        },
+        {
           "const": "unknown",
           "description": "A code this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
           "type": "string"
@@ -266,6 +271,62 @@
           "required": [
             "type",
             "server"
+          ],
+          "type": "object"
+        },
+        {
+          "anyOf": [
+            {
+              "description": "The receiver answered with a status of 200 to 299.",
+              "properties": {
+                "sha256": {
+                  "description": "The SHA-256 of the bytes sent, hashed while sending, as 64 lower-case hex digits.",
+                  "type": "string"
+                },
+                "size_bytes": {
+                  "description": "The number of bytes sent.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "size_bytes",
+                "sha256"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The upload failed: no answer in time, a status outside 200 to 299, or a file the agent\ncould not send whole.",
+              "properties": {
+                "error": {
+                  "description": "One short line in the agent's words. It never holds the URL or a response body.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          ],
+          "description": "An upload the broker asked for has ended. Sent once.",
+          "properties": {
+            "artifact": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "upload_done",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "artifact"
           ],
           "type": "object"
         }
@@ -606,6 +667,19 @@
             "artifacts"
           ],
           "type": "object"
+        },
+        {
+          "description": "The upload has begun. Its outcome follows as an `upload_done` event.",
+          "properties": {
+            "kind": {
+              "const": "upload",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -754,6 +828,32 @@
           "required": [
             "type",
             "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Send one artifact of an ended server to `url` with HTTP PUT. The reply comes at once,\nthe outcome follows as one `upload_done` event.",
+          "properties": {
+            "artifact": {
+              "description": "A name the `artifacts` listing returns now.",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "upload",
+              "type": "string"
+            },
+            "url": {
+              "$ref": "#/$defs/UploadUrl"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "artifact",
+            "url"
           ],
           "type": "object"
         }
@@ -984,6 +1084,10 @@
         "config"
       ],
       "type": "object"
+    },
+    "UploadUrl": {
+      "description": "Where an upload goes: an `http` or `https` URL. Whatever grants access to the store is in it.",
+      "type": "string"
     },
     "Welcome": {
       "description": "The broker's answer to an accepted hello.",

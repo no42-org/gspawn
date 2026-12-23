@@ -18,10 +18,11 @@ use crate::containers::{
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
 use crate::store::{Record, StopReason, Store};
+use crate::uploads::{MAX_UPLOADS, Sent, Uploads};
 use futures_util::FutureExt;
 use gspawn_protocol::{
     Artifact, EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState,
-    ServerStatus, Spawn,
+    ServerStatus, Spawn, UploadOutcome, UploadUrl,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use std::collections::BTreeMap;
@@ -36,6 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
+use url::Url;
 
 #[cfg(test)]
 pub(crate) mod fakes;
@@ -79,6 +81,8 @@ pub struct ServersOptions {
     /// How long an ended server stays listed and keeps its files, counted while the
     /// agent runs.
     pub keep_ended: Duration,
+    /// Sends the artifacts an `upload` asks for.
+    pub uploads: Uploads,
 }
 
 /// Every game server on this box.
@@ -471,20 +475,80 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// The files an ended server left, as `Artifacts::list` gives them: the first 256 by name,
     /// each hashed now, and whether more matched. The globs come from the definition the
     /// server started with. A record without one this agent can read lists only the server log.
-    /// `unknown_server` for a name no server holds. `not_ready` for a server that has not
-    /// ended, and also when a purge and a spawn put another server under the name while the
-    /// files were read. `internal` when a file cannot be read, or the server's directory is too
+    /// `unknown_server` for a name no server holds, and also when a purge and a spawn put
+    /// another server under the name while the files were read. `not_ready` for a server that
+    /// has not ended. `internal` when a file cannot be read, or the server's directory is too
     /// deep or holds too many entries.
     pub async fn artifacts(&self, name: &str) -> Result<(Vec<Artifact>, bool), ProtocolError> {
         let files = self.shared.ended_files(name)?;
         let failed = match self.shared.read_ended(name, files, Artifacts::list).await? {
             Ok(listing) => return Ok(listing),
-            Err(e) if is_walk_too_large(&e) => e.to_string(),
-            Err(e) => e.kind().to_string(),
+            Err(e) => read_failure(&e),
         };
         tracing::warn!(server = %name, error = %failed, "cannot list the artifacts");
         let message = format!("cannot list the artifacts: {failed}");
         Err(error(ErrorCode::Internal, message))
+    }
+
+    /// Starts to send the artifact `artifact` of the ended server `name` to `url` with one HTTP
+    /// PUT, and returns at once. When the transfer ends, one `upload_done` event says how.
+    /// The file stays open for the transfer, so a purge or the sweep meanwhile does not cut it.
+    /// The checks, in this order: `unknown_server` for a name no server holds, `not_ready` for a
+    /// server that has not ended, `bad_request` for a URL that is not http or https,
+    /// `unknown_artifact` for a name the listing would not return now, and `busy` while
+    /// `MAX_UPLOADS` uploads run. `unknown_server` also when a purge and a spawn put another
+    /// server under the name meanwhile. `internal` when the files cannot be read.
+    pub async fn upload(
+        &self,
+        name: &str,
+        artifact: &str,
+        url: &UploadUrl,
+    ) -> Result<(), ProtocolError> {
+        let files = self.shared.ended_files(name)?;
+        let url = Url::parse(url.as_str())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| error(ErrorCode::BadRequest, "url must be an http or https URL"))?;
+        let wanted = artifact.to_owned();
+        let read = move |artifacts: &Artifacts| artifacts.open(&wanted);
+        let opened = match self.shared.read_ended(name, files, read).await? {
+            Ok(Some(opened)) => opened,
+            Ok(None) => {
+                let message = "the server has no artifact of this name";
+                return Err(error(ErrorCode::UnknownArtifact, message));
+            }
+            Err(e) => {
+                let failed = read_failure(&e);
+                tracing::warn!(server = %name, error = %failed, "cannot open an artifact");
+                let message = format!("cannot open the artifact: {failed}");
+                return Err(error(ErrorCode::Internal, message));
+            }
+        };
+        let Some(slot) = self.shared.options.uploads.slot() else {
+            let message = format!("{MAX_UPLOADS} uploads run already");
+            return Err(error(ErrorCode::Busy, message));
+        };
+        let events = self.shared.events.clone();
+        let (name, artifact) = (name.to_owned(), artifact.to_owned());
+        tokio::spawn(async move {
+            let outcome = match slot.send(url, opened).await {
+                Ok(Sent { size_bytes, sha256 }) => {
+                    tracing::info!(server = %name, %artifact, size_bytes, "an upload is done");
+                    UploadOutcome::Sent { size_bytes, sha256 }
+                }
+                Err(error) => {
+                    tracing::warn!(server = %name, %artifact, %error, "an upload failed");
+                    UploadOutcome::Failed { error }
+                }
+            };
+            // No receiver is not an error: nobody is attached.
+            let _ = events.send(Event::UploadDone {
+                name,
+                artifact,
+                outcome,
+            });
+        });
+        Ok(())
     }
 
     /// All servers now, and every state change after this moment, taken in one step.
@@ -1684,6 +1748,15 @@ fn setting_refused(refusal: SettingRefusal) -> String {
         SettingRefusal::BadValue(name) => {
             format!("the game does not admit that value for the setting {name}")
         }
+    }
+}
+
+/// What a failed read of a server's files says, without a path.
+fn read_failure(e: &io::Error) -> String {
+    if is_walk_too_large(e) {
+        e.to_string()
+    } else {
+        e.kind().to_string()
     }
 }
 

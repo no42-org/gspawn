@@ -5,7 +5,7 @@
 
 //! The text a person sees at the dev broker: event lines and command answers.
 
-use gspawn_protocol::{Call, Event, Outcome, ReplyBody, Server, Spawn};
+use gspawn_protocol::{Call, Event, Outcome, ReplyBody, Server, Spawn, UploadOutcome};
 use std::collections::BTreeMap;
 
 use crate::{BrokerEvent, DevBroker, RequestError};
@@ -88,6 +88,27 @@ pub fn describe(event: &BrokerEvent) -> String {
             agent_id,
             event: Event::ServerState { server },
         } => describe_server(agent_id, server),
+        BrokerEvent::Agent {
+            agent_id,
+            event:
+                Event::UploadDone {
+                    name,
+                    artifact,
+                    outcome,
+                },
+        } => {
+            let outcome = match outcome {
+                UploadOutcome::Sent { size_bytes, sha256 } => {
+                    format!("sent {size_bytes} bytes, sha256 {}", shown(sha256))
+                }
+                UploadOutcome::Failed { error } => format!("failed: {}", shown(error)),
+            };
+            format!(
+                "{agent_id}: upload of {} of {} {outcome}",
+                shown(artifact),
+                shown(name)
+            )
+        }
         BrokerEvent::Rejected { why } => format!("rejected a connection: {why}"),
         BrokerEvent::Dropped { agent_id, why } => format!("dropped a frame from {agent_id}: {why}"),
     }

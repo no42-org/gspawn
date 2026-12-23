@@ -9,10 +9,14 @@ use super::*;
 use crate::beneath::WALK_TOO_LARGE;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
 use crate::store::{Packaged, Record, StopReason};
+use crate::uploads::tests::{MARKERS, Received, read_request, url};
 use gspawn_protocol::{EndReason, ErrorCode, Player, ServerSpec, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const KEEP: Duration = Duration::from_secs(4 * 60 * 60);
@@ -87,8 +91,10 @@ impl Rig {
             .await
             .expect("an event within 10 minutes")
             .expect("the receiver keeps up");
-        let Event::ServerState { server } = event;
-        server
+        match event {
+            Event::ServerState { server } => server,
+            other => panic!("expected a server_state event, got {other:?}"),
+        }
     }
 
     /// Skips events until one reaches `state`.
@@ -168,6 +174,7 @@ async fn open(
         max_servers,
         address: "192.0.2.10".into(),
         keep_ended: KEEP,
+        uploads: crate::uploads::tests::resolving_markers(),
     };
     Servers::with_port_check(
         options,
@@ -1543,7 +1550,9 @@ async fn attach_sees_each_change_once() {
     assert_eq!(servers[0].spec.name, name);
     assert_eq!(servers[0].status.state, ServerState::Starting);
     rig.consoles.fail_next(0);
-    let Event::ServerState { server } = events.recv().await.unwrap();
+    let Event::ServerState { server } = events.recv().await.unwrap() else {
+        panic!("expected a server_state event");
+    };
     assert_eq!(server.status.state, ServerState::Ready);
 }
 
@@ -3251,11 +3260,17 @@ async fn files_of_k1_then_a_new_k1(rig: &mut Rig, ended: bool) -> EndedFiles {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_listing_that_meets_a_new_server_of_its_name_is_unknown_server() {
+async fn a_read_that_meets_a_new_server_of_its_name_is_unknown_server() {
     for ended in [false, true] {
         let mut rig = Rig::new().await;
         let files = files_of_k1_then_a_new_k1(&mut rig, ended).await;
         let read = rig.servers.shared.read_ended("k1", files, Artifacts::list);
+        assert_eq!(error_code(read.await), ErrorCode::UnknownServer, "{ended}");
+        // The open of an upload reads the same way.
+        let mut rig = Rig::new().await;
+        let files = files_of_k1_then_a_new_k1(&mut rig, ended).await;
+        let open = |artifacts: &Artifacts| Ok(artifacts.open("baseoa/games.log")?.is_some());
+        let read = rig.servers.shared.read_ended("k1", files, open);
         assert_eq!(error_code(read.await), ErrorCode::UnknownServer, "{ended}");
     }
 }
@@ -3950,4 +3965,175 @@ async fn a_restart_does_not_keep_the_log_of_a_leftover_container() {
             "{name}"
         );
     }
+}
+
+/// A store for uploads on a port of its own: it takes one connection, waits until `answer`
+/// is sent or dropped, then reads the request and answers `code`. Its task ends with what it
+/// read. Returns the URL to it, which holds the markers.
+async fn store(code: u16, answer: oneshot::Receiver<()>) -> (UploadUrl, JoinHandle<Received>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = answer.await;
+        let received = read_request(&mut socket).await;
+        let reply = format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\n\r\n");
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        received
+    });
+    (UploadUrl::new(url(port).as_str()), task)
+}
+
+/// A store that answers `code` at once.
+async fn answering_store(code: u16) -> (UploadUrl, JoinHandle<Received>) {
+    let (go, answer) = oneshot::channel();
+    drop(go);
+    store(code, answer).await
+}
+
+/// The next `upload_done` event, past any `server_state` events.
+async fn upload_done(rig: &mut Rig) -> Event {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), rig.events.recv())
+            .await
+            .expect("an upload_done within 30 seconds")
+            .expect("the receiver keeps up");
+        if let Event::UploadDone { .. } = event {
+            return event;
+        }
+    }
+}
+
+/// The ended server `k1` with its game log, and its listing.
+async fn ended_with_games_log(rig: &mut Rig) -> Vec<Artifact> {
+    stopped_server(rig, "k1").await;
+    write_games_log(rig, "k1");
+    rig.servers.artifacts("k1").await.unwrap().0
+}
+
+fn upload_of(listed: &Artifact) -> Event {
+    Event::UploadDone {
+        name: "k1".into(),
+        artifact: listed.name.clone(),
+        outcome: UploadOutcome::Sent {
+            size_bytes: listed.size_bytes,
+            sha256: listed.sha256.clone(),
+        },
+    }
+}
+
+// The uploads below run on a clock that is not paused. A paused clock would move on while
+// the real sockets wait, and fire the connect timeout and the stall watchdog.
+
+#[tokio::test]
+async fn an_upload_answers_at_once_and_reports_once() {
+    let mut rig = Rig::new().await;
+    let listed = ended_with_games_log(&mut rig).await;
+    let (go, answer) = oneshot::channel();
+    let (url, received) = store(200, answer).await;
+    rig.servers
+        .upload("k1", "baseoa/games.log", &url)
+        .await
+        .unwrap();
+    assert!(rig.quiet(), "an event before the store answered");
+    go.send(()).unwrap();
+    assert_eq!(upload_done(&mut rig).await, upload_of(&listed[0]));
+    assert_eq!(received.await.unwrap().body, b"Kill: 1 2 3\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rig.quiet(), "a second event");
+}
+
+#[tokio::test]
+async fn upload_checks_in_the_documented_order() {
+    let mut rig = Rig::new().await;
+    let (url, _) = answering_store(200).await;
+    let refused = rig.servers.upload("k1", "server.log", &url).await;
+    assert_eq!(error_code(refused), ErrorCode::UnknownServer);
+
+    rig.ready("live-1").await;
+    let bad_url = UploadUrl::new("http://[::1");
+    let refused = rig.servers.upload("live-1", "none.log", &bad_url).await;
+    assert_eq!(error_code(refused), ErrorCode::NotReady);
+
+    ended_with_games_log(&mut rig).await;
+    let refused = rig.servers.upload("k1", "none.log", &bad_url).await;
+    assert_eq!(error_code(refused), ErrorCode::BadRequest);
+
+    // Four uploads to stores that never answer hold every slot.
+    let mut holds = Vec::new();
+    for _ in 0..crate::uploads::MAX_UPLOADS {
+        let (hold, answer) = oneshot::channel::<()>();
+        let (url, _) = store(200, answer).await;
+        rig.servers.upload("k1", "server.log", &url).await.unwrap();
+        holds.push(hold);
+    }
+    let refused = rig.servers.upload("k1", "none.log", &url).await;
+    assert_eq!(error_code(refused), ErrorCode::UnknownArtifact);
+    let refused = rig.servers.upload("k1", "server.log", &url).await;
+    assert_eq!(error_code(refused), ErrorCode::Busy);
+}
+
+#[tokio::test]
+async fn a_failed_upload_reports_its_error_and_nothing_else() {
+    let logs = Logs::global();
+    let mut rig = Rig::new().await;
+    ended_with_games_log(&mut rig).await;
+    let (url, _) = answering_store(403).await;
+    rig.servers
+        .upload("k1", "baseoa/games.log", &url)
+        .await
+        .unwrap();
+    let event = upload_done(&mut rig).await;
+    let failed = Event::UploadDone {
+        name: "k1".into(),
+        artifact: "baseoa/games.log".into(),
+        outcome: UploadOutcome::Failed {
+            error: "the server answered 403".into(),
+        },
+    };
+    assert_eq!(event, failed);
+    let wire = serde_json::to_string(&event).unwrap();
+    for word in ["size_bytes", "sha256"].iter().chain(&MARKERS) {
+        assert!(!wire.contains(word), "{wire}");
+    }
+    let logged = logs.text();
+    assert!(logged.contains("the server answered 403"), "{logged}");
+    for marker in MARKERS {
+        assert!(!logged.contains(marker), "{logged}");
+    }
+}
+
+#[tokio::test]
+async fn a_purge_during_an_upload_does_not_cut_it() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    // Larger than the socket buffers, so most of it is read after the purge.
+    let content = vec![b'k'; 32 << 20];
+    let dir = files(&rig, "k1").1.join("baseoa");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("games.log"), &content).unwrap();
+    let listed = rig.servers.artifacts("k1").await.unwrap().0;
+    let (go, answer) = oneshot::channel();
+    let (url, received) = store(200, answer).await;
+    rig.servers
+        .upload("k1", "baseoa/games.log", &url)
+        .await
+        .unwrap();
+    rig.servers.purge("k1").await.unwrap();
+    assert!(!dir.exists());
+    go.send(()).unwrap();
+    assert_eq!(upload_done(&mut rig).await, upload_of(&listed[0]));
+    assert!(received.await.unwrap().body == content);
+}
+
+#[tokio::test]
+async fn the_server_log_uploads_as_server_log() {
+    let mut rig = Rig::new().await;
+    let listed = ended_with_games_log(&mut rig).await;
+    assert_eq!(listed[1].name, "server.log");
+    let (url, received) = answering_store(200).await;
+    rig.servers.upload("k1", "server.log", &url).await.unwrap();
+    assert_eq!(upload_done(&mut rig).await, upload_of(&listed[1]));
+    let log = Store::open(rig.root.path()).unwrap().log_path("k1");
+    assert_eq!(received.await.unwrap().body, std::fs::read(log).unwrap());
 }

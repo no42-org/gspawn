@@ -684,6 +684,35 @@ Any other state answers `not_ready`.
 A record whose definition this agent cannot read has no globs, and its listing holds only the server log.
 The list is empty when the server has neither artifacts nor a server log.
 
+### upload
+
+`upload` sends one artifact of the ended server with the given `name` to `url` with HTTP PUT.
+
+```json
+{"type": "upload", "id": 7, "name": "match-7", "artifact": "baseoa/games.log", "url": "https://store.example.org/put/abc"}
+```
+
+```json
+{"type": "reply", "id": 7, "result": {"kind": "upload"}}
+```
+
+The reply comes at once.
+The transfer runs in the background, and one [`upload_done`](#upload_done) event reports how it ended.
+
+- `artifact` is a name the `artifacts` listing would return now. The agent finds the file through the same walk. It never builds a path from the broker's text.
+- The agent checks in this order: `unknown_server`, `not_ready` for a server that has not ended, `bad_request` for a URL that does not parse or is not `http` or `https`, `unknown_artifact`, and `busy`.
+- The agent sends one `PUT` with `Content-Length` and `Content-Type: application/octet-stream`, and the file as the body.
+- The body is the file as it was when the agent opened it for the upload. A file the game still writes is sent up to the size it had then. A file that shrank since fails the upload.
+- A status of 200 to 299 is success. Anything else is a failure. The agent follows no redirect and retries nothing.
+- It sends no credentials. Whatever grants access is in the URL.
+- It connects to the host of the URL directly and ignores proxy settings.
+- Uploads trust what the broker link trusts: the system's roots and the `ca_cert` of the agent's config. `http` is allowed too.
+- At most 4 uploads run at once. A fifth `upload` answers `busy`.
+- Connecting may take 10 seconds. A transfer that moves no byte for 60 seconds fails, and so does a receiver that gives no answer for 60 seconds after the whole body. There is no total time limit.
+- A `purge` or the retention sweep may delete the server while an upload runs. The upload holds the file open and finishes.
+- The agent writes the URL into no log line, no error message, no event and no record.
+- The receiver learns the box's address. That is the broker's choice of URL.
+
 ### Limits
 
 The agent refuses a request with `bad_request` when a member breaks its limit.
@@ -697,9 +726,11 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `max_lifetime_secs` | 60 to 604800. May be left out, which means 43200. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
-| `name` of a `stop`, `purge`, `command`, `status`, `logs` or `artifacts` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
+| `name` of a `stop`, `purge`, `command`, `status`, `logs`, `artifacts` or `upload` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
 | `lines` | 1 to 1000. May be left out, which means 50. |
+| `artifact` | 1 to 255 bytes, no control character. |
+| `url` | At most 2048 bytes, no control character, starting with `http://` or `https://`. The agent then parses it. |
 
 ### Error codes
 
@@ -708,11 +739,12 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `unknown_request` | The `type` is not a request this agent knows. The message names it. |
 | `bad_request` | A member is missing, has the wrong type or breaks its limit. The message names the request and the rule, never the value. |
 | `internal` | The agent failed while handling a request that it understood. For example it could not save a new server's record, or the console failed in a way no other code names. |
-| `busy` | The agent handles 64 requests at once on this connection. Try again later. |
+| `busy` | The agent handles 64 requests at once on this connection, or for an `upload` it runs 4 uploads already. Try again later. |
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
 | `name_conflict` | The name of a `spawn` is held by a server with another spec, or by an `unmanaged` server. |
 | `unknown_server` | The agent has no server with this name. |
-| `not_ready` | The server is not `ready`, or for a `purge` or `artifacts` it has not ended. The message names its state. |
+| `not_ready` | The server is not `ready`, or for a `purge`, `artifacts` or `upload` it has not ended. The message names its state. |
+| `unknown_artifact` | The ended server has no artifact of the name an `upload` gives, as the listing would return it now. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
 | `console_locked` | The game server refused the agent's console password. |
 
@@ -771,6 +803,26 @@ An event has no `id` and gets no answer.
 
 The `server_state` event of an end comes after the agent saved the server log.
 A broker that sees `stopped`, `crashed` or `failed` can read the server log with `logs` at once.
+
+### upload_done
+
+`upload_done` reports that an [upload](#upload) has ended.
+On success it carries the size and the SHA-256 of the bytes sent, hashed while sending:
+
+```json
+{"type": "upload_done", "name": "match-7", "artifact": "baseoa/games.log", "size_bytes": 18234, "sha256": "9f2c0b5e8d7a6c4f3e2d1c0b9a8f7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d"}
+```
+
+On failure it carries `error` and neither of the two:
+
+```json
+{"type": "upload_done", "name": "match-7", "artifact": "baseoa/games.log", "error": "the server answered 403"}
+```
+
+- `error` is one short line in the agent's words. It never holds the URL, a query string or a response body.
+  Examples are `the server answered 403`, `cannot connect to the server`, `the transfer stalled` and `the file changed while it was sent`.
+  These texts are for people. They are no contract, and a later agent may word them differently.
+- The event is sent once. It is lost when the link is down at that moment, or when the agent restarts during the upload.
 
 Events are not sent again after a reconnect.
 Changes that happen while the link is down produce no event for that connection.
@@ -894,6 +946,10 @@ A broker must in turn protect the agents.
   The server is gone.
 - Fetch the artifacts of an ended server within the retention time.
   When it is dropped, its files go with it.
+- Treat an `upload` with no `upload_done` at the next `hello` as unknown.
+  Check the store or send `upload` again. A PUT of the same file to the same URL is safe to repeat.
+- Compare the SHA-256 of `upload_done` with what the store received.
+- Purge or spawn again only after the uploads you want are done.
 - Treat `log_tail`, `output`, `message` and the names of artifacts as untrusted text.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
@@ -956,6 +1012,10 @@ The version check does not catch such a break, because it compares majors only.
   An agent of this version starts with an empty state directory.
 - New request `artifacts` with the member `name`, and its reply `artifacts` with the members `artifacts` and `more`.
   It lists the files an ended server left, with their sizes and SHA-256 hashes.
+- New request `upload` with the members `name`, `artifact` and `url`, and its reply `upload`.
+  It sends one artifact to a URL with HTTP PUT.
+- New event `upload_done` with the members `name` and `artifact`, and either `size_bytes` and `sha256` or `error`.
+- New error code `unknown_artifact`.
 
 ## Changes in 0.4
 

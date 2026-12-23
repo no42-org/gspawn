@@ -23,6 +23,7 @@ use gspawn::servers::{Servers, ServersOptions};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
+use gspawn::uploads::Uploads;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
 use gspawn_protocol::{Call, Event, Hello, Server, ServerState};
 use rustix::process::{Pid, Signal, kill_process};
@@ -98,6 +99,7 @@ pub async fn agent(config: &AgentConfig) -> (Agent<NoDocker, Rcon>, TempDir) {
         max_servers: 1,
         address: "127.0.0.1".into(),
         keep_ended: Duration::from_secs(4 * 60 * 60),
+        uploads: Uploads::new(&Trust::new(None).unwrap()),
     };
     let servers = Servers::open(
         options,

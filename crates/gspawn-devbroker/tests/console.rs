@@ -13,10 +13,12 @@ use gspawn_protocol::{
     ServerSpec, ServerState, ServerStatus,
 };
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -54,9 +56,11 @@ async fn list_for_an_unknown_agent_is_a_one_line_error() {
     );
 }
 
-#[tokio::test]
-async fn a_connected_agent_is_listed_and_answers_list() {
-    let broker = start().await;
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// A fake agent `agent-1`, enrolled and connected to `broker`.
+/// Returns its socket and the event lines the broker showed up to its `connected` line.
+async fn connect_agent(broker: &DevBroker) -> (Socket, Vec<String>) {
     let mut events = broker.events();
     // reqwest is built without a TLS provider. Installing one twice is harmless.
     // ring's default_provider is deprecated for lacking post-quantum groups, which plain HTTP does not need.
@@ -101,15 +105,20 @@ async fn a_connected_agent_is_listed_and_answers_list() {
             &timeout(WAIT, events.recv()).await.unwrap().unwrap(),
         ));
     }
-    assert_eq!(lines[0], "enrolled agent-1");
-    assert!(
-        lines[1].contains("agent-1") && lines[1].contains("0.1"),
-        "{lines:?}"
-    );
-    assert_eq!(command(&broker, "agents").await, "agent-1");
+    (socket, lines)
+}
 
-    let out = tokio::join!(command(&broker, "list agent-1"), async {
-        // Skips the welcome, then answers the list request.
+/// Runs `line` at the console while the fake agent answers the one request it gets
+/// with the reply body `result`.
+/// Returns what the console printed and the call the agent got.
+async fn answered(
+    broker: &DevBroker,
+    socket: &mut Socket,
+    line: &str,
+    result: Value,
+) -> (String, Call) {
+    tokio::join!(command(broker, line), async {
+        // Skips the welcome and anything else that is not a request.
         loop {
             let Message::Text(text) = timeout(WAIT, socket.next())
                 .await
@@ -119,21 +128,33 @@ async fn a_connected_agent_is_listed_and_answers_list() {
             else {
                 continue;
             };
-            if let BrokerMessage::Request(Request {
-                id,
-                call: Call::List,
-            }) = serde_json::from_str(&text).unwrap()
+            if let BrokerMessage::Request(Request { id, call }) =
+                serde_json::from_str(&text).unwrap()
             {
-                let reply = json!({"type": "reply", "id": id,
-                                   "result": {"kind": "list", "servers": []}});
+                let reply = json!({"type": "reply", "id": id, "result": result});
                 socket.send(Message::text(reply.to_string())).await.unwrap();
-                return;
+                return call;
             }
         }
     })
-    .0;
+}
+
+#[tokio::test]
+async fn a_connected_agent_is_listed_and_answers_list() {
+    let broker = start().await;
+    let (mut socket, lines) = connect_agent(&broker).await;
+    assert_eq!(lines[0], "enrolled agent-1");
+    assert!(
+        lines[1].contains("agent-1") && lines[1].contains("0.1"),
+        "{lines:?}"
+    );
+    assert_eq!(command(&broker, "agents").await, "agent-1");
+
+    let list = json!({"kind": "list", "servers": []});
+    let (out, call) = answered(&broker, &mut socket, "list agent-1", list.clone()).await;
+    assert_eq!(call, Call::List);
     let shown: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(shown, json!({"kind": "list", "servers": []}));
+    assert_eq!(shown, list);
     assert!(out.lines().count() > 1, "pretty printed: {out}");
 }
 

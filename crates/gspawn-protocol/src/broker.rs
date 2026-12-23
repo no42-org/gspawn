@@ -96,7 +96,7 @@ pub struct Spawn {
     pub config: String,
     /// The longest the server lives, in seconds from the spawn, 60 to 604800.
     /// Then the agent stops it, and it ends `stopped` with the reason `lifetime`.
-    /// Left out, `DEFAULT_MAX_LIFETIME_SECS`.
+    /// Left out, 43200 (12 hours).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_secs: Option<u32>,
 }
@@ -112,8 +112,14 @@ impl Spawn {
             name: self.name.clone(),
             package: self.package.clone(),
             settings: self.settings.clone(),
-            max_lifetime_secs: Some(self.max_lifetime_secs.unwrap_or(DEFAULT_MAX_LIFETIME_SECS)),
+            max_lifetime_secs: Some(self.lifetime_secs()),
         }
+    }
+
+    /// The longest the server lives, in seconds from the spawn: `max_lifetime_secs`, or
+    /// `DEFAULT_MAX_LIFETIME_SECS` when the spawn names none.
+    pub fn lifetime_secs(&self) -> u32 {
+        self.max_lifetime_secs.unwrap_or(DEFAULT_MAX_LIFETIME_SECS)
     }
 }
 
@@ -613,6 +619,7 @@ mod tests {
         let spawn = parsed_spawn(&spawn_with(json!({})));
         assert_eq!(spawn.max_lifetime_secs, None);
         assert_eq!(spawn.spec().max_lifetime_secs, Some(43200));
+        assert_eq!(spawn.lifetime_secs(), 43200);
         assert_eq!(DEFAULT_MAX_LIFETIME_SECS, 43200);
         let spawn = parsed_spawn(&spawn_with(json!({"max_lifetime_secs": 3600})));
         assert_eq!(spawn.spec().max_lifetime_secs, Some(3600));

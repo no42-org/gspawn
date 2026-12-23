@@ -21,7 +21,8 @@ pub struct ServerSpec {
     pub settings: BTreeMap<String, String>,
     /// The longest the server lives, in seconds from the spawn.
     /// The agent fills in the default, so every server it manages has one.
-    /// Left out for an `unmanaged` server, which has no limit.
+    /// Left out for an `unmanaged` server without a record.
+    /// An `unmanaged` server has no limit, even when its spec holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_secs: Option<u32>,
 }

@@ -3254,12 +3254,6 @@ fn with_lifetime(name: &str, secs: u32) -> Spawn {
     }
 }
 
-/// The wall clock in Unix seconds.
-fn unix_now() -> u64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.unwrap().as_secs()
-}
-
 /// A server spawned with a lifetime of 60 seconds, once its lifetime stop has begun.
 async fn lifetime_stopping(rig: &mut Rig, name: &str) {
     rig.servers.spawn(with_lifetime(name, 60)).await.unwrap();

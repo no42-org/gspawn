@@ -579,12 +579,11 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         } else {
             self.check_limit(&table)?;
         }
-        let spec = spawn.spec();
         // The lifetime counts from now.
-        let deadline = (spec.max_lifetime_secs).map(|secs| unix_now() + u64::from(secs));
+        let deadline = unix_now() + u64::from(spawn.lifetime_secs());
         let record = Record {
             server: Server {
-                spec,
+                spec: spawn.spec(),
                 status: ServerStatus {
                     state: ServerState::Fetching,
                     address: Some(self.options.address.clone()),
@@ -601,7 +600,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             password: Alphanumeric.sample_string(&mut rand::rng(), 24),
             container_id: None,
             stop_asked: None,
-            deadline,
+            deadline: Some(deadline),
             package: None,
             config: Some(spawn.config.clone()),
         };
@@ -1281,7 +1280,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     ) -> End {
         self.record.stop_asked = Some(reason.clone());
         self.record.server.status.state = ServerState::Stopping;
-        // A stop goes on when the save fails. The broker asked for it and gets it.
+        // A stop goes on when the save fails.
         let _ = self.shared.commit(&self.record);
         if ready {
             let quit = async {
@@ -1477,8 +1476,8 @@ fn spec_digest(spawn: &Spawn) -> String {
         sha.update(part.as_bytes());
     };
     // With the default filled in, so a spawn that names the default is the same spec.
-    let lifetime = spawn.spec().max_lifetime_secs.unwrap_or_default();
-    for part in [&spawn.package, &spawn.config, &lifetime.to_string()] {
+    let lifetime = spawn.lifetime_secs().to_string();
+    for part in [&spawn.package, &spawn.config, &lifetime] {
         add(part);
     }
     for (name, value) in &spawn.settings {

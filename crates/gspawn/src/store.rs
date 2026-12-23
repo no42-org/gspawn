@@ -91,8 +91,6 @@ impl fmt::Debug for Record {
 
 /// The most of a server log that `log_tail` reads, from its end, in bytes.
 const LOG_TAIL_WINDOW: u64 = 1 << 20;
-/// The most line text that `log_tail` returns, in bytes.
-const LOG_TAIL_BYTES: usize = 256 << 10;
 
 /// The agent's files under the state directory.
 pub struct Store {
@@ -243,8 +241,7 @@ impl Store {
     }
 
     /// The last `lines` lines of a server log, oldest first, each made printable.
-    /// Reads at most the last 1 MiB of the file and returns at most 256 KiB of line text.
-    /// The oldest lines are dropped to fit. A missing file has no lines.
+    /// Reads at most the last 1 MiB of the file. A missing file has no lines.
     pub fn log_tail(&self, name: &str, lines: usize) -> io::Result<Vec<String>> {
         let mut file = match File::open(self.log_path(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -263,18 +260,10 @@ impl Store {
                 .map_or(window.len(), |i| i + 1);
             window = &window[first..];
         }
-        let mut tail = Vec::new();
-        let mut size = 0;
-        for line in String::from_utf8_lossy(window).lines().rev().take(lines) {
-            let line = printable(line);
-            size += line.len();
-            if size > LOG_TAIL_BYTES {
-                break;
-            }
-            tail.push(line);
-        }
-        tail.reverse();
-        Ok(tail)
+        let text = String::from_utf8_lossy(window);
+        let all: Vec<&str> = text.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        Ok(all[start..].iter().map(|line| printable(line)).collect())
     }
 
     /// Deletes everything the store holds for a server: its directory, its secret, its
@@ -449,20 +438,6 @@ mod tests {
         let tail = store.log_tail("s-one", usize::MAX).unwrap();
         assert_eq!(tail.len(), (1 << 20) - 11);
         assert!(tail.iter().all(String::is_empty));
-    }
-
-    #[test]
-    fn log_tail_drops_the_oldest_lines_past_256_kib() {
-        let dir = tempfile::tempdir().unwrap();
-        // Lines of 4 digits and 196 euro signs, 592 bytes each.
-        let log: String = (0..1000)
-            .map(|i| format!("{i:04}{}\n", "€".repeat(196)))
-            .collect();
-        let store = store_with_log(dir.path(), log.as_bytes());
-        let tail = store.log_tail("s-one", 1000).unwrap();
-        assert_eq!(tail.len(), (256 << 10) / 592);
-        assert!(tail[0].starts_with(&format!("{:04}", 1000 - tail.len())));
-        assert!(tail.last().unwrap().starts_with("0999"));
     }
 
     #[test]

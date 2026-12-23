@@ -56,6 +56,9 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// gets when it names no number.
 pub const LOG_TAIL_LINES: usize = 50;
 
+/// The most line text a `logs` request gets, in bytes.
+const LOGS_BYTES: usize = 256 << 10;
+
 /// How often a starting server is asked whether it is ready.
 const PROBE_EVERY: Duration = Duration::from_secs(1);
 /// How long to wait before asking Docker again after a failed wait.
@@ -413,6 +416,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     }
 
     /// The last `lines` lines of a server's log, oldest first, each made printable.
+    /// At most 256 KiB of line text: the oldest lines are left out to fit.
     /// Works in every state. While the server has not ended and its record names its
     /// container, they come from Docker. Otherwise, and when Docker no longer knows that
     /// container, they come from the server log the agent saved at the end. Empty when
@@ -428,13 +432,14 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 record.container_id.clone(),
             )
         };
+        let mut from_docker = None;
         if !has_ended {
             // Not the container's name: a leftover container of an earlier server can hold it.
             let Some(container) = container else {
                 return Ok(Vec::new());
             };
             match self.shared.containers.log_tail(&container, lines).await {
-                Ok(lines) => return Ok(lines),
+                Ok(lines) => from_docker = Some(lines),
                 // The server may have ended since, and its container be removed.
                 Err(ContainerError::NotFound) => {}
                 Err(e) => {
@@ -443,10 +448,22 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 }
             }
         }
-        self.shared.store.log_tail(name, lines).map_err(|e| {
-            let message = format!("cannot read the server log: {}", e.kind());
-            error(ErrorCode::Internal, message)
-        })
+        let mut tail = match from_docker {
+            Some(tail) => tail,
+            None => self.shared.store.log_tail(name, lines).map_err(|e| {
+                let message = format!("cannot read the server log: {}", e.kind());
+                error(ErrorCode::Internal, message)
+            })?,
+        };
+        let mut size = 0;
+        let fit = (tail.iter().rev())
+            .take_while(|line| {
+                size += line.len();
+                size <= LOGS_BYTES
+            })
+            .count();
+        tail.drain(..tail.len() - fit);
+        Ok(tail)
     }
 
     /// All servers now, and every state change after this moment, taken in one step.

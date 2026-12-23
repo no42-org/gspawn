@@ -638,7 +638,9 @@ Each is made printable and cut to 200 characters, as in `log_tail`.
 - Until the server has ended, the lines come from Docker's log of its container. A server without a container yet has no lines.
 - Once it has ended, they come from the server log. The agent saves that copy of the container's whole log when the server ends, before it reports the end. They also come from there when Docker no longer knows the container of a server that has not ended yet.
 - The lines never come from another server, such as an earlier container under the same name.
-- The agent reads at most the last MiB of the server log and returns at most 256 KiB of line text. It leaves out the oldest lines to fit.
+- The agent reads at most the last MiB of the server log.
+- A reply holds at most 256 KiB of line text, from Docker's log as from the server log.
+  The agent leaves out the oldest lines to fit.
 
 The list is empty when the server has neither log.
 That covers a server in `fetching`, a server that ended before it had a container, and a server whose log the agent could not save.

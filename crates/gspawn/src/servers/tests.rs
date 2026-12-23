@@ -2977,6 +2977,20 @@ async fn logs_of_a_ready_server_come_from_docker() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn logs_from_docker_keep_to_256_kib_of_the_newest_lines() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // 1000 lines of 1 KiB each.
+    let lines: Vec<String> = (0..1000)
+        .map(|n| format!("{n:04}{}", "x".repeat(1020)))
+        .collect();
+    rig.containers.set_log(lines.clone());
+    let logs = rig.servers.logs(&name, 1000).await.unwrap();
+    assert_eq!(logs.iter().map(String::len).sum::<usize>(), 256 << 10);
+    assert_eq!(logs, lines[1000 - 256..]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn logs_of_an_ended_server_come_from_its_server_log() {
     let mut rig = Rig::new().await;
     let name = rig.ready("k1").await;
@@ -2985,6 +2999,22 @@ async fn logs_of_an_ended_server_come_from_its_server_log() {
     settle(|| rig.calls(is_remove).len() == 1).await;
     rig.containers.set_log(vec!["not the server log".into()]);
     assert_eq!(rig.servers.logs(&name, 50).await.unwrap(), ["one", "two"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_from_the_server_log_keep_to_256_kib_of_the_newest_lines() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    // Lines of 4 digits and 196 euro signs, 592 bytes each.
+    let log: String = (0..1000)
+        .map(|i| format!("{i:04}{}\n", "€".repeat(196)))
+        .collect();
+    let path = Store::open(rig.root.path()).unwrap().log_path("k1");
+    std::fs::write(path, log).unwrap();
+    let logs = rig.servers.logs("k1", 1000).await.unwrap();
+    assert_eq!(logs.len(), (256 << 10) / 592);
+    assert!(logs[0].starts_with(&format!("{:04}", 1000 - logs.len())));
+    assert!(logs.last().unwrap().starts_with("0999"));
 }
 
 #[tokio::test(start_paused = true)]

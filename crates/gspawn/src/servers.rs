@@ -287,7 +287,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         _done: done,
                     };
                     let removed =
-                        shared.remove_failed_container(&spawn.name, &drop.stop, &container);
+                        shared.remove_ended_container(&spawn.name, &drop.stop, &container);
                     if !removed.await {
                         return Err(cannot_drop());
                     }
@@ -591,12 +591,12 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         Ok(())
     }
 
-    /// Waits until the task of the failed server `name`, whose table entry holds `stop`, is
+    /// Waits until the task of the ended server `name`, whose table entry holds `stop`, is
     /// over, at most `STOP_TIMEOUT`, then removes the `container` that server may have left.
-    /// The task removes that container itself after it has published `failed`, and Docker
+    /// The task removes that container itself after it has published the end, and Docker
     /// refuses a second removal while the first one runs. False when either fails, which is
     /// logged.
-    async fn remove_failed_container(
+    async fn remove_ended_container(
         &self,
         name: &str,
         stop: &watch::Sender<bool>,
@@ -606,13 +606,13 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             .await
             .is_err()
         {
-            tracing::warn!(server = %name, "the task of a failed server is not over");
+            tracing::warn!(server = %name, "the task of an ended server is not over");
             return false;
         }
         match self.containers.remove(container).await {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!(server = %name, error = %e, "cannot remove the container of a failed server");
+                tracing::warn!(server = %name, error = %e, "cannot remove the container of an ended server");
                 false
             }
         }

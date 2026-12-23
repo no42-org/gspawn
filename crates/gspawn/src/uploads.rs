@@ -361,8 +361,12 @@ pub(crate) mod tests {
     }
 
     async fn send(content: &[u8], port: u16) -> Result<Sent, String> {
+        send_on(uploads().slot().unwrap(), content, port).await
+    }
+
+    async fn send_on(slot: Slot, content: &[u8], port: u16) -> Result<Sent, String> {
         let (_dir, _, file) = opened(content);
-        uploads().slot().unwrap().send(url(port), file).await
+        slot.send(url(port), file).await
     }
 
     #[tokio::test]
@@ -412,27 +416,38 @@ pub(crate) mod tests {
         Shrank,
     }
 
-    /// Runs `failure` and returns the text the upload failed with.
+    /// Runs `failure` on the last free slot and returns the text the upload failed with.
+    /// Asserts that the failed upload gives its slot back.
     async fn fail(failure: Failure) -> String {
+        let uploads = uploads();
+        let _others: Vec<Slot> = (1..MAX_UPLOADS).map(|_| uploads.slot().unwrap()).collect();
+        let last = uploads.slot().unwrap();
+        assert!(uploads.slot().is_none());
         // Larger than the socket buffers on both ends, so the body itself stalls.
         let content = vec![b'x'; 32 << 20];
         let failed = match failure {
             Failure::Refused => {
                 let (listener, port) = listen().await;
                 drop(listener);
-                send(b"abc", port).await
+                send_on(last, b"abc", port).await
             }
-            Failure::Forbidden => send(b"abc", receiver(Receiver::Answers(403)).await.0).await,
+            Failure::Forbidden => {
+                let (port, _) = receiver(Receiver::Answers(403)).await;
+                send_on(last, b"abc", port).await
+            }
             Failure::Redirected => {
                 let (target, to) = listen().await;
                 let (port, _) = receiver(Receiver::Redirects(to)).await;
-                let failed = send(b"abc", port).await;
+                let failed = send_on(last, b"abc", port).await;
                 let followed = tokio::time::timeout(Duration::from_millis(200), target.accept());
                 assert!(followed.await.is_err(), "the redirect was followed");
                 failed
             }
-            Failure::Stalled => send(&content, receiver(Receiver::Stalls).await.0).await,
-            Failure::Unanswered => send(b"abc", receiver(Receiver::Silent).await.0).await,
+            Failure::Stalled => {
+                let (port, _) = receiver(Receiver::Stalls).await;
+                send_on(last, &content, port).await
+            }
+            Failure::Unanswered => send_on(last, b"abc", receiver(Receiver::Silent).await.0).await,
             Failure::Shrank => {
                 let (port, _) = receiver(Receiver::Answers(200)).await;
                 let (_dir, path, file) = opened(&content);
@@ -442,9 +457,10 @@ pub(crate) mod tests {
                     .unwrap()
                     .set_len(3)
                     .unwrap();
-                uploads().slot().unwrap().send(url(port), file).await
+                last.send(url(port), file).await
             }
         };
+        assert!(uploads.slot().is_some(), "{failure:?} kept its slot");
         failed.expect_err("a failure")
     }
 

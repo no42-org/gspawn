@@ -7,7 +7,7 @@ use super::fakes::{Call, FakeConsoles, FakeContainers, GAME};
 use super::retention::SWEEP_EVERY;
 use super::*;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
-use crate::store::{Packaged, Record};
+use crate::store::{Packaged, Record, StopReason};
 use gspawn_protocol::{EndReason, ErrorCode, Player, ServerSpec, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -202,7 +202,8 @@ fn stored(name: &str, state: ServerState, container_id: Option<&str>) -> Record 
         spec_digest: spec_digest(&spec(name)),
         password: STORED_PASSWORD.into(),
         container_id: container_id.map(Into::into),
-        stop_requested: false,
+        stop_asked: None,
+        deadline: None,
         package: Some(packaged()),
         config: None,
     }
@@ -246,6 +247,7 @@ fn unmanaged(name: &str, container_id: &str) -> Server {
             name: name.into(),
             package: String::new(),
             settings: BTreeMap::new(),
+            max_lifetime_secs: None,
         },
         status: ServerStatus {
             state: ServerState::Unmanaged,
@@ -267,6 +269,7 @@ fn spec(name: &str) -> Spawn {
         package: "arena:1".into(),
         settings: BTreeMap::new(),
         config: CONFIG.into(),
+        max_lifetime_secs: None,
     }
 }
 
@@ -675,8 +678,7 @@ async fn a_failed_server_is_dropped_with_its_container_and_its_files() {
     let container = rig.record("match-1").container_id.unwrap();
     let secret = rig.root.path().join("secrets/match-1.cfg");
     std::fs::write(&secret, "rcon_password x").unwrap();
-    let old = std::fs::read_to_string(rig.config_file("match-1")).unwrap();
-    assert_eq!(old, CONFIG);
+    leave_config_file(&rig, "match-1");
     let other = Spawn {
         config: "map other\n".into(),
         ..spec("match-1")
@@ -1061,7 +1063,7 @@ async fn stop_while_ready_asks_to_quit_then_waits() {
     assert_eq!(stopped.status.exit_code, None);
     assert!(rig.calls(is_kill).is_empty());
     assert_eq!(rig.calls(is_remove), [Call::Remove("c1".into())]);
-    assert!(rig.record(&name).stop_requested);
+    assert_eq!(rig.record(&name).stop_asked, Some(StopReason::Requested));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1089,7 +1091,7 @@ async fn stop_while_fetching_cancels_without_a_container() {
     assert_eq!(stopped.status.reason, Some(EndReason::Requested));
     assert!(rig.calls(is_start).is_empty());
     let record = rig.record(&name);
-    assert!(record.stop_requested);
+    assert_eq!(record.stop_asked, Some(StopReason::Requested));
     assert_eq!(record.server, stopped);
 }
 
@@ -1636,7 +1638,12 @@ async fn dropping_a_server_sends_no_event() {
 #[tokio::test(start_paused = true)]
 async fn a_live_server_is_never_dropped() {
     let mut rig = Rig::new().await;
-    let name = rig.ready("k1").await;
+    // The longest lifetime, so the server is still live after the sleep.
+    rig.servers
+        .spawn(with_lifetime("k1", 604_800))
+        .await
+        .unwrap();
+    let name = rig.until(ServerState::Ready).await.spec.name;
     tokio::time::sleep(3 * KEEP).await;
     assert_eq!(rig.servers.attach().0[0].status.state, ServerState::Ready);
     assert!(files(&rig, &name).1.exists());
@@ -1848,7 +1855,7 @@ async fn a_fetching_server_with_a_stop_asked_for_ends_stopped_at_a_restart() {
     let mut rig = Rig::new().await;
     let mut record = stored("match-1", ServerState::Fetching, None);
     record.config = Some(CONFIG.into());
-    record.stop_requested = true;
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let listed = rig.reopen().await;
     assert_eq!(listed[0].status.state, ServerState::Stopped);
@@ -1985,7 +1992,7 @@ async fn a_stopping_server_with_its_container_finishes_the_stop() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_requested = true;
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopping);
@@ -2001,7 +2008,7 @@ async fn a_stopping_server_without_its_container_is_stopped() {
     let mut rig = Rig::new().await;
     // A stop asked for while the server was ready, before its state changed.
     let mut record = stored(STORED, ServerState::Ready, None);
-    record.stop_requested = true;
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopped);
@@ -2040,18 +2047,6 @@ async fn a_running_container_with_an_unreadable_record_is_listed_as_unmanaged() 
     std::fs::write(file, "{ not json").unwrap();
     let list = rig.reopen().await;
     assert_eq!(list, [unmanaged(STORED, &container)]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_exited_container_without_a_record_is_left_alone() {
-    let mut rig = Rig::new().await;
-    let container = rig.containers.place(Some("s-lost00000001"));
-    rig.containers.exit(&container, 0);
-    assert!(rig.reopen().await.is_empty());
-    assert!(
-        rig.calls(|c| matches!(c, Call::Kill(_) | Call::Remove(_)))
-            .is_empty()
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2290,7 +2285,7 @@ async fn a_stop_in_progress_waits_for_docker_after_an_outage_at_start() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_requested = true;
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     rig.containers.fail_lists(usize::MAX);
     rig.containers.fail_waits(4);
@@ -2481,7 +2476,7 @@ fn a_spawn_without_settings_keeps_its_digest() {
     // change would make a repeated spawn of a saved server a conflict.
     assert_eq!(
         spec_digest(&spec("k1")),
-        "7d389cc81117a4f8eac8c968d664b096c15efa0f5ad336a25b0937db66f89778"
+        "7ecbd50dcd13dd79efb8bb3535de7034b34bf3b9156c6c7d1bf5e9e0419e8011"
     );
     // The name is not part of the digest.
     assert_eq!(spec_digest(&spec("k2")), spec_digest(&spec("k1")));
@@ -2591,7 +2586,7 @@ fn a_spawn_with_a_setting_keeps_its_digest() {
     let spawn = with_setting("k1", "mode", "duel");
     assert_eq!(
         spec_digest(&spawn),
-        "9bd2a72034bdff05115c4836ce586b33407afadb9b198eaacc1cf463cc609029"
+        "467ebc147c678d8c733ec04e05d4cafe0e33c245d13db6108b3aeaaec7344bfd"
     );
 }
 
@@ -2760,4 +2755,1035 @@ async fn the_sweep_does_not_drop_a_failed_server_that_a_spawn_drops() {
     rig.containers.hold_remove(false);
     let fresh = again.await.unwrap().unwrap();
     assert_eq!(fresh.status.state, ServerState::Fetching);
+}
+
+/// The server log the agent saved for the server `name`, `None` when it saved none.
+fn server_log(rig: &Rig, name: &str) -> Option<String> {
+    let path = Store::open(rig.root.path()).unwrap().log_path(name);
+    std::fs::read_to_string(path).ok()
+}
+
+fn is_save_log_or_remove(call: &Call) -> bool {
+    matches!(call, Call::SaveLog(_) | Call::Remove(_))
+}
+
+fn is_save_log(call: &Call) -> bool {
+    matches!(call, Call::SaveLog(_))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_server_leaves_its_log() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.set_log(vec!["one".into(), "two".into()]);
+    rig.servers.stop(&name).await.unwrap();
+    assert_eq!(server_log(&rig, &name).as_deref(), Some("one\ntwo\n"));
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    assert_eq!(
+        rig.calls(is_save_log_or_remove),
+        [Call::SaveLog("c1".into()), Call::Remove("c1".into())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_is_written_before_the_end_is_published() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.hold_save_log(true);
+    let servers = Arc::clone(&rig.servers);
+    let stop = tokio::spawn(async move { servers.stop("k1").await });
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+    // The fake's quit does not end the server, so the container is killed after the grace.
+    tokio::time::sleep(STOP_GRACE).await;
+    let_others_run().await;
+    assert_eq!(rig.calls(is_save_log), [Call::SaveLog("c1".into())]);
+    assert!(rig.quiet(), "no end while the log is copied");
+    rig.containers.hold_save_log(false);
+    assert_eq!(rig.next().await.status.state, ServerState::Stopped);
+    assert!(server_log(&rig, &name).is_some());
+    stop.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crashed_server_leaves_its_log() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.exit("c1", 139);
+    rig.until(ServerState::Crashed).await;
+    assert_eq!(server_log(&rig, &name).as_deref(), Some("log line\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_did_not_answer_in_time_leaves_its_log() {
+    let mut rig = Rig::new().await;
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(spec("k1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::StartTimeout));
+    assert_eq!(server_log(&rig, "k1").as_deref(), Some("log line\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_server_leaves_its_log() {
+    let mut rig = Rig::new().await;
+    rig.consoles.panic_next();
+    rig.servers.spawn(spec("k1")).await.unwrap();
+    rig.until(ServerState::Failed).await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+    assert_eq!(server_log(&rig, "k1").as_deref(), Some("log line\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_copy_that_panics_still_ends_the_server() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // In the end of the server's task, then again in the end of the abandoned server.
+    rig.containers.panic_on("save_log");
+    rig.servers.stop(&name).await.unwrap();
+    let state = rig.servers.attach().0[0].status.state.clone();
+    assert!(ended(&state), "{state:?}");
+    assert_eq!(server_log(&rig, &name), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ended_in_fetching_has_no_log() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("k1")).await.unwrap();
+    rig.servers.stop("k1").await.unwrap();
+    rig.until(ServerState::Stopped).await;
+    assert_eq!(server_log(&rig, "k1"), None);
+    assert!(rig.calls(is_save_log).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_log_copy_does_not_change_the_end() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // The copy before the end, and the one again before the removal.
+    rig.containers.fail_save_log(2);
+    rig.servers.stop(&name).await.unwrap();
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.status.reason, Some(EndReason::Requested));
+    assert_eq!(server_log(&rig, &name), None);
+    settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_keeps_the_log_before_it_removes_the_container() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // Both copies at the end fail, and so does the removal, as in a Docker hiccup.
+    rig.containers.fail_save_log(2);
+    rig.containers.fail_removes(1);
+    rig.servers.stop(&name).await.unwrap();
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    assert_eq!(server_log(&rig, &name), None);
+    tokio::time::sleep(SWEEP_EVERY).await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    assert_eq!(server_log(&rig, &name).as_deref(), Some("log line\n"));
+    let calls = rig.calls(is_save_log_or_remove);
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [Call::SaveLog("c1".into()), Call::Remove("c1".into())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_the_log_of_a_server_that_exited_meanwhile() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 1);
+    rig.save(&stored(STORED, ServerState::Ready, Some(&container)));
+    rig.reopen().await;
+    rig.until(ServerState::Crashed).await;
+    assert_eq!(server_log(&rig, STORED).as_deref(), Some("log line\n"));
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    assert_eq!(
+        rig.calls(is_save_log_or_remove),
+        [Call::SaveLog(container.clone()), Call::Remove(container)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_the_log_of_an_ended_server_whose_container_is_left() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 139);
+    rig.save(&stored(STORED, ServerState::Crashed, Some(&container)));
+    rig.reopen().await;
+    assert_eq!(server_log(&rig, STORED).as_deref(), Some("log line\n"));
+    assert_eq!(
+        rig.calls(is_save_log_or_remove),
+        [Call::SaveLog(container.clone()), Call::Remove(container)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_does_not_write_a_log_twice() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 139);
+    rig.save(&stored(STORED, ServerState::Crashed, Some(&container)));
+    let log = Store::open(rig.root.path()).unwrap().log_path(STORED);
+    std::fs::write(&log, "old").unwrap();
+    rig.reopen().await;
+    assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+    assert_eq!(server_log(&rig, STORED).as_deref(), Some("old"));
+    assert!(rig.calls(is_save_log).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unmanaged_server_with_a_kept_record_leaves_its_log_when_it_ends() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.save(&unreadable(stored(
+        STORED,
+        ServerState::Ready,
+        Some(&container),
+    )));
+    rig.reopen().await;
+    rig.servers.stop(STORED).await.unwrap();
+    assert_eq!(rig.record(STORED).server.status.state, ServerState::Stopped);
+    assert_eq!(server_log(&rig, STORED).as_deref(), Some("log line\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_file_left_under_a_free_name_is_not_taken_over() {
+    let mut rig = Rig::new().await;
+    // As when the record of an ended server became unreadable and its log stayed.
+    let log = Store::open(rig.root.path()).unwrap().log_path("k1");
+    std::fs::write(&log, "an earlier server\n").unwrap();
+    let name = rig.ready("k1").await;
+    rig.containers.set_log(vec!["the new server".into()]);
+    rig.servers.stop(&name).await.unwrap();
+    assert_eq!(server_log(&rig, &name).as_deref(), Some("the new server\n"));
+    assert_eq!(
+        rig.servers.logs(&name, 50).await.unwrap(),
+        ["the new server"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_a_ready_server_come_from_docker() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    let lines: Vec<String> = (0..5).map(|n| format!("line {n}")).collect();
+    rig.containers.set_log(lines);
+    let logs = rig.servers.logs(&name, 3).await.unwrap();
+    assert_eq!(logs, ["line 2", "line 3", "line 4"]);
+    assert!(rig.calls(|c| *c == Call::LogTail("c1".into())).len() == 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_from_docker_keep_to_256_kib_of_the_newest_lines() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // 1000 lines of 1 KiB each.
+    let lines: Vec<String> = (0..1000)
+        .map(|n| format!("{n:04}{}", "x".repeat(1020)))
+        .collect();
+    rig.containers.set_log(lines.clone());
+    let logs = rig.servers.logs(&name, 1000).await.unwrap();
+    assert_eq!(logs.iter().map(String::len).sum::<usize>(), 256 << 10);
+    assert_eq!(logs, lines[1000 - 256..]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_an_ended_server_come_from_its_server_log() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.set_log(vec!["one".into(), "two".into()]);
+    rig.servers.stop(&name).await.unwrap();
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    rig.containers.set_log(vec!["not the server log".into()]);
+    assert_eq!(rig.servers.logs(&name, 50).await.unwrap(), ["one", "two"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_from_the_server_log_keep_to_256_kib_of_the_newest_lines() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    // Lines of 4 digits and 196 euro signs, 592 bytes each.
+    let log: String = (0..1000)
+        .map(|i| format!("{i:04}{}\n", "€".repeat(196)))
+        .collect();
+    let path = Store::open(rig.root.path()).unwrap().log_path("k1");
+    std::fs::write(path, log).unwrap();
+    let logs = rig.servers.logs("k1", 1000).await.unwrap();
+    assert_eq!(logs.len(), (256 << 10) / 592);
+    assert!(logs[0].starts_with(&format!("{:04}", 1000 - logs.len())));
+    assert!(logs.last().unwrap().starts_with("0999"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_a_fetching_server_are_empty() {
+    let rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("k1")).await.unwrap();
+    assert_eq!(
+        rig.servers.logs("k1", 50).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_an_unknown_server_is_unknown_server() {
+    let rig = Rig::new().await;
+    let refused = rig.servers.logs("k1", 50).await;
+    assert_eq!(error_code(refused), ErrorCode::UnknownServer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_an_unmanaged_server_come_from_docker() {
+    let mut rig = Rig::new().await;
+    rig.containers.place(Some("s-lost00000001"));
+    rig.reopen().await;
+    rig.containers.set_log(vec!["lost".into()]);
+    let logs = rig.servers.logs("s-lost00000001", 50).await.unwrap();
+    assert_eq!(logs, ["lost"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_answers_internal_when_docker_fails() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.fail_log_tails(1);
+    let refused = rig.servers.logs(&name, 50).await;
+    assert_eq!(error_code(refused), ErrorCode::Internal);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_respawned_name_does_not_show_the_old_log() {
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("k1").await;
+    assert!(server_log(&rig, "k1").is_some());
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    let fresh = rig.servers.spawn(spec("k1")).await.unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    assert_eq!(
+        rig.servers.logs("k1", 50).await.unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(server_log(&rig, "k1"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_a_fetching_server_do_not_show_a_leftover_container() {
+    let rig = Rig::new().await;
+    rig.containers.place_as("gspawn-k1", Some("k1"));
+    rig.containers.set_log(vec!["an earlier server".into()]);
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("k1")).await.unwrap();
+    assert_eq!(
+        rig.servers.logs("k1", 50).await.unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(rig.calls(|c| matches!(c, Call::LogTail(_))).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_a_server_whose_container_is_gone_come_from_its_server_log() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    let log = Store::open(rig.root.path()).unwrap().log_path(&name);
+    std::fs::write(&log, "saved\n").unwrap();
+    // The server's task has not seen the container go yet, so the server is still ready.
+    rig.containers.vanish("c1");
+    assert_eq!(rig.servers.logs(&name, 50).await.unwrap(), ["saved"]);
+}
+
+/// Starts a purge of `name` in its own task.
+fn purge_task(rig: &Rig, name: &str) -> tokio::task::JoinHandle<Result<(), ProtocolError>> {
+    let (servers, name) = (rig.servers.clone(), name.to_owned());
+    tokio::spawn(async move { servers.purge(&name).await })
+}
+
+/// The record, the directory, the secret and the server log of `name`.
+fn purged_files(rig: &Rig, name: &str) -> [PathBuf; 4] {
+    let (record, dir) = files(rig, name);
+    let secret = rig.root.path().join(format!("secrets/{name}.cfg"));
+    let log = Store::open(rig.root.path()).unwrap().log_path(name);
+    [record, dir, secret, log]
+}
+
+/// Purges the ended server `name`, which left the `container`, and checks that it is gone
+/// with its container and its files and that no event was sent.
+async fn purge_drops(rig: &mut Rig, name: &str, container: &str) {
+    let secret = rig.root.path().join(format!("secrets/{name}.cfg"));
+    std::fs::write(&secret, "rcon_password x").unwrap();
+    let files = purged_files(rig, name);
+    for file in &files {
+        assert!(file.exists(), "{}", file.display());
+    }
+    rig.servers.purge(name).await.unwrap();
+    assert!(rig.servers.attach().0.iter().all(|s| s.spec.name != name));
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert!(
+        rig.calls(is_remove)
+            .ends_with(&[Call::Remove(container.into())])
+    );
+    assert!(rig.quiet());
+}
+
+/// Spawns `spec(name)`, stops it once it is ready and waits until its task has removed its
+/// container. The events up to `stopped` are taken.
+async fn stopped_server(rig: &mut Rig, name: &str) {
+    rig.ready(name).await;
+    rig.servers.stop(name).await.unwrap();
+    rig.until(ServerState::Stopped).await;
+    settle(|| rig.calls(is_remove).len() == 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_drops_a_stopped_server() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    purge_drops(&mut rig, "k1", "c1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_drops_a_crashed_server() {
+    let mut rig = Rig::new().await;
+    rig.ready("k1").await;
+    rig.containers.exit("c1", 1);
+    rig.until(ServerState::Crashed).await;
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    purge_drops(&mut rig, "k1", "c1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_drops_a_failed_server() {
+    let mut rig = Rig::new().await;
+    // Its container stays, because the task's removal fails.
+    rig.fail_before_ready("k1").await;
+    purge_drops(&mut rig, "k1", "c1").await;
+    assert_eq!(rig.calls(is_remove).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_of_a_live_server_is_not_ready() {
+    let mut rig = Rig::new().await;
+    rig.ready("ready-1").await;
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(spec("starting-1")).await.unwrap();
+    rig.until(ServerState::Starting).await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("fetching-1")).await.unwrap();
+    rig.containers.place(Some("s-lost00000001"));
+    rig.reopen().await;
+    let removals = rig.calls(is_remove).len();
+    for (name, state) in [
+        ("fetching-1", "fetching"),
+        ("starting-1", "starting"),
+        ("ready-1", "ready"),
+        ("s-lost00000001", "unmanaged"),
+    ] {
+        let refused = rig.servers.purge(name).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotReady, "{name}");
+        assert_eq!(refused.message, format!("the server is {state}"));
+    }
+    assert_eq!(rig.servers.attach().0.len(), 4);
+    assert_eq!(rig.calls(is_remove).len(), removals);
+    for name in ["starting-1", "ready-1"] {
+        assert!(files(&rig, name).1.exists(), "{name}");
+    }
+    assert!(files(&rig, "fetching-1").0.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_of_an_unknown_name_is_unknown_server() {
+    let rig = Rig::new().await;
+    let refused = rig.servers.purge("k1").await;
+    assert_eq!(error_code(refused), ErrorCode::UnknownServer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_fails_when_docker_keeps_the_container() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    let secret = rig.root.path().join("secrets/k1.cfg");
+    std::fs::write(&secret, "rcon_password x").unwrap();
+    rig.containers.fail_removes(1);
+    let refused = rig.servers.purge("k1").await;
+    assert_eq!(error_code(refused), ErrorCode::Internal);
+    let (servers, _) = rig.servers.attach();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].status.state, ServerState::Stopped);
+    let files = purged_files(&rig, "k1");
+    for file in &files {
+        assert!(file.exists(), "{}", file.display());
+    }
+    // The failed purge left no mark, so a second one does not wait.
+    rig.servers.purge("k1").await.unwrap();
+    assert!(rig.servers.attach().0.is_empty());
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_waits_for_the_sweep() {
+    let mut rig = Rig::new().await;
+    // The task's removal fails, so the sweep removes the container.
+    rig.fail_before_ready("k1").await;
+    rig.containers.hold_remove(true);
+    tokio::time::sleep(SWEEP_EVERY).await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let purge = purge_task(&rig, "k1");
+    let_others_run().await;
+    assert!(!purge.is_finished());
+    assert_eq!(
+        rig.calls(is_remove).len(),
+        2,
+        "no removal by the purge while the sweep's runs"
+    );
+    rig.containers.hold_remove(false);
+    purge.await.unwrap().unwrap();
+    assert!(rig.servers.attach().0.is_empty());
+    assert!(!files(&rig, "k1").0.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_waits_for_the_removal_by_the_server_task() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    rig.containers.hold_remove(true);
+    let servers = Arc::clone(&rig.servers);
+    let stop = tokio::spawn(async move { servers.stop("k1").await });
+    rig.until(ServerState::Stopped).await;
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    let files = purged_files(&rig, &name);
+    let purge = purge_task(&rig, &name);
+    let_others_run().await;
+    assert!(!purge.is_finished());
+    assert_eq!(
+        rig.calls(is_remove).len(),
+        1,
+        "no removal while the task's runs"
+    );
+    rig.containers.hold_remove(false);
+    purge.await.unwrap().unwrap();
+    stop.await.unwrap().unwrap();
+    assert!(rig.servers.attach().0.is_empty());
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    // The task's removal, then one by the purge.
+    assert_eq!(
+        rig.calls(is_remove),
+        [Call::Remove("c1".into()), Call::Remove("c1".into())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_after_a_spawn_took_the_name() {
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("k1").await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.containers.hold_remove(true);
+    let again = spawn_task(&rig, "k1");
+    // The task's own removal, then the spawn's, which is held.
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let purge = purge_task(&rig, "k1");
+    let_others_run().await;
+    assert!(!purge.is_finished());
+    rig.containers.hold_remove(false);
+    let fresh = again.await.unwrap().unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    let refused = purge.await.unwrap().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotReady);
+    assert_eq!(refused.message, "the server is fetching");
+    let (servers, _) = rig.servers.attach();
+    assert_eq!(servers, [fresh]);
+    assert_eq!(rig.record("k1").server.status.state, ServerState::Fetching);
+    assert_eq!(rig.calls(is_remove).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_purges_of_one_name() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    rig.containers.hold_remove(true);
+    let first = purge_task(&rig, "k1");
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let second = purge_task(&rig, "k1");
+    let_others_run().await;
+    rig.containers.hold_remove(false);
+    first.await.unwrap().unwrap();
+    if let Err(e) = second.await.unwrap() {
+        assert_eq!(e.code, ErrorCode::UnknownServer);
+    }
+    assert!(rig.servers.attach().0.is_empty());
+    assert!(!files(&rig, "k1").0.exists());
+    // The task's removal, then one by the first purge.
+    assert_eq!(rig.calls(is_remove).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purged_name_takes_a_new_spawn() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    rig.servers.purge("k1").await.unwrap();
+    let other = Spawn {
+        config: "map other\n".into(),
+        ..spec("k1")
+    };
+    let fresh = rig.servers.spawn(other).await.unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    rig.until(ServerState::Ready).await;
+    let config = std::fs::read_to_string(rig.config_file("k1")).unwrap();
+    assert_eq!(config, "map other\n");
+}
+
+/// `spec(name)` with a lifetime of `secs`.
+fn with_lifetime(name: &str, secs: u32) -> Spawn {
+    Spawn {
+        max_lifetime_secs: Some(secs),
+        ..spec(name)
+    }
+}
+
+/// A server spawned with a lifetime of 60 seconds, once its lifetime stop has begun.
+async fn lifetime_stopping(rig: &mut Rig, name: &str) {
+    rig.servers.spawn(with_lifetime(name, 60)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+}
+
+/// Waits for the end of a server and checks that it stopped for its lifetime.
+async fn assert_lifetime_end(rig: &mut Rig, name: &str) {
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.spec.name, name);
+    assert_eq!(stopped.status.reason, Some(EndReason::Lifetime));
+    assert_eq!(rig.record(name).stop_asked, Some(StopReason::Lifetime));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_digest_counts_the_lifetime() {
+    let rig = Rig::new().await;
+    let first = rig.servers.spawn(spec("k1")).await.unwrap();
+    assert_eq!(first.spec.max_lifetime_secs, Some(43200));
+    let again = rig.servers.spawn(with_lifetime("k1", 43200)).await.unwrap();
+    assert_eq!(again, first);
+    let other = rig.servers.spawn(with_lifetime("k1", 3600)).await;
+    assert_eq!(error_code(other), ErrorCode::NameConflict);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_server_has_a_deadline() {
+    let rig = Rig::new().await;
+    rig.servers.spawn(with_lifetime("k1", 3600)).await.unwrap();
+    rig.servers.spawn(spec("k2")).await.unwrap();
+    for (name, secs) in [("k1", 3600), ("k2", 43200)] {
+        let deadline = rig.record(name).deadline.expect("a deadline");
+        let expected = unix_now() + secs;
+        assert!(
+            deadline.abs_diff(expected) <= 5,
+            "{name}: {deadline} {expected}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_server_ends_at_its_lifetime() {
+    let mut rig = Rig::new().await;
+    lifetime_stopping(&mut rig, "k1").await;
+    settle(|| rig.consoles.commands().contains(&"quit".to_string())).await;
+    assert_lifetime_end(&mut rig, "k1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_server_ends_at_its_lifetime() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    assert_eq!(rig.next().await.status.state, ServerState::Fetching);
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_lifetime_end(&mut rig, "k1").await;
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_starting_server_ends_at_its_lifetime() {
+    let mut rig = Rig::new().await;
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    rig.until(ServerState::Starting).await;
+    // The lifetime counts from the spawn, so it ends before the start timeout.
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+    assert_lifetime_end(&mut rig, "k1").await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_before_the_deadline_keeps_its_reason() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    rig.servers.stop("k1").await.unwrap();
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.status.reason, Some(EndReason::Requested));
+    assert_eq!(rig.record("k1").stop_asked, Some(StopReason::Requested));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_lifetime_stop_does_not_change_the_reason() {
+    let mut rig = Rig::new().await;
+    rig.containers.hold_save_log(true);
+    lifetime_stopping(&mut rig, "k1").await;
+    let servers = Arc::clone(&rig.servers);
+    let stop = tokio::spawn(async move { servers.stop("k1").await });
+    // The fake's quit does not end the server, so the container is killed after the grace.
+    tokio::time::sleep(STOP_GRACE).await;
+    let_others_run().await;
+    assert_eq!(rig.calls(is_save_log), [Call::SaveLog("c1".into())]);
+    assert!(rig.quiet(), "no end while the log is copied");
+    rig.containers.hold_save_log(false);
+    stop.await.unwrap().unwrap();
+    assert_lifetime_end(&mut rig, "k1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_passed_while_the_agent_was_down() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let mut record = stored(STORED, ServerState::Ready, Some(&container));
+    record.deadline = Some(1);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await[0].status.state, ServerState::Ready);
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+    assert_lifetime_end(&mut rig, STORED).await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_in_a_lifetime_stop_keeps_the_reason() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let mut record = stored(STORED, ServerState::Stopping, Some(&container));
+    record.stop_asked = Some(StopReason::Lifetime);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await[0].status.state, ServerState::Stopping);
+    assert_lifetime_end(&mut rig, STORED).await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+
+    let mut rig = Rig::new().await;
+    let mut record = stored(STORED, ServerState::Stopping, None);
+    record.stop_asked = Some(StopReason::Lifetime);
+    rig.save(&record);
+    let list = rig.reopen().await;
+    assert_eq!(list[0].status.state, ServerState::Stopped);
+    assert_eq!(list[0].status.reason, Some(EndReason::Lifetime));
+    assert_eq!(rig.record(STORED).server, list[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unmanaged_server_has_no_deadline() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let mut record = unreadable(stored(STORED, ServerState::Ready, Some(&container)));
+    record.deadline = Some(1);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await, [orphaned(&container)]);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(rig.quiet());
+    assert!(rig.calls(is_kill).is_empty());
+    assert!(rig.record(STORED) == record, "the record is untouched");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_without_a_deadline_has_no_limit() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let record = stored(STORED, ServerState::Ready, Some(&container));
+    assert_eq!(record.deadline, None);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await[0].status.state, ServerState::Ready);
+    // Past the longest lifetime a spawn can ask for.
+    tokio::time::sleep(Duration::from_secs(604_800 + 60)).await;
+    assert!(rig.quiet());
+    assert!(rig.calls(is_kill).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lifetime_that_ends_during_the_pull_starts_no_container() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    assert_eq!(rig.next().await.status.state, ServerState::Fetching);
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    rig.containers.hold_pull(false);
+    assert_lifetime_end(&mut rig, "k1").await;
+    let_others_run().await;
+    assert!(rig.calls(is_start).is_empty());
+    assert_eq!(rig.record("k1").server.status.port, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_record_with_a_stop_asked_for_and_an_exited_container_fails() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some("match-1"));
+    rig.containers.exit(&container, 1);
+    // As a spawn leaves it in `fetching`: no package and no port yet.
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.package = None;
+    record.server.status.port = None;
+    record.config = Some(CONFIG.into());
+    record.stop_asked = Some(StopReason::Requested);
+    rig.save(&record);
+    let listed = rig.reopen().await;
+    assert_eq!(listed[0].status.state, ServerState::Failed);
+    assert_eq!(listed[0].status.reason, Some(EndReason::StartFailed));
+    assert_eq!(
+        listed[0].status.message.as_deref(),
+        Some("the agent cannot read the server's definition")
+    );
+    assert_eq!(rig.record("match-1").config, None);
+    settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    assert!(rig.calls(is_pull).is_empty());
+}
+
+/// Writes a config file for the server `name` where `prepare` puts one, as an earlier run of
+/// the agent left it, with a log beside it.
+fn leave_config_file(rig: &Rig, name: &str) {
+    let config = rig.config_file(name);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, CONFIG).unwrap();
+    std::fs::write(config.with_file_name("qconsole.log"), "log").unwrap();
+}
+
+/// The config file of `name` is gone, and the rest of its server directory is there.
+fn assert_config_file_gone(rig: &Rig, name: &str) {
+    let config = rig.config_file(name);
+    assert!(!config.exists(), "{name}");
+    assert!(config.parent().unwrap().is_dir(), "{name}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_config_file_is_gone_after_each_end() {
+    let mut rig = Rig::new().await;
+    // A stop.
+    let name = rig.ready("k1").await;
+    assert!(rig.config_file(&name).exists());
+    rig.servers.stop(&name).await.unwrap();
+    assert_config_file_gone(&rig, &name);
+    // A crash.
+    let name = rig.ready("k2").await;
+    let container = rig.record(&name).container_id.unwrap();
+    rig.containers.exit(&container, 139);
+    rig.until(ServerState::Crashed).await;
+    assert_config_file_gone(&rig, &name);
+    // A start timeout.
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(spec("k3")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::StartTimeout));
+    assert_config_file_gone(&rig, "k3");
+    rig.consoles.fail_next(0);
+    // A task that panics, which `end_abandoned` ends.
+    rig.consoles.panic_next();
+    rig.servers.spawn(spec("k4")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::StartFailed));
+    assert_config_file_gone(&rig, "k4");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_found_ended_at_restart_loses_its_config_file() {
+    let mut rig = Rig::new().await;
+    // Its container exited while the agent was away.
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 1);
+    rig.save(&stored(STORED, ServerState::Ready, Some(&container)));
+    leave_config_file(&rig, STORED);
+    // Its container is gone, and an earlier agent forgot the password already.
+    let mut gone = stored("stored-2", ServerState::Ready, None);
+    gone.password.clear();
+    rig.save(&gone);
+    leave_config_file(&rig, "stored-2");
+    rig.reopen().await;
+    assert_config_file_gone(&rig, "stored-2");
+    rig.until(ServerState::Crashed).await;
+    assert_config_file_gone(&rig, STORED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_without_a_readable_definition_keeps_going() {
+    let logs = Logs::global();
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.save(&unreadable(stored(
+        STORED,
+        ServerState::Ready,
+        Some(&container),
+    )));
+    leave_config_file(&rig, STORED);
+    rig.reopen().await;
+    rig.servers.stop(STORED).await.unwrap();
+    let saved = rig.record(STORED);
+    assert_eq!(saved.server.status.state, ServerState::Stopped);
+    assert_eq!(saved.password, "");
+    assert!(rig.config_file(STORED).exists(), "nothing names the file");
+    let text = logs.text();
+    let warning = text
+        .lines()
+        .find(|line| line.contains("the config file stays"))
+        .expect("a warning");
+    assert!(
+        warning.contains("WARN") && warning.contains(STORED),
+        "{warning}"
+    );
+}
+
+/// A container of this agent in Docker's listing.
+fn labelled(
+    container_id: &str,
+    server: Option<&str>,
+    running: bool,
+) -> crate::containers::Labelled {
+    crate::containers::Labelled {
+        container_id: container_id.into(),
+        server: server.map(Into::into),
+        running,
+    }
+}
+
+/// The strays `reconcile::plan` returns for `records` and `listing`.
+fn strays(
+    records: Vec<Record>,
+    listing: Option<&[crate::containers::Labelled]>,
+    unreadable: &[String],
+) -> Vec<String> {
+    reconcile::plan(records, listing, unreadable).1
+}
+
+#[test]
+fn an_exited_container_without_a_record_is_a_stray() {
+    let listing = [labelled("c1", Some("s-lost"), false)];
+    assert_eq!(strays(vec![], Some(&listing), &[]), ["c1"]);
+}
+
+#[test]
+fn an_exited_container_without_a_server_label_is_a_stray() {
+    let listing = [labelled("c1", None, false)];
+    assert_eq!(strays(vec![], Some(&listing), &[]), ["c1"]);
+}
+
+#[test]
+fn an_exited_container_of_an_ended_record_is_removed_with_it_and_no_stray() {
+    let listing = [labelled("c1", Some(STORED), false)];
+    let record = stored(STORED, ServerState::Crashed, Some("c1"));
+    let (plans, strays) = reconcile::plan(vec![record], Some(&listing), &[]);
+    assert!(strays.is_empty());
+    assert!(matches!(
+        &plans[..],
+        [Plan::Ended { remove: Some(c), .. }] if c == "c1"
+    ));
+}
+
+#[test]
+fn an_exited_container_of_an_unreadable_record_is_no_stray() {
+    let listing = [labelled("c1", Some(STORED), false)];
+    assert!(strays(vec![], Some(&listing), &[STORED.into()]).is_empty());
+}
+
+#[test]
+fn a_running_container_without_a_record_is_unmanaged_and_no_stray() {
+    let listing = [labelled("c1", Some("s-lost"), true)];
+    let (plans, strays) = reconcile::plan(vec![], Some(&listing), &[]);
+    assert!(strays.is_empty());
+    assert!(matches!(&plans[..], [Plan::Unmanaged { container, .. }] if container == "c1"));
+}
+
+#[test]
+fn without_a_listing_there_are_no_strays() {
+    let record = stored(STORED, ServerState::Crashed, Some("c1"));
+    assert!(strays(vec![record], None, &[]).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exited_container_without_a_record_is_removed_at_start() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some("s-lost00000001"));
+    rig.containers.exit(&container, 0);
+    let running = rig.containers.place(Some("s-live00000001"));
+    let list = rig.reopen().await;
+    assert_eq!(list, [unmanaged("s-live00000001", &running)]);
+    assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+    assert!(rig.calls(is_kill).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stray_that_docker_cannot_remove_leaves_the_agent_serving() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(None);
+    rig.containers.exit(&container, 0);
+    rig.containers.fail_removes(1);
+    assert!(rig.reopen().await.is_empty());
+    assert_eq!(rig.calls(is_remove), [Call::Remove(container)]);
+    rig.ready("k1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exited_container_of_an_unreadable_record_stays() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    rig.containers.exit(&container, 1);
+    let file = rig.root.path().join("meta").join(format!("{STORED}.json"));
+    std::fs::write(file, "{ not json").unwrap();
+    assert!(rig.reopen().await.is_empty());
+    assert!(rig.calls(is_remove).is_empty());
+}
+
+#[test]
+fn the_config_file_that_prepare_writes_is_the_one_its_end_deletes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let dir = store.create_server_dir("k1", None).unwrap();
+    for relative in ["baseoa/server.cfg", "./baseoa/server.cfg", "server.cfg"] {
+        let relative = Path::new(relative);
+        write_config(&dir, relative, CONFIG, None).unwrap();
+        assert!(dir.join(relative).exists(), "{}", relative.display());
+        store.remove_config("k1", relative).unwrap();
+        assert!(!dir.join(relative).exists(), "{}", relative.display());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_does_not_keep_the_log_of_a_leftover_container() {
+    let mut rig = Rig::new().await;
+    // A server in `fetching` has started no container, so this one is an earlier server's.
+    let container = rig.containers.place(Some("match-1"));
+    rig.containers.exit(&container, 1);
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.config = Some(CONFIG.into());
+    rig.save(&record);
+    // An ended server whose record names no container did not start this one either.
+    let other = rig.containers.place(Some(STORED));
+    rig.containers.exit(&other, 1);
+    rig.save(&stored(STORED, ServerState::Failed, None));
+    rig.reopen().await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    assert!(rig.calls(is_save_log).is_empty());
+    for name in ["match-1", STORED] {
+        assert_eq!(server_log(&rig, name), None, "{name}");
+        assert_eq!(rig.record(name).container_id, None, "{name}");
+        assert_eq!(
+            rig.servers.logs(name, 50).await.unwrap(),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
 }

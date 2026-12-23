@@ -69,6 +69,11 @@
           "type": "string"
         },
         {
+          "const": "lifetime",
+          "description": "The server reached its `max_lifetime_secs`, so the agent stopped it.\nGoes with `stopped`.",
+          "type": "string"
+        },
+        {
           "const": "image_pull_failed",
           "description": "The image was not on the box and could not be pulled.",
           "type": "string"
@@ -490,6 +495,19 @@
           "type": "object"
         },
         {
+          "description": "The ended server is gone, with its container and its files.",
+          "properties": {
+            "kind": {
+              "const": "purge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "What the server's console printed in answer to the command.",
           "properties": {
             "kind": {
@@ -517,6 +535,26 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The newest lines of the server's log, oldest first, each cleaned as `log_tail` is.\nEmpty when the server has no log.",
+          "properties": {
+            "kind": {
+              "const": "logs",
+              "type": "string"
+            },
+            "lines": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "lines"
           ],
           "type": "object"
         }
@@ -573,6 +611,23 @@
           "type": "object"
         },
         {
+          "description": "Delete an ended server now, with its container, its files and its place in the list.\nSends no event. A server that has not ended answers `not_ready`.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "purge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Run one console command on a ready server and return its output.",
           "properties": {
             "command": {
@@ -601,6 +656,32 @@
             },
             "type": {
               "const": "status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The newest lines of a server's log, in any state.\nWhile the server has a container they come from Docker, afterwards from the\nserver log the agent saved when it ended.\nA server with neither, such as one in `fetching`, answers with an empty list.",
+          "properties": {
+            "lines": {
+              "description": "How many lines to return, 1 to 1000. Left out, 50.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "logs",
               "type": "string"
             }
           },
@@ -645,6 +726,15 @@
     "ServerSpec": {
       "description": "What a broker asked for: the server's name, its package and its settings.\nThe `config` text of a spawn is not part of it and is never sent back.",
       "properties": {
+        "max_lifetime_secs": {
+          "description": "The longest the server lives, in seconds from the spawn.\nThe agent fills in the default, so every server it manages has one.\nLeft out for an `unmanaged` server without a record.\nAn `unmanaged` server has no limit, even when its spec holds one.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "name": {
           "description": "The server's name. Unique on one agent.",
           "type": "string"
@@ -797,6 +887,15 @@
           "description": "The text of the server config file. Never sent back.",
           "type": "string"
         },
+        "max_lifetime_secs": {
+          "description": "The longest the server lives, in seconds from the spawn, 60 to 604800.\nThen the agent stops it, and it ends `stopped` with the reason `lifetime`.\nLeft out, 43200 (12 hours).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "name": {
           "description": "The server's name, picked by the broker. Unique on one agent.",
           "type": "string"
@@ -840,5 +939,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.4"
+  "x-protocol-version": "0.5"
 }

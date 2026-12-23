@@ -5,13 +5,12 @@
 
 //! How long an ended server stays, and the sweep that drops it.
 
-use super::{Dropping, Entry, Shared, Table, container_ref};
+use super::{Dropping, Entry, Shared, Table};
 use crate::console::Consoles;
 use crate::containers::Containers;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 /// How often the agent looks for ended servers to drop.
@@ -51,7 +50,8 @@ pub(super) fn start_sweeping<C: Containers, K: Consoles>(shared: &Arc<Shared<C, 
 
 impl<C: Containers, K: Consoles> Shared<C, K> {
     /// Drops every ended server whose retention time has passed: its files and its place
-    /// in the table. Sends no event.
+    /// in the table. Sends no event. Before Docker removes a server's container, the
+    /// container's log is saved as the server log, unless the server has one.
     /// The retention time of a server counts from its end, and starts over as long as
     /// Docker does not remove its container. Docker refuses that for a running container,
     /// which may still use the server's directory.
@@ -61,7 +61,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// its name waits.
     async fn sweep(&self) {
         let needs_removal = |entry: &Entry<K::Console>| {
-            // A spawn that drops the server removes its container itself.
+            // A spawn or a purge that drops the server removes its container itself.
             entry.dropping.is_none()
                 && (entry.retention.as_ref()).is_some_and(|r| !r.container_removed)
         };
@@ -78,17 +78,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 let Some(entry) = table.get_mut(&name).filter(|e| needs_removal(e)) else {
                     continue;
                 };
-                let (done, mark) = watch::channel(());
-                entry.dropping = Some(mark);
-                let dropping = Dropping {
-                    shared: self,
-                    name: &name,
-                    stop: entry.stop.clone(),
-                    _done: done,
-                };
-                (dropping, container_ref(&entry.record))
+                let container = entry.record.container_id.clone();
+                (Dropping::mark(self, &name, entry), container)
             };
-            let removed = self.containers.remove(&container).await;
+            let removed = self.remove_container(&name, container.as_deref()).await;
             if let Err(e) = &removed {
                 tracing::debug!(server = %name, error = %e, "the container of an ended server stays");
             }

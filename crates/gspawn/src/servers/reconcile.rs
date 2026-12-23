@@ -15,7 +15,7 @@ use super::{End, ended};
 use crate::containers::Labelled;
 use crate::packages::Definition;
 use crate::printable::printable;
-use crate::store::Record;
+use crate::store::{Record, StopReason};
 use gspawn_protocol::{
     EndReason, Server, ServerSpec, ServerState, ServerStatus, is_server_name, unmanaged_name,
 };
@@ -27,8 +27,8 @@ pub(super) enum Found {
     Starting(String),
     /// Watched again.
     Ready(String),
-    /// Its stop had begun. The container is killed.
-    Stopping(String),
+    /// Its stop had begun, for this reason. The container is killed.
+    Stopping(String, StopReason),
 }
 
 /// What happens to one server when the agent starts.
@@ -65,7 +65,17 @@ pub(super) enum Plan {
 /// stands in for the listing, ended servers are left as they are, and no container without a
 /// live record is listed as unmanaged.
 /// Each record has a name of its own, as `Store::load` checked.
-pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Plan> {
+/// Also returns the ID of each stray: an exited container in `listing` that no record claims,
+/// or that carries the name of a server which did not start it. A stray goes without a copy
+/// of its log.
+/// One whose server label names an entry of `unreadable`, the file stems of the records that
+/// `Store::load` could not read, is no stray. It holds the only log of that server.
+pub(super) fn plan(
+    records: Vec<Record>,
+    listing: Option<&[Labelled]>,
+    unreadable: &[String],
+) -> (Vec<Plan>, Vec<String>) {
+    let mut strays = Vec::new();
     let mut plans = Vec::new();
     let mut taken = BTreeSet::new();
     let mut claimed = BTreeSet::new();
@@ -75,11 +85,18 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         if ended(&record.server.status.state) {
             // Only an exited container is the ended server's. A running one may hold a match
             // and is listed as unmanaged, so the broker can stop it.
-            let remove = listing
+            let exited = listing
                 .and_then(|listing| container_of(&record, listing))
                 .filter(|c| !c.running)
                 .map(|c| c.container_id.clone());
-            claimed.extend(remove.clone());
+            claimed.extend(exited.clone());
+            // One the record does not name is a leftover of an earlier server under the name.
+            // It goes as a stray, so its log is never kept as this server's.
+            let (remove, leftover) = match exited {
+                Some(c) if record.container_id.as_ref() == Some(&c) => (Some(c), None),
+                leftover => (None, leftover),
+            };
+            strays.extend(leftover);
             plans.push(Plan::Ended {
                 record,
                 changed: false,
@@ -114,12 +131,16 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         // the start.
         if record.server.status.state == ServerState::Fetching
             && record.config.is_some()
-            && !record.stop_requested
+            && record.stop_asked.is_none()
             && container.is_none()
         {
             plans.push(Plan::Fetching { record });
             continue;
         }
+        // A server in `fetching` has started no container. One with its label is a leftover of
+        // an earlier server under the name. It ends this server as before, and goes as a
+        // stray, so its log is never kept as this server's.
+        let leftover = record.server.status.state == ServerState::Fetching;
         // A server that may hold a match is not ended on the word of a Docker that is down.
         let unknown = listing.is_none() && container.is_none();
         let found = if unknown
@@ -129,7 +150,9 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             ) {
             Ok(None)
         } else {
-            record.container_id = container.clone().or(record.container_id);
+            if !leftover {
+                record.container_id = container.clone().or(record.container_id);
+            }
             carry_on(&record, container.as_deref()).map(Some)
         };
         // A record has a port from `starting` on, and the package with it.
@@ -150,17 +173,31 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             (Err(end), _) => end,
         };
         end.write_into(&mut record.server.status);
+        let remove = if leftover {
+            strays.extend(container);
+            None
+        } else {
+            container
+        };
         plans.push(Plan::Ended {
             record,
             changed: true,
-            remove: container,
+            remove,
         });
     }
     for labelled in listing.unwrap_or_default() {
-        if !labelled.running || claimed.contains(&labelled.container_id) {
+        if claimed.contains(&labelled.container_id) {
             continue;
         }
         let label = labelled.server.as_deref();
+        if !labelled.running {
+            // Also an older exited container of a name whose record claims another one. It goes
+            // without a copy of its log.
+            if !label.is_some_and(|label| unreadable.iter().any(|stem| stem == label)) {
+                strays.push(labelled.container_id.clone());
+            }
+            continue;
+        }
         if let Some(label) = label.filter(|label| !is_server_name(label)) {
             tracing::warn!(label = %printable(label), container_id = %printable(&labelled.container_id),
                 "a container's server label is no server name");
@@ -187,7 +224,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
             kept: None,
         });
     }
-    plans
+    (plans, strays)
 }
 
 /// The definition the record of a live server holds. `None` when it holds none, or one that
@@ -207,15 +244,17 @@ fn definition_of(record: &Record) -> Option<Box<Definition>> {
 /// `Err` is how it ended while the agent was away.
 pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found, End> {
     let state = &record.server.status.state;
-    // A stop the broker asked for wins over the state it met.
-    let stopping = record.stop_requested || *state == ServerState::Stopping;
+    // A stop asked for wins over the state it met. One in `stopping` without a reason was
+    // requested.
+    let stopping = (record.stop_asked)
+        .or_else(|| (*state == ServerState::Stopping).then_some(StopReason::Requested));
     let container = container.map(str::to_owned);
-    match (state, container) {
-        (_, Some(container)) if stopping => Ok(Found::Stopping(container)),
-        (_, None) if stopping => Err(End::stopped()),
-        (ServerState::Starting, Some(container)) => Ok(Found::Starting(container)),
-        (ServerState::Ready, Some(container)) => Ok(Found::Ready(container)),
-        (ServerState::Ready, None) => Err(End::crashed(None)),
+    match (state, container, stopping) {
+        (_, Some(container), Some(reason)) => Ok(Found::Stopping(container, reason)),
+        (_, None, Some(reason)) => Err(End::stopped(reason)),
+        (ServerState::Starting, Some(container), None) => Ok(Found::Starting(container)),
+        (ServerState::Ready, Some(container), None) => Ok(Found::Ready(container)),
+        (ServerState::Ready, None, None) => Err(End::crashed(None)),
         // `starting` without a container, whose record holds no `config` text any more,
         // or `fetching` that `plan` does not start again.
         _ => Err(restarted()),
@@ -252,6 +291,7 @@ fn unmanaged(name: String, container_id: &str) -> Record {
                 name,
                 package: String::new(),
                 settings: Default::default(),
+                max_lifetime_secs: None,
             },
             status: ServerStatus {
                 state: ServerState::Unmanaged,
@@ -267,7 +307,8 @@ fn unmanaged(name: String, container_id: &str) -> Record {
         spec_digest: String::new(),
         password: String::new(),
         container_id: Some(container_id.into()),
-        stop_requested: false,
+        stop_asked: None,
+        deadline: None,
         package: None,
         config: None,
     }

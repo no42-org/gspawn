@@ -80,10 +80,15 @@ pub enum ReplyBody {
     Spawn { server: Server },
     /// The server has stopped, or had already ended.
     Stop,
+    /// The ended server is gone, with its container and its files.
+    Purge,
     /// What the server's console printed in answer to the command.
     Command { output: String },
     /// What the server reports about itself.
     Status(GameStatus),
+    /// The newest lines of the server's log, oldest first, each cleaned as `log_tail` is.
+    /// Empty when the server has no log.
+    Logs { lines: Vec<String> },
 }
 
 /// Why the agent could not answer a request.
@@ -153,6 +158,7 @@ mod tests {
                 name: "match-7".into(),
                 package: "openarena:1".into(),
                 settings: Default::default(),
+                max_lifetime_secs: None,
             },
             status: ServerStatus {
                 state,
@@ -216,6 +222,14 @@ mod tests {
     }
 
     #[test]
+    fn purge_reply_wire_format() {
+        assert_wire(
+            result(2, ReplyBody::Purge),
+            json!({"type": "reply", "id": 2, "result": {"kind": "purge"}}),
+        );
+    }
+
+    #[test]
     fn command_reply_wire_format() {
         let body = ReplyBody::Command {
             output: "map oa_dm2\n".into(),
@@ -243,6 +257,17 @@ mod tests {
             json!({"type": "reply", "id": 4, "result": {"kind": "status", "name": "Final",
                    "map": "oa_dm1", "max_players": 8,
                    "players": [{"name": "Anarki", "score": 3, "ping": 40}]}}),
+        );
+    }
+
+    #[test]
+    fn logs_reply_wire_format() {
+        let body = ReplyBody::Logs {
+            lines: vec!["a".into()],
+        };
+        assert_wire(
+            result(5, body),
+            json!({"type": "reply", "id": 5, "result": {"kind": "logs", "lines": ["a"]}}),
         );
     }
 
@@ -331,7 +356,7 @@ mod tests {
             msg,
             json!({
                 "type": "hello",
-                "protocol": "0.4",
+                "protocol": "0.5",
                 "agent_id": "agent-1",
                 "agent_version": "0.1.0",
                 "arch": "x86_64",

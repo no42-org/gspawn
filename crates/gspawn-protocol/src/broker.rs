@@ -56,14 +56,29 @@ pub enum Call {
     Spawn { spec: Spawn },
     /// Stop a server. Succeeds for a server that has already ended.
     Stop { name: String },
+    /// Delete an ended server now, with its container, its files and its place in the list.
+    /// Sends no event. A server that has not ended answers `not_ready`.
+    Purge { name: String },
     /// Run one console command on a ready server and return its output.
     Command { name: String, command: String },
     /// Read what a ready server reports about itself.
     Status { name: String },
+    /// The newest lines of a server's log, in any state.
+    /// While the server has a container they come from Docker, afterwards from the
+    /// server log the agent saved when it ended.
+    /// A server with neither, such as one in `fetching`, answers with an empty list.
+    Logs {
+        name: String,
+        /// How many lines to return, 1 to 1000. Left out, 50.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<u32>,
+    },
 }
 
 /// The `type` of each `Call`. Every `Call` wire test goes through `parse`, which keeps this complete.
-const CALLS: [&str; 5] = ["list", "spawn", "stop", "command", "status"];
+const CALLS: [&str; 7] = [
+    "list", "spawn", "stop", "purge", "command", "status", "logs",
+];
 
 /// What a `spawn` asks for: the server's spec and the text of its config file.
 /// Debug redacts `config`.
@@ -79,16 +94,32 @@ pub struct Spawn {
     pub settings: BTreeMap<String, String>,
     /// The text of the server config file. Never sent back.
     pub config: String,
+    /// The longest the server lives, in seconds from the spawn, 60 to 604800.
+    /// Then the agent stops it, and it ends `stopped` with the reason `lifetime`.
+    /// Left out, 43200 (12 hours).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_secs: Option<u32>,
 }
+
+/// The lifetime of a server whose spawn names none: 12 hours.
+pub const DEFAULT_MAX_LIFETIME_SECS: u32 = 43_200;
 
 impl Spawn {
     /// The spec without the config text, as the agent reports the server.
+    /// It always holds a lifetime: the default when the spawn names none.
     pub fn spec(&self) -> ServerSpec {
         ServerSpec {
             name: self.name.clone(),
             package: self.package.clone(),
             settings: self.settings.clone(),
+            max_lifetime_secs: Some(self.lifetime_secs()),
         }
+    }
+
+    /// The longest the server lives, in seconds from the spawn: `max_lifetime_secs`, or
+    /// `DEFAULT_MAX_LIFETIME_SECS` when the spawn names none.
+    pub fn lifetime_secs(&self) -> u32 {
+        self.max_lifetime_secs.unwrap_or(DEFAULT_MAX_LIFETIME_SECS)
     }
 }
 
@@ -99,6 +130,7 @@ impl fmt::Debug for Spawn {
             .field("package", &self.package)
             .field("settings", &self.settings)
             .field("config", &"<redacted>")
+            .field("max_lifetime_secs", &self.max_lifetime_secs)
             .finish()
     }
 }
@@ -206,13 +238,26 @@ impl Call {
                     spawn.settings.values().all(|v| visible_ascii(v, 64)),
                     "a setting value must be 1 to 64 bytes of visible ASCII",
                 ),
+                (
+                    (spawn.max_lifetime_secs).is_none_or(|secs| (60..=604_800).contains(&secs)),
+                    "max_lifetime_secs must be 60 to 604800",
+                ),
             ],
-            Call::Stop { name } | Call::Status { name } => &[(is_server_ref(name), NAME_LIMIT)],
+            Call::Stop { name } | Call::Purge { name } | Call::Status { name } => {
+                &[(is_server_ref(name), NAME_LIMIT)]
+            }
             Call::Command { name, command } => &[
                 (is_server_ref(name), NAME_LIMIT),
                 (
                     (1..=1024).contains(&command.len()) && !has_control(command),
                     "command must be 1 to 1024 bytes without control characters",
+                ),
+            ],
+            Call::Logs { name, lines } => &[
+                (is_server_ref(name), NAME_LIMIT),
+                (
+                    lines.is_none_or(|n| (1..=1000).contains(&n)),
+                    "lines must be 1 to 1000",
                 ),
             ],
         };
@@ -341,6 +386,7 @@ mod tests {
                 package: "openarena:1".into(),
                 settings: BTreeMap::new(),
                 config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
+                max_lifetime_secs: None,
             },
         };
         assert_wire(
@@ -385,6 +431,64 @@ mod tests {
     }
 
     #[test]
+    fn logs_request_wire_format() {
+        let call = Call::Logs {
+            name: "duel-1".into(),
+            lines: None,
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "logs", "id": 1, "name": "duel-1"}),
+        );
+        let call = Call::Logs {
+            name: "duel-1".into(),
+            lines: Some(200),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "logs", "id": 1, "name": "duel-1", "lines": 200}),
+        );
+    }
+
+    #[test]
+    fn purge_request_wire_format() {
+        let call = Call::Purge {
+            name: "duel-1".into(),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "purge", "id": 1, "name": "duel-1"}),
+        );
+    }
+
+    #[test]
+    fn logs_limits_lines_and_name() {
+        for lines in [0, 1001] {
+            let reply = answer(&json!({"type": "logs", "id": 9, "name": "duel-1", "lines": lines}));
+            assert_eq!(
+                reply.outcome,
+                Outcome::Error(ProtocolError {
+                    code: ErrorCode::BadRequest,
+                    message: "bad logs request: lines must be 1 to 1000".into(),
+                }),
+                "{lines}"
+            );
+        }
+        for lines in [1, 1000] {
+            let frame = json!({"type": "logs", "id": 9, "name": "duel-1", "lines": lines});
+            assert!(BrokerMessage::parse(&frame.to_string()).is_ok(), "{lines}");
+        }
+        let reply = answer(&json!({"type": "logs", "id": 9, "name": "s/1"}));
+        assert_eq!(
+            reply.outcome,
+            Outcome::Error(ProtocolError {
+                code: ErrorCode::BadRequest,
+                message: format!("bad logs request: {NAME_LIMIT}"),
+            })
+        );
+    }
+
+    #[test]
     fn a_spawn_carries_a_spec() {
         let frame = json!({"type": "spawn", "id": 7, "spec": {
             "name": "match-1", "package": "arena:1", "config": "map q3dm17\n",
@@ -402,6 +506,7 @@ mod tests {
                 name: "match-1".into(),
                 package: "arena:1".into(),
                 settings: BTreeMap::from([("dedicated".into(), "1".into())]),
+                max_lifetime_secs: Some(43200),
             }
         );
         assert!(!format!("{spec:?}").contains("q3dm17"));
@@ -429,9 +534,10 @@ mod tests {
     }
 
     #[test]
-    fn stop_command_and_status_take_a_name() {
+    fn stop_purge_command_and_status_take_a_name() {
         for (kind, extra) in [
             ("stop", json!({})),
+            ("purge", json!({})),
             ("status", json!({})),
             ("command", json!({"command": "status"})),
         ] {
@@ -471,6 +577,7 @@ mod tests {
             package: "openarena:1".into(),
             settings: BTreeMap::new(),
             config: "set rconpassword s3cret\n".into(),
+            max_lifetime_secs: None,
         };
         let shown = format!("{spawn:?}");
         assert!(
@@ -505,6 +612,36 @@ mod tests {
         assert_eq!(spawn.settings["fs_game"], "cpma");
         let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), frame);
+    }
+
+    #[test]
+    fn a_spawn_without_a_lifetime_gets_the_default_in_its_spec() {
+        let spawn = parsed_spawn(&spawn_with(json!({})));
+        assert_eq!(spawn.max_lifetime_secs, None);
+        assert_eq!(spawn.spec().max_lifetime_secs, Some(43200));
+        assert_eq!(spawn.lifetime_secs(), 43200);
+        assert_eq!(DEFAULT_MAX_LIFETIME_SECS, 43200);
+        let spawn = parsed_spawn(&spawn_with(json!({"max_lifetime_secs": 3600})));
+        assert_eq!(spawn.spec().max_lifetime_secs, Some(3600));
+    }
+
+    #[test]
+    fn spawn_limits_the_lifetime() {
+        for secs in [59, 604801] {
+            let reply = answer(&spawn_with(json!({"max_lifetime_secs": secs})));
+            assert_eq!(
+                reply.outcome,
+                Outcome::Error(ProtocolError {
+                    code: ErrorCode::BadRequest,
+                    message: "bad spawn request: max_lifetime_secs must be 60 to 604800".into(),
+                }),
+                "{secs}"
+            );
+        }
+        for secs in [60, 604800] {
+            let spawn = parsed_spawn(&spawn_with(json!({"max_lifetime_secs": secs})));
+            assert_eq!(spawn.max_lifetime_secs, Some(secs));
+        }
     }
 
     #[test]

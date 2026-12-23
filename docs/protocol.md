@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.4.
+It describes protocol version 0.5.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
-The broker sends the requests `list`, `spawn`, `stop`, `command` and `status`.
+The broker sends the requests `list`, `spawn`, `stop`, `purge`, `command`, `status` and `logs`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.4](#changes-in-04) lists what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
+[Changes in 0.5](#changes-in-05) lists what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -81,7 +81,7 @@ It states the agent's protocol version, ID, host facts, packages and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.4",
+  "protocol": "0.5",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -102,7 +102,7 @@ The broker accepts the hello with a `welcome`.
 It names the protocol version the broker speaks.
 
 ```json
-{"type": "welcome", "protocol": "0.4"}
+{"type": "welcome", "protocol": "0.5"}
 ```
 
 A 0.1 broker sends `{"type": "welcome"}` without `protocol`.
@@ -173,7 +173,8 @@ The agent sends it everywhere in the same shape: in `hello.servers`, in each ent
   "spec": {
     "name": "match-4711",
     "package": "gspawn-openarena:1",
-    "settings": {"dedicated": "2"}
+    "settings": {"dedicated": "2"},
+    "max_lifetime_secs": 43200
   },
   "status": {
     "state": "crashed",
@@ -193,6 +194,7 @@ It has these members:
 | `name` | The server's name. The broker picks it, and it is unique on one agent. See [Names](#names). |
 | `package` | The package, as `repository:tag`, in the form `hello.packages` lists. |
 | `settings` | The startup settings the broker chose, by name. Left out when there are none. A setting the broker left out is not listed, even though the agent used the default. |
+| `max_lifetime_secs` | The longest the server lives, in seconds from the spawn. The agent fills in the default, 43200, so every server it manages has it. See [spawn](#spawn). |
 
 The `config` text of a `spawn` is not part of the spec.
 The agent never sends it back, in a reply, an event or a `list`.
@@ -214,7 +216,7 @@ A member that does not apply is left out, never sent as `null`.
 | `log_tail` | At most the last 50 lines of the server's log, oldest first. |
 | `container_id` | The Docker container's ID. |
 
-An `unmanaged` server without a record has no package and no settings.
+An `unmanaged` server without a record has no package, no settings and no `max_lifetime_secs`.
 Its `spec` holds its name and an empty `package`.
 
 ### Names
@@ -279,6 +281,7 @@ After that it kills the container and the server fails with `start_timeout`.
 | Reason | State | Meaning |
 | --- | --- | --- |
 | `requested` | `stopped` | The broker sent `stop`. |
+| `lifetime` | `stopped` | The server reached its `max_lifetime_secs`, and the agent stopped it. |
 | `image_pull_failed` | `failed` | No trusted prefix has the image, on the box or by pull. The message holds Docker's error, or says `no trusted registry is set` or that no trusted registry has the package. |
 | `start_failed` | `failed` | The container could not be started. |
 | `start_timeout` | `failed` | The server did not answer within 60 seconds. |
@@ -292,9 +295,10 @@ An ended server stays in the list for the retention time, and keeps its name.
 A `spawn` of that name returns the ended server for the same spec, and is `name_conflict` for another.
 A `failed` server is the exception: a `spawn` drops it and starts a new server.
 The retention time is 4 hours by default, and `--keep-ended-hours` on `gspawn run` sets it.
-Then the agent drops the server: it removes the record and the server directory, and the server leaves the list.
+Then the agent drops the server: it removes the record, the server directory and the server log, and the server leaves the list.
 The agent sends no event for that.
 A broker that is away for longer than the retention time does not learn how the server ended.
+A [purge](#purge) drops an ended server before its retention time is over.
 
 The retention time counts while the agent runs.
 It starts when the server ends, and it starts over for every ended server when the agent restarts.
@@ -316,9 +320,9 @@ It also happens when the agent cannot read a server's saved definition after an 
 It may hold a running match, so the agent leaves it running.
 
 - It counts toward `max_servers`.
-- It takes `stop` and nothing else.
+- It takes `stop` and `logs` and nothing else.
 - Its name is taken. A `spawn` of that name is refused with `name_conflict`, whatever the spec.
-- `command` and `status` answer `not_ready`.
+- `command`, `status` and `purge` answer `not_ready`.
 - When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`.
 - Then the agent drops the server from its list.
 - When its container exits by itself, the agent sends one `server_state` event with `crashed`.
@@ -392,7 +396,7 @@ The broker picks the server's name.
 }
 ```
 
-`spec` has the members `name`, `package`, `settings` and `config`.
+`spec` has the members `name`, `package`, `settings`, `config` and `max_lifetime_secs`.
 `name` follows the rule in [Names](#names).
 `package` names a package as `repository:tag`.
 A package is a Docker image below a trusted registry prefix of the agent.
@@ -402,6 +406,9 @@ The image carries the definition of the game as a label.
 Host name, game type, map rotation and join password belong there.
 The agent's port and console password override anything `config` sets, at start.
 The agent never logs `config`.
+It deletes the config file when the server ends, with two exceptions.
+The file stays when a directory on the way is a link, as [Packages](packages.md) says for `config_path`.
+It also stays for a server listed as `unmanaged` whose definition the agent cannot read, until the server is dropped.
 
 The agent does not filter `config`.
 A config must not set `net_port` or `rconpassword` after the start, and must not run `net_restart`.
@@ -426,11 +433,21 @@ A setting the package does not declare, or a value it does not admit, ends the s
 The message names the setting.
 The `spec` that the agent returns lists the settings the broker sent, and not the defaults it added.
 
+`max_lifetime_secs` is optional.
+It is the longest the server lives, in seconds, counted from the moment the agent accepts the `spawn`.
+Left out, it is 43200, which is 12 hours.
+At that age the agent stops the server the way `stop` does, in every state before the end, `fetching` included.
+The server then ends `stopped` with reason `lifetime`.
+A `stop` and the lifetime can meet.
+The first one sets the reason.
+The `spec` that the agent returns holds the lifetime, with the default filled in.
+
 What the agent does depends on the server that holds the name now.
-Two specs are the same when `package`, `config` and `settings` are the same.
+Two specs are the same when `package`, `config`, `settings` and `max_lifetime_secs` are the same.
 The name is the key and is not part of the comparison.
 Two sets of settings are the same when they hold the same names with the same values.
 A setting sent with its default value differs from a setting left out.
+A `max_lifetime_secs` left out is the same as 43200.
 
 | The name is held by | The agent |
 | --- | --- |
@@ -461,7 +478,7 @@ Its progress arrives as `server_state` events.
   "result": {
     "kind": "spawn",
     "server": {
-      "spec": {"name": "match-7", "package": "gspawn-openarena:1"},
+      "spec": {"name": "match-7", "package": "gspawn-openarena:1", "max_lifetime_secs": 43200},
       "status": {"state": "fetching", "address": "192.0.2.10"}
     }
   }
@@ -496,6 +513,8 @@ For a `ready` server, the 10 seconds of quit time come first, so the wait is 40 
 If the server has not ended by then, for example because Docker is down, the agent answers `timeout` with the message `the server has not ended yet, the stop continues`.
 The stop does go on.
 The agent sends the kill again every 5 seconds, and the end arrives as a `server_state` event.
+The agent also copies the server log before it reports the end.
+So a `stop` of a server with a very large log can answer `timeout` too, while the stop goes on.
 A broker that waits for a `stop` reply must wait longer than these 40 seconds.
 
 ```json
@@ -516,6 +535,34 @@ Take the final state from the event or from `list`.
 
 `stop` on an `unmanaged` server kills its container.
 See [Unmanaged servers](#unmanaged-servers).
+
+### purge
+
+`purge` deletes the ended server with the given `name` now, without waiting for the retention time.
+
+```json
+{"type": "purge", "id": 6, "name": "match-7"}
+```
+
+```json
+{"type": "reply", "id": 6, "result": {"kind": "purge"}}
+```
+
+It works for a server in `stopped`, `crashed` or `failed`.
+Any other state answers `not_ready`, and the message names the state.
+The agent removes the server's container when Docker still has one.
+Then it deletes the server's directory, its server log, its record and its place in the list.
+The reply comes when the server is gone.
+No event follows.
+A server that has just ended may still be finishing its end, so `purge` waits for that first, at most 30 seconds.
+
+While the agent's retention sweep removes the server's container, or a `spawn` drops a `failed` server of that name, `purge` waits for that to end.
+Then it decides again.
+The server may still be there, or a new server may hold the name, which then answers `not_ready`.
+When Docker refuses to remove the container, or the agent cannot delete the files, the answer is `internal` and the server stays listed as it was.
+A later `purge` can try again.
+A `purge` of a name the agent does not hold answers `unknown_server`.
+Read it as success, as for `stop`.
 
 ### command
 
@@ -574,6 +621,39 @@ Every later `command` then fails with `console_locked`.
 `name`, `map` and `max_players`, and each player's `score` and `ping`, are left out when the server does not report them.
 `ping` is in milliseconds.
 
+### logs
+
+`logs` reads the newest lines of the log of the server with the given `name`.
+`lines` says how many, 1 to 1000.
+It is optional and defaults to 50.
+
+```json
+{"type": "logs", "id": 5, "name": "match-7", "lines": 200}
+```
+
+```json
+{"type": "reply", "id": 5, "result": {"kind": "logs", "lines": ["Opening IP socket: 0.0.0.0:27960", "Hunk_Clear: reset the hunk ok"]}}
+```
+
+`logs` works in every state, `unmanaged` included.
+The lines are oldest first.
+Each is made printable and cut to 200 characters, as in `log_tail`.
+
+- Until the server has ended, the lines come from Docker's log of its container.
+  A server without a container yet has no lines.
+  While Docker fails for another reason than not knowing the container, the answer is `internal`.
+- Once it has ended, they come from the server log.
+  The agent saves that copy of the container's whole log when the server ends, before it reports the end.
+  The copy has no size limit and stays in the state directory until the server is dropped, so that directory needs room for the logs of every ended server it keeps.
+  They also come from there when Docker no longer knows the container of a server that has not ended yet.
+- The lines never come from another server, such as an earlier container under the same name.
+- The agent reads at most the last MiB of the server log.
+- A reply holds at most 256 KiB of line text, from Docker's log as from the server log.
+  The agent leaves out the oldest lines to fit.
+
+The list is empty when the server has neither log.
+That covers a server in `fetching`, a server that ended before it had a container, and a server whose log the agent could not save.
+
 ### Limits
 
 The agent refuses a request with `bad_request` when a member breaks its limit.
@@ -584,10 +664,12 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `package` | A package name: `repository:tag`, each part 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. |
 | `config` | At most 65536 bytes, no NUL. May be empty. |
 | `settings` | At most 32 members. May be left out. |
+| `max_lifetime_secs` | 60 to 604800. May be left out, which means 43200. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
-| `name` of a `stop`, `command` or `status` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
+| `name` of a `stop`, `purge`, `command`, `status` or `logs` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
+| `lines` | 1 to 1000. May be left out, which means 50. |
 
 ### Error codes
 
@@ -600,7 +682,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
 | `name_conflict` | The name of a `spawn` is held by a server with another spec, or by an `unmanaged` server. |
 | `unknown_server` | The agent has no server with this name. |
-| `not_ready` | The server is not `ready`. The message names its state. |
+| `not_ready` | The server is not `ready`, or for a `purge` it has not ended. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
 | `console_locked` | The game server refused the agent's console password. |
 
@@ -657,6 +739,9 @@ An event has no `id` and gets no answer.
 }
 ```
 
+The `server_state` event of an end comes after the agent saved the server log.
+A broker that sees `stopped`, `crashed` or `failed` can read the server log with `logs` at once.
+
 Events are not sent again after a reconnect.
 Changes that happen while the link is down produce no event for that connection.
 The `hello` on the new connection carries every server's current state and detail, so the broker loses nothing.
@@ -682,6 +767,7 @@ A server that was already `starting` has none, and the agent cannot start it aga
 | `fetching`, no stop requested, the record holds the `config` | no container of the server's name | `fetching` again. The agent carries on with the spawn, with the spec and the config it saved. |
 | `fetching`, no stop requested, the record holds the `config` | an exited container of the server's name | `failed` with `agent_restarted`. The start would meet the container, which the agent removes. The broker spawns again under the same name. |
 | `fetching` | a running container of the server's name | `unmanaged`. The agent keeps the record. |
+| `fetching`, a stop was asked for | an exited container of the server's name | `failed` with `start_failed` and the message `the agent cannot read the server's definition`. The agent removes the container. |
 | `fetching`, no stop requested, the record holds no `config` | anything | `failed` with `agent_restarted`. The broker spawns again under the same name. |
 | `starting`, no stop requested | no container, and the record names none | `failed` with `agent_restarted`. The broker spawns again under the same name. |
 | `starting`, no stop requested | no container, but the record names one | still `starting` until Docker answers a wait on that ID. Then `failed` with `exited_before_ready` when it is gone. |
@@ -689,15 +775,33 @@ A server that was already `starting` has none, and the agent cannot start it aga
 | `ready` | a container | `ready` again, or `crashed` with `exit_code` and `log_tail` when the container exited meanwhile. |
 | `ready` | no container, and the record names none | `crashed` with no `exit_code` and no `log_tail`. |
 | `ready` | no container, but the record names one | still `ready` until Docker answers a wait on that ID. Then `crashed` with no `exit_code` and no `log_tail` when it is gone. |
-| `stopping`, or a stop was requested | a container | The stop finishes. The server ends as `stopped`. |
-| `stopping`, or a stop was requested | no container | `stopped` with reason `requested`. This covers `fetching`, which the agent does not start, and a `starting` server with no container. |
+| `stopping`, or a stop was asked for, and the record holds a definition | a container | The stop finishes. The server ends as `stopped`, with the reason of the stop. |
+| `stopping`, or a stop was asked for | no container | `stopped` with the reason of the stop, `requested` or `lifetime`. This covers `fetching`, which the agent does not start, and a `starting` server with no container. |
 | ended | an exited container | The same state. The agent removes the container. |
 | ended | a running container | The same state. The container is listed as `unmanaged`, and the ended server is kept until the container is removed. |
 | none | a running container | `unmanaged`. |
+| none | an exited container | removed. |
+
+A record the agent cannot read counts as none, with one exception.
+An exited container whose server label names that record stays, because it holds that server's only log.
+
+A record in `fetching` holds no definition yet.
+With a running container it is `unmanaged`, as its own row says, also when a stop was asked for.
 
 A `fetching` server that carries on needs no running container.
 When Docker cannot list containers, the agent carries on without knowing whether a container of the name is left over.
 A leftover container then fails the start.
+
+The record holds the server's deadline as wall clock time.
+It is the time of the spawn plus its `max_lifetime_secs`.
+The agent reads it against the clock once, when it carries on with the server.
+A deadline that passed while the agent was down takes effect at the start.
+The agent stops the server at once, and it ends `stopped` with reason `lifetime`.
+A clock that jumps while the agent runs moves no deadline until the next restart.
+A stop that the lifetime began and a restart cut short still ends with `lifetime`.
+A server whose record holds no deadline has no lifetime limit.
+An `unmanaged` server has no deadline, with or without a record.
+One with a record still shows the `max_lifetime_secs` of its spawn.
 
 A running server is handled by the definition text in its record.
 The agent does not read the image again and makes no call to Docker for it.
@@ -755,6 +859,9 @@ A broker must in turn protect the agents.
   A `spawn` of that name with the same spec returns the ended server and starts nothing.
   With another spec it is `name_conflict`.
   Pick a fresh name for each new match.
+  Or `purge` the ended server first, which frees its name at once.
+- Read `unknown_server` from a `purge` as success.
+  The server is gone.
 - Treat `log_tail`, `output` and `message` as untrusted text.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
@@ -799,6 +906,22 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.5
+
+- New request `logs` with the members `name` and `lines`, and its reply `logs` with the member `lines`.
+- The agent saves a container's whole log as the server log when a server ends.
+  The end's `server_state` event comes after that.
+- An `unmanaged` server takes `logs` too.
+- New request `purge` with the member `name`, and its reply `purge`.
+  It deletes an ended server now.
+- `spawn` and the server spec gain the optional member `max_lifetime_secs`, 60 to 604800 and 43200 by default.
+  It counts for the spec.
+  A server that reaches it ends `stopped` with the new reason `lifetime`.
+- The agent deletes the file at the package's `config_path` when a server ends.
+- At start the agent removes each exited container with its label that no record claims.
+- The record format changed, and there is no migration.
+  An agent of this version starts with an empty state directory.
 
 ## Changes in 0.4
 

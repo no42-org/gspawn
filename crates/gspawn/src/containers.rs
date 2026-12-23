@@ -18,8 +18,15 @@ use bollard::query_parameters::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+/// How many bytes of a container's log `save_log` collects before it writes them.
+const SAVE_LOG_BATCH: usize = 64 << 10;
 
 /// The label that names the agent a container belongs to.
 pub const LABEL_AGENT: &str = "org.no42.gspawn.agent";
@@ -115,6 +122,14 @@ pub trait Containers: Send + Sync + 'static {
         container_id: &str,
         lines: usize,
     ) -> impl Future<Output = Result<Vec<String>, ContainerError>> + Send;
+    /// Writes everything the container wrote to stdout and stderr, as raw bytes in the order
+    /// Docker returns them and without timestamps, to a new file at `to` with mode 0600.
+    /// Replaces a file that is there. On an error no partial file is left at `to`.
+    fn save_log(
+        &self,
+        container_id: &str,
+        to: &Path,
+    ) -> impl Future<Output = Result<(), ContainerError>> + Send;
     /// Removes an exited container. A container that is gone is not an error.
     fn remove(&self, container_id: &str)
     -> impl Future<Output = Result<(), ContainerError>> + Send;
@@ -275,6 +290,40 @@ impl Containers for Docker {
         Ok(all[start..].iter().map(|line| printable(line)).collect())
     }
 
+    async fn save_log(&self, container_id: &str, to: &Path) -> Result<(), ContainerError> {
+        let docker = self.client()?;
+        let options = LogsOptionsBuilder::new().stdout(true).stderr(true).build();
+        // The file work runs on the blocking threads, because a large log takes a while to
+        // write and sync. The temporary file is beside the target, so the rename stays on one
+        // filesystem. It is deleted when it is dropped on an error, even when the caller drops
+        // this future. An agent killed meanwhile leaves it in the directory.
+        let dir = to.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let at = dir.clone();
+        let mut file = off_runtime(move || NamedTempFile::new_in(at)).await?;
+        // The chunks are written in batches as they arrive, so the log is never held in
+        // memory whole.
+        let mut batch = Vec::new();
+        let mut chunks = docker.logs(container_id, Some(options));
+        while let Some(chunk) = chunks.next().await {
+            batch.extend_from_slice(&chunk.map_err(container_error)?.into_bytes());
+            if batch.len() >= SAVE_LOG_BATCH {
+                let bytes = std::mem::take(&mut batch);
+                file = off_runtime(move || file.write_all(&bytes).map(|()| file)).await?;
+            }
+        }
+        let to = to.to_path_buf();
+        off_runtime(move || {
+            file.write_all(&batch)?;
+            let written = file.as_file();
+            written.set_permissions(fs::Permissions::from_mode(0o600))?;
+            written.sync_all()?;
+            file.persist(&to).map_err(|e| e.error)?;
+            // The rename is durable only once the directory is synced.
+            fs::File::open(&dir)?.sync_all()
+        })
+        .await
+    }
+
     async fn remove(&self, container_id: &str) -> Result<(), ContainerError> {
         let docker = self.client()?;
         match docker.remove_container(container_id, None).await {
@@ -359,6 +408,21 @@ fn container_error(error: DockerError) -> ContainerError {
         Some(404) => ContainerError::NotFound,
         _ => failed(error),
     }
+}
+
+/// Runs the file work `work` on tokio's blocking threads. An error, or a panic in `work`, is
+/// a failure to write the log file.
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, ContainerError> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done.map_err(unwritten),
+        Err(_) => Err(unwritten(io::Error::other("the write panicked"))),
+    }
+}
+
+fn unwritten(error: io::Error) -> ContainerError {
+    ContainerError::Failed(format!("cannot write the log file: {}", error.kind()))
 }
 
 fn failed(error: DockerError) -> ContainerError {

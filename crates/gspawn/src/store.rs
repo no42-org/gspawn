@@ -5,13 +5,14 @@
 
 //! What the agent keeps about its servers in the state directory.
 
-use gspawn_protocol::{Server, is_server_ref};
+use crate::printable::printable;
+use gspawn_protocol::{EndReason, Server, is_server_ref};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
 /// What the agent remembers about one server across a restart.
@@ -19,12 +20,18 @@ use tempfile::NamedTempFile;
 pub struct Record {
     /// The server as the broker sees it. Its name names the record's files.
     pub server: Server,
-    /// SHA-256 of the spawn's package, config and settings, hex. Tells a retry from a conflict.
+    /// SHA-256 of the spawn's package, config, lifetime and settings, hex. Tells a retry from a
+    /// conflict.
     pub spec_digest: String,
     pub password: String,
     pub container_id: Option<String>,
-    /// True from the moment a stop was asked for. Tells a stop from a crash after a restart.
-    pub stop_requested: bool,
+    /// Why a stop was asked for, from the moment it was.
+    /// Tells a stop from a crash after a restart, and gives the end its reason.
+    pub stop_asked: Option<StopReason>,
+    /// When the server reaches its lifetime, in Unix seconds, as the wall clock read at the
+    /// spawn. `None` for a server without a limit.
+    #[serde(default)]
+    pub deadline: Option<u64>,
     /// The package the server runs. `None` until the server leaves `fetching`.
     #[serde(default)]
     pub package: Option<Packaged>,
@@ -33,6 +40,26 @@ pub struct Record {
     /// and when the server ends in `fetching`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
+}
+
+/// Why the agent stops a server. A record holds `"requested"` or `"lifetime"`.
+/// Any other value makes the record unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The broker sent `stop`.
+    Requested,
+    /// The server reached its `max_lifetime_secs`.
+    Lifetime,
+}
+
+impl From<StopReason> for EndReason {
+    fn from(reason: StopReason) -> EndReason {
+        match reason {
+            StopReason::Requested => EndReason::Requested,
+            StopReason::Lifetime => EndReason::Lifetime,
+        }
+    }
 }
 
 /// The package a server started from, as its record keeps it.
@@ -54,12 +81,16 @@ impl fmt::Debug for Record {
             .field("spec_digest", &self.spec_digest)
             .field("password", &"<redacted>")
             .field("container_id", &self.container_id)
-            .field("stop_requested", &self.stop_requested)
+            .field("stop_asked", &self.stop_asked)
+            .field("deadline", &self.deadline)
             .field("package", &self.package)
             .field("config", &self.config.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
+
+/// The most of a server log that `log_tail` reads, from its end, in bytes.
+const LOG_TAIL_WINDOW: u64 = 1 << 20;
 
 /// The agent's files under the state directory.
 pub struct Store {
@@ -156,12 +187,92 @@ impl Store {
         missing_is_ok(fs::remove_file(self.secrets.join(format!("{name}.cfg"))))
     }
 
-    /// Deletes everything the store holds for a server: its directory, its secret and its
-    /// record. Missing pieces are not an error.
+    /// Deletes the config file the agent wrote into a server's directory, at `relative` below
+    /// it, and never touches a file outside that directory. A link in place of the file is
+    /// removed itself. A link in place of a directory on the way is an error, and the file
+    /// stays. A missing file or directory is not an error. `relative` is read as the package
+    /// parser reads `config_path`: a `.` component is skipped, and an absolute path or one
+    /// with `..` is `InvalidInput`.
+    pub fn remove_config(&self, name: &str, relative: &Path) -> io::Result<()> {
+        let leaves = |part: &Component<'_>| {
+            matches!(
+                part,
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir
+            )
+        };
+        if relative.components().any(|part| leaves(&part)) {
+            let message = "the config path is absolute or leaves the server directory";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+        let relative: PathBuf = (relative.components())
+            .filter(|part| *part != Component::CurDir)
+            .collect();
+        // The game wrote this directory, and the agent may delete as root. Mostly the walk is
+        // not raced, because the server's container has exited when its config file goes.
+        // The exception is an ended record found at start beside a running container of its
+        // name. That game can swap a directory for a link between the check and the unlink,
+        // and then a file of the config's name in a directory outside is unlinked.
+        let mut at = self.servers.join(name);
+        for part in relative.parent().into_iter().flat_map(Path::components) {
+            at.push(part);
+            match fs::symlink_metadata(&at) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(meta) if meta.is_symlink() => {
+                    let message = "a directory on the way to the config file is a link";
+                    return Err(io::Error::other(message));
+                }
+                Ok(_) => {}
+            }
+        }
+        // Removing a link removes the link, not what it points to.
+        missing_is_ok(fs::remove_file(self.servers.join(name).join(&relative)))
+    }
+
+    /// Where the server log of a server is kept: `<name>.log` beside its record.
+    /// The game cannot write there.
+    pub fn log_path(&self, name: &str) -> PathBuf {
+        self.meta.join(format!("{name}.log"))
+    }
+
+    /// Deletes the server log of a server. A missing file is not an error.
+    pub fn remove_log(&self, name: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_file(self.log_path(name)))
+    }
+
+    /// The last `lines` lines of a server log, oldest first, each made printable.
+    /// Reads at most the last 1 MiB of the file. A missing file has no lines.
+    pub fn log_tail(&self, name: &str, lines: usize) -> io::Result<Vec<String>> {
+        let mut file = match File::open(self.log_path(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            opened => opened?,
+        };
+        let start = file.metadata()?.len().saturating_sub(LOG_TAIL_WINDOW);
+        // From one byte earlier, which tells whether the window starts a line.
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let mut window = &bytes[..];
+        if start > 0 {
+            let first = window
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(window.len(), |i| i + 1);
+            window = &window[first..];
+        }
+        let text = String::from_utf8_lossy(window);
+        let all: Vec<&str> = text.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        Ok(all[start..].iter().map(|line| printable(line)).collect())
+    }
+
+    /// Deletes everything the store holds for a server: its directory, its secret, its
+    /// server log and its record. Missing pieces are not an error.
     /// On an error the record is still there, so a later call can finish the work.
     pub fn remove(&self, name: &str) -> io::Result<()> {
         missing_is_ok(fs::remove_dir_all(self.servers.join(name)))?;
         self.remove_secret(name)?;
+        self.remove_log(name)?;
         // Last, because the record is what tells the agent that the server has files.
         missing_is_ok(fs::remove_file(self.meta.join(format!("{name}.json"))))
     }
@@ -212,6 +323,7 @@ mod tests {
                     name: name.into(),
                     package: "openarena:1".into(),
                     settings: Default::default(),
+                    max_lifetime_secs: Some(43200),
                 },
                 status: ServerStatus {
                     state: ServerState::Starting,
@@ -227,7 +339,8 @@ mod tests {
             spec_digest: "ab".repeat(32),
             password: "Pa55wordPa55wordPa55word".into(),
             container_id: Some("c0ffee".into()),
-            stop_requested: false,
+            stop_asked: None,
+            deadline: None,
             package: Some(Packaged {
                 image: "registry.test/games/openarena:1".into(),
                 image_id: "sha256:0a".into(),
@@ -256,6 +369,75 @@ mod tests {
         assert!(!server_dir.exists());
         assert!(!secret.exists());
         assert_eq!(store.load(), (vec![record("s-two")], vec![]));
+    }
+
+    #[test]
+    fn the_log_file_is_beside_the_record_and_is_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let log = store.log_path("s-one");
+        assert_eq!(
+            log,
+            std::path::absolute(dir.path())
+                .unwrap()
+                .join("meta/s-one.log")
+        );
+        store.save(&record("s-one")).unwrap();
+        std::fs::write(&log, "one\n").unwrap();
+        assert_eq!(store.load(), (vec![record("s-one")], vec![]));
+        store.remove("s-one").unwrap();
+        assert!(!log.exists());
+        assert_eq!(store.load(), (vec![], vec![]));
+    }
+
+    /// The store in `dir` with a log of `bytes` for the server `s-one`.
+    fn store_with_log(dir: &Path, bytes: &[u8]) -> Store {
+        let store = Store::open(dir).unwrap();
+        std::fs::write(store.log_path("s-one"), bytes).unwrap();
+        store
+    }
+
+    #[test]
+    fn log_tail_of_a_missing_log_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.log_tail("s-one", 50).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn log_tail_returns_the_newest_lines_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_log(dir.path(), b"a\nb\nc\n");
+        assert_eq!(store.log_tail("s-one", 2).unwrap(), ["b", "c"]);
+        let store = store_with_log(dir.path(), b"a\nb\nc");
+        assert_eq!(store.log_tail("s-one", 1).unwrap(), ["c"]);
+    }
+
+    #[test]
+    fn log_tail_makes_each_line_printable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_log(dir.path(), b"a\x1b[2Jb\n");
+        assert_eq!(store.log_tail("s-one", 1).unwrap(), ["a\\u{1b}[2Jb"]);
+    }
+
+    #[test]
+    fn log_tail_reads_only_the_last_mebibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        // Empty lines, so the cap on line text does not apply.
+        let mut log = b"old\n".repeat(2 << 20 >> 2);
+        log.extend(b"\n".repeat(1 << 20));
+        let store = store_with_log(dir.path(), &log);
+        let tail = store.log_tail("s-one", usize::MAX).unwrap();
+        assert_eq!(tail.len(), 1 << 20);
+        assert!(tail.iter().all(String::is_empty));
+
+        // A line cut by the start of the window is dropped.
+        let mut log = b"o".repeat((2 << 20) + 10);
+        log.extend(b"\n".repeat((1 << 20) - 10));
+        let store = store_with_log(dir.path(), &log);
+        let tail = store.log_tail("s-one", usize::MAX).unwrap();
+        assert_eq!(tail.len(), (1 << 20) - 11);
+        assert!(tail.iter().all(String::is_empty));
     }
 
     #[test]
@@ -312,7 +494,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let mut r = record("s-one");
         store.save(&r).unwrap();
-        r.stop_requested = true;
+        r.stop_asked = Some(StopReason::Requested);
         store.save(&r).unwrap();
         let files: Vec<_> = std::fs::read_dir(dir.path().join("meta"))
             .unwrap()
@@ -320,6 +502,54 @@ mod tests {
             .collect();
         assert_eq!(files, ["s-one.json"]);
         assert_eq!(store.load(), (vec![r], vec![]));
+    }
+
+    /// `record("s-one")` as JSON, with `stop_asked` and `deadline` changed by `edit`.
+    fn record_json(edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Vec<u8> {
+        let mut json = serde_json::to_value(record("s-one")).unwrap();
+        edit(json.as_object_mut().unwrap());
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    #[test]
+    fn a_record_without_a_stop_or_a_deadline_loads_with_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let json = record_json(|r| {
+            r.remove("stop_asked");
+            r.remove("deadline");
+        });
+        std::fs::write(dir.path().join("meta/s-one.json"), json).unwrap();
+        let (records, unreadable) = store.load();
+        assert_eq!(unreadable, Vec::<String>::new());
+        assert_eq!(records[0].stop_asked, None);
+        assert_eq!(records[0].deadline, None);
+    }
+
+    #[test]
+    fn a_stop_is_read_as_requested_or_lifetime_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let meta = dir.path().join("meta/s-one.json");
+        for (value, read) in [
+            ("requested", Some(StopReason::Requested)),
+            ("lifetime", Some(StopReason::Lifetime)),
+        ] {
+            std::fs::write(
+                &meta,
+                record_json(|r| _ = r.insert("stop_asked".into(), value.into())),
+            )
+            .unwrap();
+            assert_eq!(store.load().0[0].stop_asked, read, "{value}");
+        }
+        for value in ["start_timeout", "unknown", "later"] {
+            std::fs::write(
+                &meta,
+                record_json(|r| _ = r.insert("stop_asked".into(), value.into())),
+            )
+            .unwrap();
+            assert_eq!(store.load(), (vec![], vec!["s-one".into()]), "{value}");
+        }
     }
 
     #[test]
@@ -421,6 +651,85 @@ mod tests {
             .unwrap();
         assert!(!secret.starts_with(&server_dir), "{}", secret.display());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "rcon_password x");
+    }
+
+    /// A store in `dir` whose server `s-one` has the config file `baseoa/server.cfg`.
+    fn store_with_config(dir: &Path) -> (Store, PathBuf) {
+        let store = Store::open(dir).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::fs::create_dir(server_dir.join("baseoa")).unwrap();
+        std::fs::write(server_dir.join("baseoa/server.cfg"), "set g_password x").unwrap();
+        (store, server_dir)
+    }
+
+    const CONFIG_PATH: &str = "baseoa/server.cfg";
+
+    #[test]
+    fn remove_config_deletes_the_file_and_leaves_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        std::fs::write(server_dir.join("baseoa/qconsole.log"), "log").unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        assert!(!server_dir.join(CONFIG_PATH).exists());
+        assert!(server_dir.join("baseoa/qconsole.log").exists());
+        // The package parser takes a leading `./`, so this does too.
+        std::fs::write(server_dir.join(CONFIG_PATH), "set g_password x").unwrap();
+        let dotted = format!("./{CONFIG_PATH}");
+        store.remove_config("s-one", dotted.as_ref()).unwrap();
+        assert!(!server_dir.join(CONFIG_PATH).exists());
+    }
+
+    #[test]
+    fn remove_config_of_a_missing_file_or_directory_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        std::fs::remove_file(server_dir.join(CONFIG_PATH)).unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        std::fs::remove_dir(server_dir.join("baseoa")).unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        store.remove_config("s-none", CONFIG_PATH.as_ref()).unwrap();
+    }
+
+    #[test]
+    fn remove_config_does_not_follow_a_linked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("server.cfg"), "keep").unwrap();
+        std::fs::remove_dir_all(server_dir.join("baseoa")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), server_dir.join("baseoa")).unwrap();
+        assert!(store.remove_config("s-one", CONFIG_PATH.as_ref()).is_err());
+        assert!(outside.path().join("server.cfg").exists());
+    }
+
+    #[test]
+    fn remove_config_removes_a_link_and_not_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("passwd");
+        std::fs::write(&target, "keep").unwrap();
+        let config = server_dir.join(CONFIG_PATH);
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
+        assert!(config.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn remove_config_refuses_a_path_that_leaves_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, server_dir) = store_with_config(dir.path());
+        for relative in [
+            "../s-two/server.cfg",
+            "baseoa/../server.cfg",
+            "/etc/server.cfg",
+        ] {
+            let refused = store.remove_config("s-one", relative.as_ref()).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{relative}");
+        }
+        assert!(server_dir.join(CONFIG_PATH).exists());
     }
 
     #[test]

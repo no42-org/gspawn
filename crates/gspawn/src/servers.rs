@@ -15,7 +15,7 @@ use crate::containers::{
 };
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
-use crate::store::{Record, Store};
+use crate::store::{Record, StopReason, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
     EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState, ServerStatus,
@@ -31,7 +31,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
 
@@ -52,8 +52,12 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a stop waits for the server to end before it answers `timeout`, counted from the
 /// request. A ready server has its `STOP_GRACE` on top.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most log lines kept from a container that ended.
+/// The most log lines kept from a container that ended, and the lines a `logs` request
+/// gets when it names no number.
 pub const LOG_TAIL_LINES: usize = 50;
+
+/// The most line text a `logs` request gets, in bytes.
+const LOGS_BYTES: usize = 256 << 10;
 
 /// How often a starting server is asked whether it is ready.
 const PROBE_EVERY: Duration = Duration::from_secs(1);
@@ -88,7 +92,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// with this agent's label is listed as `unmanaged` when no readable record of a live
     /// server claims it. A live server whose record holds no definition this agent can read,
     /// and whose container may run, is listed as `unmanaged` under its own name, and its record
-    /// is left as it is. Publishes no events: the first `attach` carries the result.
+    /// is left as it is. An exited container with this agent's label that no record claims
+    /// is removed, unless its server label names a record this agent cannot read: it holds
+    /// that server's only log. Publishes no events: the first `attach` carries the result.
     /// When Docker cannot list containers, a `starting` or `ready` server is not ended on that
     /// evidence. Its task asks Docker again until it gets an answer.
     /// A server that was in `fetching` starts again from there when its record still holds the
@@ -118,8 +124,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         port_free: fn(u16) -> bool,
     ) -> Servers<C, K> {
         let (records, unreadable) = store.load();
-        for file in unreadable {
-            tracing::warn!(file = %printable(&file), "cannot read a server record");
+        for file in &unreadable {
+            tracing::warn!(file = %printable(file), "cannot read a server record");
         }
         let listing = match containers.list(&options.agent_id).await {
             Ok(listing) => Some(listing),
@@ -156,20 +162,18 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 save(record);
             }
         };
-        for plan in reconcile::plan(records, listing.as_deref()) {
+        let (plans, strays) = reconcile::plan(records, listing.as_deref(), &unreadable);
+        for plan in plans {
             let (record, console, stop) = match plan {
                 Plan::Ended {
                     mut record,
-                    mut changed,
+                    changed,
                     remove,
                 } => {
                     // The server ended while the agent was away, or an earlier agent
                     // left a secret in place.
-                    if !record.password.is_empty() || record.config.is_some() {
+                    if changed || !record.password.is_empty() || record.config.is_some() {
                         shared.forget_secrets(&mut record);
-                        changed = true;
-                    }
-                    if changed {
                         save(&record);
                     }
                     removals.extend(remove.map(|c| (record.server.spec.name.clone(), c)));
@@ -187,11 +191,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         .open(definition.console, port, &record.password);
                     let console = Arc::new(console);
                     let (stop, stop_asked) = watch::channel(false);
-                    let life = Life {
-                        shared: Arc::clone(&shared),
-                        record: record.clone(),
-                        stop: stop_asked,
-                    };
+                    let life = Life::new(Arc::clone(&shared), record.clone(), stop_asked);
                     let game = Game {
                         definition: *definition,
                         console: Arc::clone(&console),
@@ -202,11 +202,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 Plan::Fetching { mut record } => {
                     readdress(&mut record);
                     let (stop, stop_asked) = watch::channel(false);
-                    fetches.push(Life {
-                        shared: Arc::clone(&shared),
-                        record: record.clone(),
-                        stop: stop_asked,
-                    });
+                    fetches.push(Life::new(Arc::clone(&shared), record.clone(), stop_asked));
                     (record, None, stop)
                 }
                 Plan::Unmanaged {
@@ -234,8 +230,20 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 .insert(entry.record.server.spec.name.clone(), entry);
         }
         for (name, container) in removals {
-            if let Err(e) = shared.containers.remove(&container).await {
+            if let Err(e) = shared.remove_container(&name, Some(&container)).await {
                 tracing::warn!(server = %name, error = %e, "cannot remove the container");
+            }
+        }
+        for container in strays {
+            let id = printable(&container);
+            match shared.containers.remove(&container).await {
+                Ok(()) => {
+                    tracing::info!(container_id = %id, "removed an exited container that no record claims");
+                }
+                Err(e) => {
+                    tracing::warn!(container_id = %id, error = %e,
+                        "cannot remove an exited container that no record claims");
+                }
             }
         }
         for (life, found, game) in lives {
@@ -276,7 +284,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             let dropped = dropping.as_ref().map(|d| &d.stop);
             match shared.place(&spawn, &digest, dropped)? {
                 Placed::Taken(server) => return Ok(server),
-                Placed::New(record, stop) => break (record, stop),
+                Placed::New(record, stop) => break (*record, stop),
                 Placed::Drop(stop, container, done) => {
                     let drop = Dropping {
                         shared,
@@ -284,8 +292,11 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         stop,
                         _done: done,
                     };
-                    let removed =
-                        shared.remove_failed_container(&spawn.name, &drop.stop, &container);
+                    let removed = shared.remove_ended_container(
+                        &spawn.name,
+                        &drop.stop,
+                        container.as_deref(),
+                    );
                     if !removed.await {
                         return Err(cannot_drop());
                     }
@@ -297,12 +308,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         // The new server holds the name, so waiting spawns answer by it.
         drop(dropping);
         let server = record.server.clone();
-        let life = Life {
-            shared: Arc::clone(shared),
-            record,
-            stop,
-        };
-        life.launch(Life::run);
+        Life::new(Arc::clone(shared), record, stop).launch(Life::run);
         Ok(server)
     }
 
@@ -339,6 +345,64 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         }
     }
 
+    /// Deletes an ended server now, with its container, its files and its place in the list.
+    /// Sends no event. Returns when the server is gone, which can take up to `STOP_TIMEOUT`
+    /// while the server's task finishes its end.
+    /// `unknown_server` for a name no server holds. `not_ready` for a server that has not
+    /// ended. `internal` when its container or its files cannot be removed, and then the
+    /// server stays listed as it was.
+    pub async fn purge(&self, name: &str) -> Result<(), ProtocolError> {
+        let shared = &self.shared;
+        // Each round decides under one lock. A marked server is being removed by the sweep, or
+        // dropped by a spawn or another purge. That can leave it in place, take it out, or put
+        // a new server under the name. So the purge waits for the mark to close, then decides
+        // again.
+        let (dropping, container) = loop {
+            let mut mark = {
+                let mut table = shared.lock();
+                let entry = table.get_mut(name).ok_or_else(unknown_server)?;
+                let state = &entry.record.server.status.state;
+                if !ended(state) {
+                    let message = format!("the server is {}", state_name(state));
+                    return Err(error(ErrorCode::NotReady, message));
+                }
+                match &entry.dropping {
+                    Some(mark) => mark.clone(),
+                    None => {
+                        let container = entry.record.container_id.clone();
+                        break (Dropping::mark(shared, name, entry), container);
+                    }
+                }
+            };
+            while mark.changed().await.is_ok() {}
+        };
+        let removed = shared.remove_ended_container(name, &dropping.stop, container.as_deref());
+        if !removed.await {
+            let message = "cannot remove the container of the server";
+            return Err(error(ErrorCode::Internal, message));
+        }
+        // Under the lock, because the files are named after the server. The mark kept the
+        // name with this server, and the check makes sure the files removed are its own.
+        let dropped = {
+            let mut table = shared.lock();
+            let ours = table
+                .get(name)
+                .is_some_and(|e| e.stop.same_channel(&dropping.stop));
+            if ours {
+                shared.drop_ended(&mut table, name)
+            } else {
+                Ok(())
+            }
+        };
+        // Takes the table lock, so it goes after the lock above.
+        drop(dropping);
+        dropped.map_err(|e| {
+            tracing::warn!(server = %name, error = %e.kind(), "cannot remove the files of a purged server");
+            let message = format!("cannot remove the files of the server: {}", e.kind());
+            error(ErrorCode::Internal, message)
+        })
+    }
+
     /// Runs one console command on a ready server and returns its output.
     pub async fn command(&self, name: &str, command: &str) -> Result<String, ProtocolError> {
         let console = self.shared.ready_console(name)?;
@@ -349,6 +413,57 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     pub async fn status(&self, name: &str) -> Result<GameStatus, ProtocolError> {
         let console = self.shared.ready_console(name)?;
         console.status().await.map_err(console_error)
+    }
+
+    /// The last `lines` lines of a server's log, oldest first, each made printable.
+    /// At most 256 KiB of line text: the oldest lines are left out to fit.
+    /// Works in every state. While the server has not ended and its record names its
+    /// container, they come from Docker. Otherwise, and when Docker no longer knows that
+    /// container, they come from the server log the agent saved at the end. Empty when
+    /// there is neither, as for a server in `fetching`. Never the lines of another server.
+    /// `internal` when Docker fails for another reason than not knowing the container, or
+    /// the server log cannot be read.
+    pub async fn logs(&self, name: &str, lines: usize) -> Result<Vec<String>, ProtocolError> {
+        let (has_ended, container) = {
+            let table = self.shared.lock();
+            let record = &table.get(name).ok_or_else(unknown_server)?.record;
+            (
+                ended(&record.server.status.state),
+                record.container_id.clone(),
+            )
+        };
+        let mut from_docker = None;
+        if !has_ended {
+            // Not the container's name: a leftover container of an earlier server can hold it.
+            let Some(container) = container else {
+                return Ok(Vec::new());
+            };
+            match self.shared.containers.log_tail(&container, lines).await {
+                Ok(lines) => from_docker = Some(lines),
+                // The server may have ended since, and its container be removed.
+                Err(ContainerError::NotFound) => {}
+                Err(e) => {
+                    let message = format!("cannot read the container log: {e}");
+                    return Err(error(ErrorCode::Internal, message));
+                }
+            }
+        }
+        let mut tail = match from_docker {
+            Some(tail) => tail,
+            None => self.shared.store.log_tail(name, lines).map_err(|e| {
+                let message = format!("cannot read the server log: {}", e.kind());
+                error(ErrorCode::Internal, message)
+            })?,
+        };
+        let mut size = 0;
+        let fit = (tail.iter().rev())
+            .take_while(|line| {
+                size += line.len();
+                size <= LOGS_BYTES
+            })
+            .count();
+        tail.drain(..tail.len() - fit);
+        Ok(tail)
     }
 
     /// All servers now, and every state change after this moment, taken in one step.
@@ -409,8 +524,8 @@ struct Entry<T> {
     stop: watch::Sender<bool>,
     /// `None` while the server has not ended.
     retention: Option<Retention>,
-    /// Set while a spawn drops this failed server, or while the sweep removes the container
-    /// of this ended server. It closes when that ends.
+    /// Set while a spawn drops this failed server, while a purge drops this ended server, or
+    /// while the sweep removes the container of this ended server. It closes when that ends.
     dropping: Option<watch::Receiver<()>>,
 }
 
@@ -450,6 +565,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 
     /// Decides a spawn under one lock of the table, by the server its name holds, as
     /// `Placed` says. A new server is saved, listed and published before the lock goes.
+    /// A server log left under the name is deleted before, so the new server never shows it.
     /// A failed server is dropped by one spawn at a time, which marks its entry. Another spawn
     /// of the name gets `Placed::Wait` while the mark is there.
     /// `dropped` is the `stop` sender of the failed server whose container the caller has
@@ -478,7 +594,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 if let Some(mark) = &entry.dropping {
                     return Ok(Placed::Wait(mark.clone()));
                 }
-                let (stop, container) = (entry.stop.clone(), container_ref(&entry.record));
+                let (stop, container) = (entry.stop.clone(), entry.record.container_id.clone());
                 let (done, mark) = watch::channel(());
                 if let Some(entry) = table.get_mut(&spawn.name) {
                     entry.dropping = Some(mark);
@@ -495,6 +611,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         } else {
             self.check_limit(&table)?;
         }
+        // The lifetime counts from now.
+        let deadline = unix_now() + u64::from(spawn.lifetime_secs());
         let record = Record {
             server: Server {
                 spec: spawn.spec(),
@@ -513,10 +631,21 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             // Letters and digits only: the game's password line takes it as it is.
             password: Alphanumeric.sample_string(&mut rand::rng(), 24),
             container_id: None,
-            stop_requested: false,
+            stop_asked: None,
+            deadline: Some(deadline),
             package: None,
             config: Some(spawn.config.clone()),
         };
+        // A server keeps the first log saved for it, so a log left under the name would be
+        // taken for this server's. One stays when the record of an ended server became
+        // unreadable. Under the lock, as the files of a dropped server are.
+        self.store.remove_log(&spawn.name).map_err(|e| {
+            let message = format!(
+                "cannot delete the server log left under the name: {}",
+                e.kind()
+            );
+            error(ErrorCode::Internal, message)
+        })?;
         // After `drop_ended`, a failed save leaves the name free and sends no event for the
         // dropped server.
         self.store.save(&record).map_err(|e| {
@@ -536,7 +665,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             },
         );
         self.publish(&record.server);
-        Ok(Placed::New(record, stop_asked))
+        Ok(Placed::New(Box::new(record), stop_asked))
     }
 
     /// `server_limit` when the live servers in `table` fill the agent's limit.
@@ -552,28 +681,29 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         Ok(())
     }
 
-    /// Waits until the task of the failed server `name`, whose table entry holds `stop`, is
-    /// over, at most `STOP_TIMEOUT`, then removes the `container` that server may have left.
-    /// The task removes that container itself after it has published `failed`, and Docker
+    /// Waits until the task of the ended server `name`, whose table entry holds `stop`, is
+    /// over, at most `STOP_TIMEOUT`, then removes the container that server may have left,
+    /// as `remove_container` does with the `container_id` of its record.
+    /// The task removes that container itself after it has published the end, and Docker
     /// refuses a second removal while the first one runs. False when either fails, which is
     /// logged.
-    async fn remove_failed_container(
+    async fn remove_ended_container(
         &self,
         name: &str,
         stop: &watch::Sender<bool>,
-        container: &str,
+        container_id: Option<&str>,
     ) -> bool {
         if tokio::time::timeout(STOP_TIMEOUT, stop.closed())
             .await
             .is_err()
         {
-            tracing::warn!(server = %name, "the task of a failed server is not over");
+            tracing::warn!(server = %name, "the task of an ended server is not over");
             return false;
         }
-        match self.containers.remove(container).await {
+        match self.remove_container(name, container_id).await {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!(server = %name, error = %e, "cannot remove the container of a failed server");
+                tracing::warn!(server = %name, error = %e, "cannot remove the container of an ended server");
                 false
             }
         }
@@ -612,8 +742,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     }
 
     /// Makes the agent forget the secrets of a server that has ended: empties the console
-    /// password and drops the broker's config in `record`, and deletes the server's secret
-    /// file. The caller saves the record.
+    /// password and drops the broker's config in `record`, deletes the server's secret file,
+    /// and deletes the broker's config file in the server directory. The config file stays
+    /// when the record holds no definition this agent can read, which is logged.
+    /// The caller saves the record.
     fn forget_secrets(&self, record: &mut Record) {
         record.password.clear();
         record.config = None;
@@ -621,11 +753,28 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         if let Err(e) = self.store.remove_secret(name) {
             tracing::warn!(server = %name, error = %e.kind(), "cannot delete the secret file");
         }
+        // A record without a package never got as far as writing the config file.
+        let Some(package) = &record.package else {
+            return;
+        };
+        match Definition::parse(&package.definition) {
+            Ok(definition) => {
+                if let Err(e) = self.store.remove_config(name, &definition.config_path) {
+                    tracing::warn!(server = %name, error = %e, "cannot delete the config file");
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(server = %name, %reason,
+                    "the definition of the server does not parse, so the config file stays");
+            }
+        }
     }
 
     /// Ends a server whose task panicked: `failed` with `start_failed` before it was ready,
     /// `crashed` after. Its container is killed first, because nothing watches it any more
     /// and a `stop` of an ended server does nothing. Returns once the container has exited.
+    /// A panic in the copy of the server log leaves the server without one, and it ends all
+    /// the same.
     async fn end_abandoned(&self, name: &str) {
         let Some(mut record) = self.lock().get(name).map(|e| e.record.clone()) else {
             return;
@@ -637,11 +786,48 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let container = container_ref(&record);
         let mut exit = pin!(exit_code(&self.containers, &container, name));
         kill(&self.containers, &container, name, &mut exit).await;
+        // The copy may be what panicked in the task. Then it panics again here.
+        let kept = AssertUnwindSafe(self.keep_log(name, &container));
+        if kept.catch_unwind().await.is_err() {
+            tracing::error!(server = %name, "the copy of the server log failed");
+        }
         let message = "the agent failed while it ran the server";
         End::lost(&record.server.status.state, message).write_into(&mut record.server.status);
         self.forget_secrets(&mut record);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.commit(&record);
+    }
+
+    /// Saves the whole log of the server's `container` as the server log of `name`, unless
+    /// the server has one already. A server keeps the first log saved for it.
+    /// A failure is logged as a warning, and the server then has no server log.
+    async fn keep_log(&self, name: &str, container: &str) {
+        let path = self.store.log_path(name);
+        if path.exists() {
+            return;
+        }
+        if let Err(e) = self.containers.save_log(container, &path).await {
+            tracing::warn!(server = %name, error = %e, "cannot save the server log");
+        }
+    }
+
+    /// Removes the container that the ended server `name` may have left: `container_id` when
+    /// its record names one, else the container of the server's name. Saves the log of the
+    /// container the record names first, as `keep_log` does. A container the record does not
+    /// name may be a leftover of an earlier server under the name, so its log is not saved.
+    async fn remove_container(
+        &self,
+        name: &str,
+        container_id: Option<&str>,
+    ) -> Result<(), ContainerError> {
+        let container = match container_id {
+            Some(container) => {
+                self.keep_log(name, container).await;
+                container.to_owned()
+            }
+            None => container_name(name),
+        };
+        self.containers.remove(&container).await
     }
 
     /// Logs and sends one `server_state` event. The message of an end is printable already.
@@ -686,17 +872,19 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let exited = tokio::select! {
             biased;
             code = &mut exit => Some(code),
-            () = asked_to_stop(&mut stop) => None,
+            // The table keeps the sender while the server is listed, so the channel stays open.
+            _ = stop.wait_for(|asked| *asked) => None,
         };
         // The crash of an unmanaged server reports its exit code but no log tail.
         let (end, exit_code) = match exited {
             Some(code) => (End::crashed(None), code),
             None => {
                 kill(&self.containers, container, name, &mut exit).await;
-                (End::stopped(), None)
+                (End::stopped(StopReason::Requested), None)
             }
         };
         if let Some(mut record) = kept {
+            self.keep_log(name, container).await;
             end.write_into(&mut record.server.status);
             record.server.status.exit_code = exit_code;
             self.forget_secrets(&mut record);
@@ -717,6 +905,8 @@ struct Life<C: Containers, K: Consoles> {
     record: Record,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
     stop: watch::Receiver<bool>,
+    /// When the server reaches its lifetime. `None` for a server without a limit.
+    deadline: Option<Instant>,
 }
 
 /// What a server with a port runs: its package's definition and its console.
@@ -743,10 +933,11 @@ struct Exit {
 }
 
 impl End {
-    fn stopped() -> End {
+    /// The end of a server that stopped as asked, for `reason`.
+    fn stopped(reason: StopReason) -> End {
         End {
             state: ServerState::Stopped,
-            reason: Some(EndReason::Requested),
+            reason: Some(reason.into()),
             message: None,
             exit: None,
         }
@@ -801,21 +992,21 @@ enum Placed {
     /// The server the name holds answers the spawn as it is now.
     Taken(Server),
     /// A new server, saved, listed and published, with the receiver its task watches for a
-    /// stop. The task is not launched yet.
-    New(Record, watch::Receiver<bool>),
-    /// The name holds a failed server, whose table entry holds this `stop` sender and which
-    /// may have left this container. The caller drops it: it removes the container, then
-    /// places again. The entry is marked until the last sender, held by the caller, goes.
-    Drop(watch::Sender<bool>, String, watch::Sender<()>),
-    /// Another spawn drops the failed server of the name, or the sweep removes its container.
-    /// Wait until this closes, then place again.
+    /// stop. The task is not launched yet. Boxed, because a record is large.
+    New(Box<Record>, watch::Receiver<bool>),
+    /// The name holds a failed server, whose table entry holds this `stop` sender and whose
+    /// record names this container, if any. The caller drops it: it removes the container
+    /// that server may have left, then places again. The entry is marked until the last sender, held by the caller, goes.
+    Drop(watch::Sender<bool>, Option<String>, watch::Sender<()>),
+    /// Another spawn or a purge drops the server of the name, or the sweep removes its
+    /// container. Wait until this closes, then place again.
     Wait(watch::Receiver<()>),
 }
 
-/// The drop of a failed server that one spawn runs, or the removal of an ended server's
-/// container by the sweep. When it goes, on success, on failure or in a panic, the mark leaves
-/// the server's entry if the entry is still there, and every spawn that waits on the mark
-/// decides again.
+/// The drop of a failed server that one spawn runs, the drop of an ended server that one purge
+/// runs, or the removal of an ended server's container by the sweep. When it goes, on success,
+/// on failure or in a panic, the mark leaves the server's entry if the entry is still there,
+/// and every spawn or purge that waits on the mark decides again.
 struct Dropping<'a, C: Containers, K: Consoles> {
     shared: &'a Shared<C, K>,
     name: &'a str,
@@ -823,6 +1014,21 @@ struct Dropping<'a, C: Containers, K: Consoles> {
     stop: watch::Sender<bool>,
     /// Dropped after the mark is cleared, which wakes the waiting spawns.
     _done: watch::Sender<()>,
+}
+
+impl<'a, C: Containers, K: Consoles> Dropping<'a, C, K> {
+    /// Marks `entry`, the table entry of the server `name`, and returns the guard that
+    /// clears the mark. The caller holds the table lock.
+    fn mark(shared: &'a Shared<C, K>, name: &'a str, entry: &mut Entry<K::Console>) -> Self {
+        let (done, mark) = watch::channel(());
+        entry.dropping = Some(mark);
+        Dropping {
+            shared,
+            name,
+            stop: entry.stop.clone(),
+            _done: done,
+        }
+    }
 }
 
 impl<C: Containers, K: Consoles> Drop for Dropping<'_, C, K> {
@@ -839,12 +1045,47 @@ impl<C: Containers, K: Consoles> Drop for Dropping<'_, C, K> {
 /// What ended the start probe.
 enum Probe {
     Exited(Option<i64>),
-    Stop,
+    Stop(StopReason),
     Ready,
     TimedOut,
 }
 
 impl<C: Containers, K: Consoles> Life<C, K> {
+    /// The task of the server of `record`, which stops when `stop` turns true or at the
+    /// record's deadline. The deadline is read against the wall clock once, here. One that has
+    /// passed is due at once.
+    fn new(shared: Arc<Shared<C, K>>, record: Record, stop: watch::Receiver<bool>) -> Self {
+        // A deadline too far out for an `Instant` is never reached.
+        let deadline = record.deadline.and_then(|at| {
+            let left = Duration::from_secs(at.saturating_sub(unix_now()));
+            Instant::now().checked_add(left)
+        });
+        Life {
+            shared,
+            record,
+            stop,
+            deadline,
+        }
+    }
+
+    /// Resolves once this server is to stop, with the reason: `requested` once a stop is asked
+    /// for, `lifetime` at the deadline. A stop asked for wins when both hold.
+    async fn asked_to_stop(&mut self) -> StopReason {
+        let deadline = self.deadline;
+        let lifetime = async move {
+            match deadline {
+                Some(at) => sleep_until(at).await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            // The table keeps the sender while the server is listed, so the channel stays open.
+            _ = self.stop.wait_for(|asked| *asked) => StopReason::Requested,
+            () = lifetime => StopReason::Lifetime,
+        }
+    }
+
     /// Runs `task` in the background as this server's task. A panic in it ends the server
     /// through `end_abandoned`. A `stop` waits until the task is over, panic or not.
     fn launch<F>(self, task: impl FnOnce(Self) -> F)
@@ -882,10 +1123,10 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             Err(end) => end,
             Ok(Found::Starting(container)) => self.watch(&game, &container, true).await,
             Ok(Found::Ready(container)) => self.watch(&game, &container, false).await,
-            Ok(Found::Stopping(container)) => {
+            Ok(Found::Stopping(container, reason)) => {
                 let name = self.record.server.spec.name.clone();
                 let mut exit = pin!(exit_code(&shared.containers, &container, &name));
-                self.stop_container(&game, &container, &mut exit, false)
+                self.stop_container(&game, &container, &mut exit, false, reason)
                     .await
             }
         };
@@ -926,29 +1167,30 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     /// server ends.
     async fn start(&mut self) -> End {
         let shared = Arc::clone(&self.shared);
-        let package = &self.record.server.spec.package;
+        // A copy, because the wait for a stop borrows all of `self`.
+        let package = self.record.server.spec.package.clone();
         let resolved = tokio::select! {
             biased;
-            () = asked_to_stop(&mut self.stop) => None,
-            resolved = packages::resolve(&shared.containers, &shared.registries, package) => {
-                Some(resolved)
+            reason = self.asked_to_stop() => Err(reason),
+            resolved = packages::resolve(&shared.containers, &shared.registries, &package) => {
+                Ok(resolved)
             }
         };
         let package = match resolved {
-            Some(Ok(package)) => package,
-            Some(Err(ResolveError::NotFound(message))) => {
+            Ok(Ok(package)) => package,
+            Ok(Err(ResolveError::NotFound(message))) => {
                 return End::failed(EndReason::ImagePullFailed, message, None);
             }
-            Some(Err(ResolveError::NoDefinition(message))) => {
+            Ok(Err(ResolveError::NoDefinition(message))) => {
                 return End::failed(EndReason::NoDefinition, message, None);
             }
             // No container exists yet, so dropping the pull is the whole stop.
-            None => return self.stopped_before_start(),
+            Err(reason) => return self.stopped_before_start(reason),
         };
         // A stop may have arrived while the pull finished, and the start below is not
         // raced against one. Only a runtime with several threads gets here with a stop.
         if *self.stop.borrow() {
-            return self.stopped_before_start();
+            return self.stopped_before_start(StopReason::Requested);
         }
         let definition = package.definition;
         // The settings are checked before a port is taken, so a spawn the package never
@@ -1003,10 +1245,10 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         self.watch(&game, &container, true).await
     }
 
-    /// The end of a server that was asked to stop before it had a container.
-    fn stopped_before_start(&mut self) -> End {
-        self.record.stop_requested = true;
-        End::stopped()
+    /// The end of a server that was to stop, for `reason`, before it had a container.
+    fn stopped_before_start(&mut self, reason: StopReason) -> End {
+        self.record.stop_asked = Some(reason);
+        End::stopped(reason)
     }
 
     /// Creates the server directory, writes the broker's `config` and the agent's secret file,
@@ -1068,7 +1310,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
             let probe = tokio::select! {
                 biased;
                 code = &mut exit => Probe::Exited(code),
-                () = asked_to_stop(&mut self.stop) => Probe::Stop,
+                reason = self.asked_to_stop() => Probe::Stop(reason),
                 () = probe(&*game.console, &game.definition.ready_command) => Probe::Ready,
                 () = sleep_until(deadline) => Probe::TimedOut,
             };
@@ -1078,7 +1320,11 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                     let message = "the container exited before the server was ready";
                     return End::failed(EndReason::ExitedBeforeReady, message, exit);
                 }
-                Probe::Stop => return self.stop_container(game, container, &mut exit, false).await,
+                Probe::Stop(reason) => {
+                    return self
+                        .stop_container(game, container, &mut exit, false, reason)
+                        .await;
+                }
                 Probe::TimedOut => {
                     let code = self.kill(container, &mut exit).await;
                     let exit = self.exit(container, code).await;
@@ -1095,27 +1341,31 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         }
         let exited = tokio::select! {
             biased;
-            code = &mut exit => Some(code),
-            () = asked_to_stop(&mut self.stop) => None,
+            code = &mut exit => Ok(code),
+            reason = self.asked_to_stop() => Err(reason),
         };
         match exited {
-            Some(code) => End::crashed(self.exit(container, code).await),
-            None => self.stop_container(game, container, &mut exit, true).await,
+            Ok(code) => End::crashed(self.exit(container, code).await),
+            Err(reason) => {
+                self.stop_container(game, container, &mut exit, true, reason)
+                    .await
+            }
         }
     }
 
-    /// Stops a server whose container runs. A ready server is asked to quit and has
-    /// `STOP_GRACE` to exit. Then, or at once for a starting server, the container is killed.
+    /// Stops a server whose container runs, for `reason`. A ready server is asked to quit and
+    /// has `STOP_GRACE` to exit. Then, or at once for a starting server, the container is killed.
     async fn stop_container(
         &mut self,
         game: &Game<K::Console>,
         container: &str,
         exit: &mut (impl Future<Output = Option<i64>> + Unpin),
         ready: bool,
+        reason: StopReason,
     ) -> End {
-        self.record.stop_requested = true;
+        self.record.stop_asked = Some(reason);
         self.record.server.status.state = ServerState::Stopping;
-        // A stop goes on when the save fails. The broker asked for it and gets it.
+        // A stop goes on when the save fails.
         let _ = self.shared.commit(&self.record);
         if ready {
             let quit = async {
@@ -1130,11 +1380,11 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 () = quit => false,
             };
             if quit_in_time {
-                return End::stopped();
+                return End::stopped(reason);
             }
         }
         self.kill(container, exit).await;
-        End::stopped()
+        End::stopped(reason)
     }
 
     /// Ends a starting server whose record could not be saved: kills its container and
@@ -1175,9 +1425,15 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         Some(Exit { code, log_tail })
     }
 
-    /// Records and publishes how the server ended, then removes its container.
+    /// Keeps the server log, records and publishes how the server ended, then removes its
+    /// container. So a broker that sees the end can read the server log at once. A copy that
+    /// failed is tried again before the removal.
     /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
     async fn end(mut self, end: End) {
+        if let Some(container) = &self.record.container_id {
+            let name = &self.record.server.spec.name;
+            self.shared.keep_log(name, container).await;
+        }
         end.write_into(&mut self.record.server.status);
         self.shared.forget_secrets(&mut self.record);
         // `commit` logs a failed save, and an end is published all the same.
@@ -1185,19 +1441,13 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         // record with its config. The broker was told `failed`, and the next restart carries
         // on with the server.
         let _ = self.shared.commit(&self.record);
+        let name = &self.record.server.spec.name;
         if let Some(container) = &self.record.container_id
-            && let Err(e) = self.shared.containers.remove(container).await
+            && let Err(e) = self.shared.remove_container(name, Some(container)).await
         {
-            let name = &self.record.server.spec.name;
             tracing::warn!(server = %name, error = %e, "cannot remove the container");
         }
     }
-}
-
-/// Resolves once a stop has been asked for.
-async fn asked_to_stop(stop: &mut watch::Receiver<bool>) {
-    // The table keeps the sender while the server is listed, so the channel stays open.
-    let _ = stop.wait_for(|asked| *asked).await;
 }
 
 /// Sends `command` once a second until a reply is not an error.
@@ -1302,7 +1552,7 @@ fn container_ref(record: &Record) -> String {
     named.unwrap_or_else(|| container_name(&record.server.spec.name))
 }
 
-/// SHA-256 of package, config, and each setting's name and value, as hex.
+/// SHA-256 of package, config, lifetime, and each setting's name and value, as hex.
 /// Each part is prefixed with its length, so two different specs never hash the same bytes.
 /// The name is the table's key and is not part of it.
 fn spec_digest(spawn: &Spawn) -> String {
@@ -1311,7 +1561,9 @@ fn spec_digest(spawn: &Spawn) -> String {
         sha.update(&(part.len() as u64).to_be_bytes());
         sha.update(part.as_bytes());
     };
-    for part in [&spawn.package, &spawn.config] {
+    // With the default filled in, so a spawn that names the default is the same spec.
+    let lifetime = spawn.lifetime_secs().to_string();
+    for part in [&spawn.package, &spawn.config, &lifetime] {
         add(part);
     }
     for (name, value) in &spawn.settings {
@@ -1323,6 +1575,13 @@ fn spec_digest(spawn: &Spawn) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The wall clock in Unix seconds. A clock before 1970 reads as 0.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn ended(state: &ServerState) -> bool {

@@ -695,6 +695,27 @@ async fn a_failed_server_is_dropped_with_its_container_and_its_files() {
     assert_eq!(config, "map other\n");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_spawn_does_not_take_over_a_directory_left_under_its_name() {
+    // An unmanaged server without a record leaves its directory when it is dropped.
+    let mut rig = Rig::new().await;
+    let left = rig.root.path().join("servers/match-1/cfg/left");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, "").unwrap();
+    rig.servers.spawn(spec("match-1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::StartFailed));
+    assert_eq!(
+        failed.status.message.as_deref(),
+        Some("cannot create the server directory: entity already exists")
+    );
+    assert!(left.exists() && !rig.config_file("match-1").exists());
+    assert!(rig.calls(is_start).is_empty());
+    // The failed server is dropped with the directory, so the name works again.
+    rig.ready("match-1").await;
+    assert!(!left.exists());
+}
+
 /// Spawns `spec(name)` and lets its container exit before the server is ready, while the
 /// removal of the container is held, so the server's task is not over when it is `failed`.
 async fn fail_with_the_removal_held(rig: &mut Rig, name: &str) {

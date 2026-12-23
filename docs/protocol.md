@@ -326,8 +326,10 @@ It may hold a running match, so the agent leaves it running.
 - Then the agent drops the server and leaves the container in place.
 
 The exited container keeps the Docker name `gspawn-<name>`, and a new server of that name needs it.
-So the first `spawn` of that name after the drop is accepted and then ends `failed` with `start_failed`, because Docker refuses the name.
-That failed server is dropped with its container by name, so a second `spawn` of the name works.
+The server's directory stays in the state directory too.
+A new server never takes over the directory of an earlier one, because a container wrote the files in it.
+So the first `spawn` of that name after the drop is accepted and then ends `failed` with `start_failed`, because the directory exists or Docker refuses the name.
+That failed server is dropped with the directory and with the container by name, so a second `spawn` of the name works.
 A broker that wants the name back at once spawns it, waits for the `failed` event and spawns again.
 
 A server whose saved definition the agent cannot read keeps its own name and spec.

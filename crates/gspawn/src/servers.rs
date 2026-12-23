@@ -1021,7 +1021,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         let (user, owner) = run_as(definition.user);
         let store = &self.shared.store;
         let dir = store
-            .server_dir(name, owner)
+            .create_server_dir(name, owner)
             .map_err(|e| format!("cannot create the server directory: {}", e.kind()))?;
         // `config` is taken by value, so the secret text is dropped once it is written.
         write_config(&dir, &definition.config_path, &config, owner)

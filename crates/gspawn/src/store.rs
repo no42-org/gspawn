@@ -121,13 +121,13 @@ impl Store {
         Ok(())
     }
 
-    /// The server's writable directory, created when missing, owned by `owner` when given.
-    pub fn server_dir(&self, name: &str, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
+    /// Creates the writable directory of a new server, owned by `owner` when given.
+    /// `AlreadyExists` when the name has a directory. A new server never takes over the
+    /// files of an earlier one: a container wrote them, and the agent writes below this
+    /// directory as root.
+    pub fn create_server_dir(&self, name: &str, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
         let dir = self.servers.join(name);
-        match DirBuilder::new().mode(0o700).create(&dir) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => {}
-        }
+        DirBuilder::new().mode(0o700).create(&dir)?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
         }
@@ -247,7 +247,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         store.save(&record("s-one")).unwrap();
         store.save(&record("s-two")).unwrap();
-        let server_dir = store.server_dir("s-one", None).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
         std::fs::write(server_dir.join("qconsole.log"), "log").unwrap();
         let secret = store
             .write_secret("s-one", "rcon_password x", None)
@@ -271,7 +271,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         store.save(&record("s-one")).unwrap();
-        let server_dir = store.server_dir("s-one", None).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
         let secret = store
             .write_secret("s-one", "rcon_password x", None)
             .unwrap();
@@ -298,7 +298,7 @@ mod tests {
         let relative = dir.path().strip_prefix(&here).unwrap();
         assert!(relative.is_relative());
         let store = Store::open(relative).unwrap();
-        let server_dir = store.server_dir("s-one", None).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
         assert_eq!(server_dir, dir.path().join("servers/s-one"));
         let secret = store
             .write_secret("s-one", "rcon_password x", None)
@@ -366,7 +366,10 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "rcon_password y");
         assert_eq!(mode(&secret), 0o400);
-        assert_eq!(mode(&store.server_dir("s-one", None).unwrap()), 0o700);
+        assert_eq!(
+            mode(&store.create_server_dir("s-one", None).unwrap()),
+            0o700
+        );
     }
 
     #[test]
@@ -411,14 +414,27 @@ mod tests {
     fn the_secret_file_is_outside_the_server_directory() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let server_dir = store.server_dir("s-one", None).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
         assert!(server_dir.is_dir());
-        // Asking again returns the same directory.
-        assert_eq!(store.server_dir("s-one", None).unwrap(), server_dir);
         let secret = store
             .write_secret("s-one", "rcon_password x", None)
             .unwrap();
         assert!(!secret.starts_with(&server_dir), "{}", secret.display());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "rcon_password x");
+    }
+
+    #[test]
+    fn a_directory_left_under_a_name_is_not_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::fs::write(server_dir.join("left"), "").unwrap();
+        let refused = store.create_server_dir("s-one", None).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert!(server_dir.join("left").exists());
+        // Once the old server's files are removed, the name has a directory again.
+        store.remove("s-one").unwrap();
+        store.create_server_dir("s-one", None).unwrap();
+        assert!(!server_dir.join("left").exists());
     }
 }

@@ -202,7 +202,7 @@ fn stored(name: &str, state: ServerState, container_id: Option<&str>) -> Record 
         spec_digest: spec_digest(&spec(name)),
         password: STORED_PASSWORD.into(),
         container_id: container_id.map(Into::into),
-        stop_requested: false,
+        stop_asked: None,
         package: Some(packaged()),
         config: None,
     }
@@ -1063,7 +1063,7 @@ async fn stop_while_ready_asks_to_quit_then_waits() {
     assert_eq!(stopped.status.exit_code, None);
     assert!(rig.calls(is_kill).is_empty());
     assert_eq!(rig.calls(is_remove), [Call::Remove("c1".into())]);
-    assert!(rig.record(&name).stop_requested);
+    assert_eq!(rig.record(&name).stop_asked, Some(EndReason::Requested));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1091,7 +1091,7 @@ async fn stop_while_fetching_cancels_without_a_container() {
     assert_eq!(stopped.status.reason, Some(EndReason::Requested));
     assert!(rig.calls(is_start).is_empty());
     let record = rig.record(&name);
-    assert!(record.stop_requested);
+    assert_eq!(record.stop_asked, Some(EndReason::Requested));
     assert_eq!(record.server, stopped);
 }
 
@@ -1850,7 +1850,7 @@ async fn a_fetching_server_with_a_stop_asked_for_ends_stopped_at_a_restart() {
     let mut rig = Rig::new().await;
     let mut record = stored("match-1", ServerState::Fetching, None);
     record.config = Some(CONFIG.into());
-    record.stop_requested = true;
+    record.stop_asked = Some(EndReason::Requested);
     rig.save(&record);
     let listed = rig.reopen().await;
     assert_eq!(listed[0].status.state, ServerState::Stopped);
@@ -1987,7 +1987,7 @@ async fn a_stopping_server_with_its_container_finishes_the_stop() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_requested = true;
+    record.stop_asked = Some(EndReason::Requested);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopping);
@@ -2003,7 +2003,7 @@ async fn a_stopping_server_without_its_container_is_stopped() {
     let mut rig = Rig::new().await;
     // A stop asked for while the server was ready, before its state changed.
     let mut record = stored(STORED, ServerState::Ready, None);
-    record.stop_requested = true;
+    record.stop_asked = Some(EndReason::Requested);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopped);
@@ -2292,7 +2292,7 @@ async fn a_stop_in_progress_waits_for_docker_after_an_outage_at_start() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_requested = true;
+    record.stop_asked = Some(EndReason::Requested);
     rig.save(&record);
     rig.containers.fail_lists(usize::MAX);
     rig.containers.fail_waits(4);

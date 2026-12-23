@@ -610,7 +610,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             // Letters and digits only: the game's password line takes it as it is.
             password: Alphanumeric.sample_string(&mut rand::rng(), 24),
             container_id: None,
-            stop_requested: false,
+            stop_asked: None,
             package: None,
             config: Some(spawn.config.clone()),
         };
@@ -804,7 +804,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             Some(code) => (End::crashed(None), code),
             None => {
                 kill(&self.containers, container, name, &mut exit).await;
-                (End::stopped(), None)
+                (End::stopped(EndReason::Requested), None)
             }
         };
         if let Some(mut record) = kept {
@@ -855,10 +855,11 @@ struct Exit {
 }
 
 impl End {
-    fn stopped() -> End {
+    /// The end of a server that stopped as asked, for `reason`.
+    fn stopped(reason: EndReason) -> End {
         End {
             state: ServerState::Stopped,
-            reason: Some(EndReason::Requested),
+            reason: Some(reason),
             message: None,
             exit: None,
         }
@@ -1132,8 +1133,8 @@ impl<C: Containers, K: Consoles> Life<C, K> {
 
     /// The end of a server that was asked to stop before it had a container.
     fn stopped_before_start(&mut self) -> End {
-        self.record.stop_requested = true;
-        End::stopped()
+        self.record.stop_asked = Some(EndReason::Requested);
+        End::stopped(EndReason::Requested)
     }
 
     /// Creates the server directory, writes the broker's `config` and the agent's secret file,
@@ -1240,7 +1241,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         exit: &mut (impl Future<Output = Option<i64>> + Unpin),
         ready: bool,
     ) -> End {
-        self.record.stop_requested = true;
+        self.record.stop_asked = Some(EndReason::Requested);
         self.record.server.status.state = ServerState::Stopping;
         // A stop goes on when the save fails. The broker asked for it and gets it.
         let _ = self.shared.commit(&self.record);
@@ -1257,11 +1258,11 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 () = quit => false,
             };
             if quit_in_time {
-                return End::stopped();
+                return End::stopped(EndReason::Requested);
             }
         }
         self.kill(container, exit).await;
-        End::stopped()
+        End::stopped(EndReason::Requested)
     }
 
     /// Ends a starting server whose record could not be saved: kills its container and

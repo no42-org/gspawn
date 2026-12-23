@@ -6,7 +6,7 @@
 //! What the agent keeps about its servers in the state directory.
 
 use crate::printable::printable;
-use gspawn_protocol::{Server, is_server_ref};
+use gspawn_protocol::{EndReason, Server, is_server_ref};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, DirBuilder, File};
@@ -24,8 +24,9 @@ pub struct Record {
     pub spec_digest: String,
     pub password: String,
     pub container_id: Option<String>,
-    /// True from the moment a stop was asked for. Tells a stop from a crash after a restart.
-    pub stop_requested: bool,
+    /// Why a stop was asked for, `requested` or `lifetime`, from the moment it was.
+    /// Tells a stop from a crash after a restart, and gives the end its reason.
+    pub stop_asked: Option<EndReason>,
     /// The package the server runs. `None` until the server leaves `fetching`.
     #[serde(default)]
     pub package: Option<Packaged>,
@@ -55,7 +56,7 @@ impl fmt::Debug for Record {
             .field("spec_digest", &self.spec_digest)
             .field("password", &"<redacted>")
             .field("container_id", &self.container_id)
-            .field("stop_requested", &self.stop_requested)
+            .field("stop_asked", &self.stop_asked)
             .field("package", &self.package)
             .field("config", &self.config.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -276,7 +277,7 @@ mod tests {
             spec_digest: "ab".repeat(32),
             password: "Pa55wordPa55wordPa55word".into(),
             container_id: Some("c0ffee".into()),
-            stop_requested: false,
+            stop_asked: None,
             package: Some(Packaged {
                 image: "registry.test/games/openarena:1".into(),
                 image_id: "sha256:0a".into(),
@@ -444,7 +445,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let mut r = record("s-one");
         store.save(&r).unwrap();
-        r.stop_requested = true;
+        r.stop_asked = Some(EndReason::Requested);
         store.save(&r).unwrap();
         let files: Vec<_> = std::fs::read_dir(dir.path().join("meta"))
             .unwrap()

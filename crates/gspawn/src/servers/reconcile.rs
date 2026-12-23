@@ -114,7 +114,7 @@ pub(super) fn plan(records: Vec<Record>, listing: Option<&[Labelled]>) -> Vec<Pl
         // the start.
         if record.server.status.state == ServerState::Fetching
             && record.config.is_some()
-            && !record.stop_requested
+            && record.stop_asked.is_none()
             && container.is_none()
         {
             plans.push(Plan::Fetching { record });
@@ -207,12 +207,15 @@ fn definition_of(record: &Record) -> Option<Box<Definition>> {
 /// `Err` is how it ended while the agent was away.
 pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found, End> {
     let state = &record.server.status.state;
-    // A stop the broker asked for wins over the state it met.
-    let stopping = record.stop_requested || *state == ServerState::Stopping;
+    // A stop asked for wins over the state it met.
+    let stopping = record.stop_asked.is_some() || *state == ServerState::Stopping;
     let container = container.map(str::to_owned);
     match (state, container) {
         (_, Some(container)) if stopping => Ok(Found::Stopping(container)),
-        (_, None) if stopping => Err(End::stopped()),
+        (_, None) if stopping => {
+            let reason = record.stop_asked.clone();
+            Err(End::stopped(reason.unwrap_or(EndReason::Requested)))
+        }
         (ServerState::Starting, Some(container)) => Ok(Found::Starting(container)),
         (ServerState::Ready, Some(container)) => Ok(Found::Ready(container)),
         (ServerState::Ready, None) => Err(End::crashed(None)),
@@ -268,7 +271,7 @@ fn unmanaged(name: String, container_id: &str) -> Record {
         spec_digest: String::new(),
         password: String::new(),
         container_id: Some(container_id.into()),
-        stop_requested: false,
+        stop_asked: None,
         package: None,
         config: None,
     }

@@ -409,7 +409,8 @@ struct Entry<T> {
     stop: watch::Sender<bool>,
     /// `None` while the server has not ended.
     retention: Option<Retention>,
-    /// Set while a spawn drops this failed server. It closes when that drop ends.
+    /// Set while a spawn drops this failed server, or while the sweep removes the container
+    /// of this ended server. It closes when that ends.
     dropping: Option<watch::Receiver<()>>,
 }
 
@@ -806,18 +807,19 @@ enum Placed {
     /// may have left this container. The caller drops it: it removes the container, then
     /// places again. The entry is marked until the last sender, held by the caller, goes.
     Drop(watch::Sender<bool>, String, watch::Sender<()>),
-    /// Another spawn drops the failed server of the name. Wait until this closes, then place
-    /// again.
+    /// Another spawn drops the failed server of the name, or the sweep removes its container.
+    /// Wait until this closes, then place again.
     Wait(watch::Receiver<()>),
 }
 
-/// The drop of a failed server that one spawn runs. When it goes, on success, on failure or
-/// in a panic, the mark leaves the server's entry if the entry is still there, and every spawn
-/// that waits on the mark decides again.
+/// The drop of a failed server that one spawn runs, or the removal of an ended server's
+/// container by the sweep. When it goes, on success, on failure or in a panic, the mark leaves
+/// the server's entry if the entry is still there, and every spawn that waits on the mark
+/// decides again.
 struct Dropping<'a, C: Containers, K: Consoles> {
     shared: &'a Shared<C, K>,
     name: &'a str,
-    /// The `stop` sender of the failed server, which tells it from a later one.
+    /// The `stop` sender of the marked server, which tells it from a later one.
     stop: watch::Sender<bool>,
     /// Dropped after the mark is cleared, which wakes the waiting spawns.
     _done: watch::Sender<()>,
@@ -1007,9 +1009,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         End::stopped()
     }
 
-    /// Writes the server directory, the broker's `config` and the agent's secret file,
+    /// Creates the server directory, writes the broker's `config` and the agent's secret file,
     /// and describes the container, which runs `command` from the image with the ID `image`.
-    /// The error is a message for the broker.
+    /// The error is a message for the broker. A directory left under the server's name is one.
     fn prepare(
         &self,
         definition: &Definition,

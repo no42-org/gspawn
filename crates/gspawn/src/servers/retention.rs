@@ -5,7 +5,7 @@
 
 //! How long an ended server stays, and the sweep that drops it.
 
-use super::{Entry, Shared, Table, container_ref};
+use super::{Dropping, Entry, Shared, Table, container_ref};
 use crate::console::Consoles;
 use crate::containers::Containers;
 use std::io;
@@ -56,37 +56,51 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// Docker does not remove its container. Docker refuses that for a running container,
     /// which may still use the server's directory.
     /// A name can hold a new server by the time the sweep acts on it, so each step checks
-    /// under the lock that the entry is still the server it found.
+    /// under the lock that the entry is still the server it found. While Docker removes a
+    /// server's container, the server is marked as a spawn's drop marks it, so a spawn of
+    /// its name waits.
     async fn sweep(&self) {
-        let unchecked: Vec<(String, String, watch::Sender<bool>)> = self
-            .lock()
-            .iter()
-            .filter(|(_, entry)| {
-                // A spawn that drops the server removes its container itself.
-                entry.dropping.is_none()
-                    && (entry.retention.as_ref()).is_some_and(|r| !r.container_removed)
-            })
-            .map(|(name, entry)| {
-                let container = container_ref(&entry.record);
-                (name.clone(), container, entry.stop.clone())
-            })
+        let needs_removal = |entry: &Entry<K::Console>| {
+            // A spawn that drops the server removes its container itself.
+            entry.dropping.is_none()
+                && (entry.retention.as_ref()).is_some_and(|r| !r.container_removed)
+        };
+        let unchecked: Vec<String> = (self.lock().iter())
+            .filter(|(_, entry)| needs_removal(entry))
+            .map(|(name, _)| name.clone())
             .collect();
-        for (name, container, stop) in unchecked {
+        for name in unchecked {
+            // A record that names no container gives the container's name, `gspawn-<name>`.
+            // Under a name that a spawn freed meanwhile, that is the container of the new
+            // server. The mark keeps the name with this server until the removal is over.
+            let (dropping, container) = {
+                let mut table = self.lock();
+                let Some(entry) = table.get_mut(&name).filter(|e| needs_removal(e)) else {
+                    continue;
+                };
+                let (done, mark) = watch::channel(());
+                entry.dropping = Some(mark);
+                let dropping = Dropping {
+                    shared: self,
+                    name: &name,
+                    stop: entry.stop.clone(),
+                    _done: done,
+                };
+                (dropping, container_ref(&entry.record))
+            };
             let removed = self.containers.remove(&container).await;
             if let Err(e) = &removed {
                 tracing::debug!(server = %name, error = %e, "the container of an ended server stays");
             }
-            if let Some(retention) = self
-                .lock()
-                .get_mut(&name)
-                .filter(|e| e.stop.same_channel(&stop))
-                .and_then(|e| e.retention.as_mut())
+            if let Some(retention) = (self.lock().get_mut(&name)).and_then(|e| e.retention.as_mut())
             {
                 match removed {
                     Ok(()) => retention.container_removed = true,
                     Err(_) => retention.since = Instant::now(),
                 }
             }
+            // Takes the table lock, so it goes after the lock above.
+            drop(dropping);
         }
         let keep = self.options.keep_ended;
         let is_due = |entry: &Entry<K::Console>| {

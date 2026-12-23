@@ -766,6 +766,28 @@ async fn let_others_run() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_spawn_of_a_failed_name_waits_while_the_sweep_removes_its_container() {
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("match-1").await;
+    rig.containers.hold_remove(true);
+    tokio::time::sleep(SWEEP_EVERY).await;
+    // The task's own removal, then the sweep's, which is held.
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let again = spawn_task(&rig, "match-1");
+    let_others_run().await;
+    assert!(!again.is_finished());
+    assert_eq!(
+        rig.calls(is_remove).len(),
+        2,
+        "no removal by the spawn while the sweep's runs"
+    );
+    rig.containers.hold_remove(false);
+    let fresh = again.await.unwrap().unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    assert_eq!(rig.servers.attach().0.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_spawns_of_a_failed_name_drop_it_once() {
     let mut rig = Rig::new().await;
     rig.fail_before_ready("match-1").await;

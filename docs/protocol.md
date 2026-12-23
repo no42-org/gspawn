@@ -441,6 +441,7 @@ A setting sent with its default value differs from a setting left out.
 A `spawn` onto the name of a `failed` server waits until that server's task is over, at most 30 seconds, so its reply can come later than at once.
 Only one `spawn` at a time drops a failed server.
 A second `spawn` of that name waits for the first, then decides again.
+A `spawn` also waits while the agent's retention sweep removes the container of that failed server.
 The 30 seconds count for each spawn that drops.
 A spawn that waited for another spawn's drop and then drops the server itself waits again, so a reply can take longer than 30 seconds when several spawns of one failed name arrive together.
 Two `spawn` requests with one name that arrive at the same moment create one server.

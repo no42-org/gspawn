@@ -70,6 +70,11 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
                 .await
                 .map(|server| ReplyBody::Spawn { server }),
             Call::Stop { name } => servers.stop(&name).await.map(|()| ReplyBody::Stop),
+            // Served in a later commit.
+            Call::Purge { .. } => Err(gspawn_protocol::ProtocolError {
+                code: gspawn_protocol::ErrorCode::UnknownRequest,
+                message: "no such request: purge".into(),
+            }),
             Call::Command { name, command } => servers
                 .command(&name, &command)
                 .await

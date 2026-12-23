@@ -490,6 +490,19 @@
           "type": "object"
         },
         {
+          "description": "The ended server is gone, with its container and its files.",
+          "properties": {
+            "kind": {
+              "const": "purge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "What the server's console printed in answer to the command.",
           "properties": {
             "kind": {
@@ -583,6 +596,23 @@
             },
             "type": {
               "const": "stop",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Delete an ended server now, with its container, its files and its place in the list.\nSends no event. A server that has not ended answers `not_ready`.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "purge",
               "type": "string"
             }
           },

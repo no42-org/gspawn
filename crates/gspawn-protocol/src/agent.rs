@@ -80,6 +80,8 @@ pub enum ReplyBody {
     Spawn { server: Server },
     /// The server has stopped, or had already ended.
     Stop,
+    /// The ended server is gone, with its container and its files.
+    Purge,
     /// What the server's console printed in answer to the command.
     Command { output: String },
     /// What the server reports about itself.
@@ -215,6 +217,14 @@ mod tests {
         assert_wire(
             result(2, ReplyBody::Stop),
             json!({"type": "reply", "id": 2, "result": {"kind": "stop"}}),
+        );
+    }
+
+    #[test]
+    fn purge_reply_wire_format() {
+        assert_wire(
+            result(2, ReplyBody::Purge),
+            json!({"type": "reply", "id": 2, "result": {"kind": "purge"}}),
         );
     }
 

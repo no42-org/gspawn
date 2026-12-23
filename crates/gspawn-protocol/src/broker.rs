@@ -56,6 +56,9 @@ pub enum Call {
     Spawn { spec: Spawn },
     /// Stop a server. Succeeds for a server that has already ended.
     Stop { name: String },
+    /// Delete an ended server now, with its container, its files and its place in the list.
+    /// Sends no event. A server that has not ended answers `not_ready`.
+    Purge { name: String },
     /// Run one console command on a ready server and return its output.
     Command { name: String, command: String },
     /// Read what a ready server reports about itself.
@@ -73,7 +76,9 @@ pub enum Call {
 }
 
 /// The `type` of each `Call`. Every `Call` wire test goes through `parse`, which keeps this complete.
-const CALLS: [&str; 6] = ["list", "spawn", "stop", "command", "status", "logs"];
+const CALLS: [&str; 7] = [
+    "list", "spawn", "stop", "purge", "command", "status", "logs",
+];
 
 /// What a `spawn` asks for: the server's spec and the text of its config file.
 /// Debug redacts `config`.
@@ -217,7 +222,9 @@ impl Call {
                     "a setting value must be 1 to 64 bytes of visible ASCII",
                 ),
             ],
-            Call::Stop { name } | Call::Status { name } => &[(is_server_ref(name), NAME_LIMIT)],
+            Call::Stop { name } | Call::Purge { name } | Call::Status { name } => {
+                &[(is_server_ref(name), NAME_LIMIT)]
+            }
             Call::Command { name, command } => &[
                 (is_server_ref(name), NAME_LIMIT),
                 (
@@ -422,6 +429,17 @@ mod tests {
     }
 
     #[test]
+    fn purge_request_wire_format() {
+        let call = Call::Purge {
+            name: "duel-1".into(),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "purge", "id": 1, "name": "duel-1"}),
+        );
+    }
+
+    #[test]
     fn logs_limits_lines_and_name() {
         for lines in [0, 1001] {
             let reply = answer(&json!({"type": "logs", "id": 9, "name": "duel-1", "lines": lines}));
@@ -493,9 +511,10 @@ mod tests {
     }
 
     #[test]
-    fn stop_command_and_status_take_a_name() {
+    fn stop_purge_command_and_status_take_a_name() {
         for (kind, extra) in [
             ("stop", json!({})),
+            ("purge", json!({})),
             ("status", json!({})),
             ("command", json!({"command": "status"})),
         ] {

@@ -2695,3 +2695,67 @@ async fn a_claimed_port_stays_out_of_the_record_and_from_other_servers() {
             .is_none()
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_answers_success_when_a_spawn_takes_the_name_before_its_reply() {
+    let mut rig = Rig::new().await;
+    fail_with_the_removal_held(&mut rig, "match-1").await;
+    // The spawn asks first, so it wakes first when the server's task is over. It drops
+    // the failed server and puts a live one under the name before the stop looks again.
+    let again = spawn_task(&rig, "match-1");
+    let_others_run().await;
+    let servers = rig.servers.clone();
+    let stop = tokio::spawn(async move { servers.stop("match-1").await });
+    let_others_run().await;
+    assert!(!again.is_finished() && !stop.is_finished());
+    rig.containers.hold_remove(false);
+    let fresh = again.await.unwrap().unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    stop.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_leaves_a_failed_server_that_a_spawn_drops() {
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("match-1").await;
+    rig.containers.hold_remove(true);
+    let again = spawn_task(&rig, "match-1");
+    // The task's own removal, then the spawn's, which is held.
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    tokio::time::sleep(SWEEP_EVERY).await;
+    let_others_run().await;
+    assert_eq!(
+        rig.calls(is_remove).len(),
+        2,
+        "the sweep asks for no removal"
+    );
+    assert!(!again.is_finished());
+    assert_eq!(rig.servers.attach().0.len(), 1);
+    rig.containers.hold_remove(false);
+    let fresh = again.await.unwrap().unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    assert_eq!(rig.servers.attach().0.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_does_not_drop_a_failed_server_that_a_spawn_drops() {
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("match-1").await;
+    // The sweep removes the container, so the server is due once `KEEP` has passed.
+    tokio::time::sleep(SWEEP_EVERY).await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    rig.containers.hold_remove(true);
+    let again = spawn_task(&rig, "match-1");
+    settle(|| rig.calls(is_remove).len() == 3).await;
+    tokio::time::sleep(KEEP + SWEEP_EVERY).await;
+    let_others_run().await;
+    assert_eq!(
+        rig.servers.attach().0.len(),
+        1,
+        "the failed server is still listed"
+    );
+    assert!(rig.servers.attach().0[0].status.state == ServerState::Failed);
+    rig.containers.hold_remove(false);
+    let fresh = again.await.unwrap().unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+}

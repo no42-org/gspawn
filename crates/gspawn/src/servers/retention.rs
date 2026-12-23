@@ -61,7 +61,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     /// its name waits.
     async fn sweep(&self) {
         let needs_removal = |entry: &Entry<K::Console>| {
-            // A spawn that drops the server removes its container itself.
+            // A spawn or a purge that drops the server removes its container itself.
             entry.dropping.is_none()
                 && (entry.retention.as_ref()).is_some_and(|r| !r.container_removed)
         };

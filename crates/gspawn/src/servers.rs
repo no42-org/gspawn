@@ -341,6 +341,71 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         }
     }
 
+    /// Deletes an ended server now, with its container, its files and its place in the list.
+    /// Sends no event. Returns when the server is gone, which can take up to `STOP_TIMEOUT`
+    /// while the server's task finishes its end.
+    /// `unknown_server` for a name no server holds. `not_ready` for a server that has not
+    /// ended. `internal` when its container or its files cannot be removed, and then the
+    /// server stays listed as it was.
+    pub async fn purge(&self, name: &str) -> Result<(), ProtocolError> {
+        let shared = &self.shared;
+        // Each round decides under one lock. A marked server is being removed by the sweep, or
+        // dropped by a spawn or another purge. That can leave it in place, take it out, or put
+        // a new server under the name. So the purge waits for the mark to close, then decides
+        // again.
+        let (dropping, container) = loop {
+            let mut mark = {
+                let mut table = shared.lock();
+                let entry = table.get_mut(name).ok_or_else(unknown_server)?;
+                let state = &entry.record.server.status.state;
+                if !ended(state) {
+                    let message = format!("the server is {}", state_name(state));
+                    return Err(error(ErrorCode::NotReady, message));
+                }
+                match &entry.dropping {
+                    Some(mark) => mark.clone(),
+                    None => {
+                        let (done, mark) = watch::channel(());
+                        entry.dropping = Some(mark);
+                        let dropping = Dropping {
+                            shared,
+                            name,
+                            stop: entry.stop.clone(),
+                            _done: done,
+                        };
+                        break (dropping, container_ref(&entry.record));
+                    }
+                }
+            };
+            while mark.changed().await.is_ok() {}
+        };
+        let removed = shared.remove_ended_container(name, &dropping.stop, &container);
+        if !removed.await {
+            let message = "cannot remove the container of the server";
+            return Err(error(ErrorCode::Internal, message));
+        }
+        // Under the lock, because the files are named after the server. The mark kept the
+        // name with this server, and the check makes sure the files removed are its own.
+        let dropped = {
+            let mut table = shared.lock();
+            let ours = table
+                .get(name)
+                .is_some_and(|e| e.stop.same_channel(&dropping.stop));
+            if ours {
+                shared.drop_ended(&mut table, name)
+            } else {
+                Ok(())
+            }
+        };
+        // Takes the table lock, so it goes after the lock above.
+        drop(dropping);
+        dropped.map_err(|e| {
+            tracing::warn!(server = %name, error = %e.kind(), "cannot remove the files of a purged server");
+            let message = format!("cannot remove the files of the server: {}", e.kind());
+            error(ErrorCode::Internal, message)
+        })
+    }
+
     /// Runs one console command on a ready server and returns its output.
     pub async fn command(&self, name: &str, command: &str) -> Result<String, ProtocolError> {
         let console = self.shared.ready_console(name)?;
@@ -448,8 +513,8 @@ struct Entry<T> {
     stop: watch::Sender<bool>,
     /// `None` while the server has not ended.
     retention: Option<Retention>,
-    /// Set while a spawn drops this failed server, or while the sweep removes the container
-    /// of this ended server. It closes when that ends.
+    /// Set while a spawn drops this failed server, while a purge drops this ended server, or
+    /// while the sweep removes the container of this ended server. It closes when that ends.
     dropping: Option<watch::Receiver<()>>,
 }
 
@@ -861,15 +926,15 @@ enum Placed {
     /// may have left this container. The caller drops it: it removes the container, then
     /// places again. The entry is marked until the last sender, held by the caller, goes.
     Drop(watch::Sender<bool>, String, watch::Sender<()>),
-    /// Another spawn drops the failed server of the name, or the sweep removes its container.
-    /// Wait until this closes, then place again.
+    /// Another spawn or a purge drops the server of the name, or the sweep removes its
+    /// container. Wait until this closes, then place again.
     Wait(watch::Receiver<()>),
 }
 
-/// The drop of a failed server that one spawn runs, or the removal of an ended server's
-/// container by the sweep. When it goes, on success, on failure or in a panic, the mark leaves
-/// the server's entry if the entry is still there, and every spawn that waits on the mark
-/// decides again.
+/// The drop of a failed server that one spawn runs, the drop of an ended server that one purge
+/// runs, or the removal of an ended server's container by the sweep. When it goes, on success,
+/// on failure or in a panic, the mark leaves the server's entry if the entry is still there,
+/// and every spawn or purge that waits on the mark decides again.
 struct Dropping<'a, C: Containers, K: Consoles> {
     shared: &'a Shared<C, K>,
     name: &'a str,

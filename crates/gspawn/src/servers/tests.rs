@@ -3022,3 +3022,218 @@ async fn logs_of_a_server_whose_container_is_gone_come_from_its_server_log() {
     rig.containers.vanish("c1");
     assert_eq!(rig.servers.logs(&name, 50).await.unwrap(), ["saved"]);
 }
+
+/// Starts a purge of `name` in its own task.
+fn purge_task(rig: &Rig, name: &str) -> tokio::task::JoinHandle<Result<(), ProtocolError>> {
+    let (servers, name) = (rig.servers.clone(), name.to_owned());
+    tokio::spawn(async move { servers.purge(&name).await })
+}
+
+/// The record, the directory, the secret and the server log of `name`.
+fn purged_files(rig: &Rig, name: &str) -> [PathBuf; 4] {
+    let (record, dir) = files(rig, name);
+    let secret = rig.root.path().join(format!("secrets/{name}.cfg"));
+    let log = Store::open(rig.root.path()).unwrap().log_path(name);
+    [record, dir, secret, log]
+}
+
+/// Purges the ended server `name`, which left the `container`, and checks that it is gone
+/// with its container and its files and that no event was sent.
+async fn purge_drops(rig: &mut Rig, name: &str, container: &str) {
+    let secret = rig.root.path().join(format!("secrets/{name}.cfg"));
+    std::fs::write(&secret, "rcon_password x").unwrap();
+    let files = purged_files(rig, name);
+    for file in &files {
+        assert!(file.exists(), "{}", file.display());
+    }
+    rig.servers.purge(name).await.unwrap();
+    assert!(rig.servers.attach().0.iter().all(|s| s.spec.name != name));
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert!(
+        rig.calls(is_remove)
+            .ends_with(&[Call::Remove(container.into())])
+    );
+    assert!(rig.quiet());
+}
+
+/// Spawns `spec(name)`, stops it once it is ready and waits until its task has removed its
+/// container. The events up to `stopped` are taken.
+async fn stopped_server(rig: &mut Rig, name: &str) {
+    rig.ready(name).await;
+    rig.servers.stop(name).await.unwrap();
+    rig.until(ServerState::Stopped).await;
+    settle(|| rig.calls(is_remove).len() == 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_drops_a_stopped_server() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    purge_drops(&mut rig, "k1", "c1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_drops_a_crashed_server() {
+    let mut rig = Rig::new().await;
+    rig.ready("k1").await;
+    rig.containers.exit("c1", 1);
+    rig.until(ServerState::Crashed).await;
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    purge_drops(&mut rig, "k1", "c1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_drops_a_failed_server() {
+    let mut rig = Rig::new().await;
+    // Its container stays, because the task's removal fails.
+    rig.fail_before_ready("k1").await;
+    purge_drops(&mut rig, "k1", "c1").await;
+    assert_eq!(rig.calls(is_remove).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_of_a_live_server_is_not_ready() {
+    let mut rig = Rig::new().await;
+    rig.ready("ready-1").await;
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(spec("starting-1")).await.unwrap();
+    rig.until(ServerState::Starting).await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(spec("fetching-1")).await.unwrap();
+    rig.containers.place(Some("s-lost00000001"));
+    rig.reopen().await;
+    let removals = rig.calls(is_remove).len();
+    for (name, state) in [
+        ("fetching-1", "fetching"),
+        ("starting-1", "starting"),
+        ("ready-1", "ready"),
+        ("s-lost00000001", "unmanaged"),
+    ] {
+        let refused = rig.servers.purge(name).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotReady, "{name}");
+        assert_eq!(refused.message, format!("the server is {state}"));
+    }
+    assert_eq!(rig.servers.attach().0.len(), 4);
+    assert_eq!(rig.calls(is_remove).len(), removals);
+    for name in ["starting-1", "ready-1"] {
+        assert!(files(&rig, name).1.exists(), "{name}");
+    }
+    assert!(files(&rig, "fetching-1").0.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_of_an_unknown_name_is_unknown_server() {
+    let rig = Rig::new().await;
+    let refused = rig.servers.purge("k1").await;
+    assert_eq!(error_code(refused), ErrorCode::UnknownServer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_fails_when_docker_keeps_the_container() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    let secret = rig.root.path().join("secrets/k1.cfg");
+    std::fs::write(&secret, "rcon_password x").unwrap();
+    rig.containers.fail_removes(1);
+    let refused = rig.servers.purge("k1").await;
+    assert_eq!(error_code(refused), ErrorCode::Internal);
+    let (servers, _) = rig.servers.attach();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].status.state, ServerState::Stopped);
+    let files = purged_files(&rig, "k1");
+    for file in &files {
+        assert!(file.exists(), "{}", file.display());
+    }
+    // The failed purge left no mark, so a second one does not wait.
+    rig.servers.purge("k1").await.unwrap();
+    assert!(rig.servers.attach().0.is_empty());
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_waits_for_the_sweep() {
+    let mut rig = Rig::new().await;
+    // The task's removal fails, so the sweep removes the container.
+    rig.fail_before_ready("k1").await;
+    rig.containers.hold_remove(true);
+    tokio::time::sleep(SWEEP_EVERY).await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let purge = purge_task(&rig, "k1");
+    let_others_run().await;
+    assert!(!purge.is_finished());
+    assert_eq!(
+        rig.calls(is_remove).len(),
+        2,
+        "no removal by the purge while the sweep's runs"
+    );
+    rig.containers.hold_remove(false);
+    purge.await.unwrap().unwrap();
+    assert!(rig.servers.attach().0.is_empty());
+    assert!(!files(&rig, "k1").0.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_after_a_spawn_took_the_name() {
+    let mut rig = Rig::new().await;
+    rig.fail_before_ready("k1").await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.containers.hold_remove(true);
+    let again = spawn_task(&rig, "k1");
+    // The task's own removal, then the spawn's, which is held.
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let purge = purge_task(&rig, "k1");
+    let_others_run().await;
+    assert!(!purge.is_finished());
+    rig.containers.hold_remove(false);
+    let fresh = again.await.unwrap().unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    let refused = purge.await.unwrap().unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotReady);
+    assert_eq!(refused.message, "the server is fetching");
+    let (servers, _) = rig.servers.attach();
+    assert_eq!(servers, [fresh]);
+    assert_eq!(rig.record("k1").server.status.state, ServerState::Fetching);
+    assert_eq!(rig.calls(is_remove).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_purges_of_one_name() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    rig.containers.hold_remove(true);
+    let first = purge_task(&rig, "k1");
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    let second = purge_task(&rig, "k1");
+    let_others_run().await;
+    rig.containers.hold_remove(false);
+    first.await.unwrap().unwrap();
+    if let Err(e) = second.await.unwrap() {
+        assert_eq!(e.code, ErrorCode::UnknownServer);
+    }
+    assert!(rig.servers.attach().0.is_empty());
+    assert!(!files(&rig, "k1").0.exists());
+    // The task's removal, then one by the first purge.
+    assert_eq!(rig.calls(is_remove).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purged_name_takes_a_new_spawn() {
+    let mut rig = Rig::new().await;
+    stopped_server(&mut rig, "k1").await;
+    rig.servers.purge("k1").await.unwrap();
+    let other = Spawn {
+        config: "map other\n".into(),
+        ..spec("k1")
+    };
+    let fresh = rig.servers.spawn(other).await.unwrap();
+    assert_eq!(fresh.status.state, ServerState::Fetching);
+    rig.until(ServerState::Ready).await;
+    let config = std::fs::read_to_string(rig.config_file("k1")).unwrap();
+    assert_eq!(config, "map other\n");
+}

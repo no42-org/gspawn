@@ -3,7 +3,7 @@
 This is the contract between a gspawn agent and its broker.
 It describes protocol version 0.5.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
-The broker sends the requests `list`, `spawn`, `stop`, `command`, `status` and `logs`.
+The broker sends the requests `list`, `spawn`, `stop`, `purge`, `command`, `status` and `logs`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
 [Changes in 0.5](#changes-in-05) lists what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
@@ -295,6 +295,7 @@ The retention time is 4 hours by default, and `--keep-ended-hours` on `gspawn ru
 Then the agent drops the server: it removes the record, the server directory and the server log, and the server leaves the list.
 The agent sends no event for that.
 A broker that is away for longer than the retention time does not learn how the server ended.
+A [purge](#purge) drops an ended server before its retention time is over.
 
 The retention time counts while the agent runs.
 It starts when the server ends, and it starts over for every ended server when the agent restarts.
@@ -318,7 +319,7 @@ It may hold a running match, so the agent leaves it running.
 - It counts toward `max_servers`.
 - It takes `stop` and `logs` and nothing else.
 - Its name is taken. A `spawn` of that name is refused with `name_conflict`, whatever the spec.
-- `command` and `status` answer `not_ready`.
+- `command`, `status` and `purge` answer `not_ready`.
 - When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`.
 - Then the agent drops the server from its list.
 - When its container exits by itself, the agent sends one `server_state` event with `crashed`.
@@ -517,6 +518,34 @@ Take the final state from the event or from `list`.
 `stop` on an `unmanaged` server kills its container.
 See [Unmanaged servers](#unmanaged-servers).
 
+### purge
+
+`purge` deletes the ended server with the given `name` now, without waiting for the retention time.
+
+```json
+{"type": "purge", "id": 6, "name": "match-7"}
+```
+
+```json
+{"type": "reply", "id": 6, "result": {"kind": "purge"}}
+```
+
+It works for a server in `stopped`, `crashed` or `failed`.
+Any other state answers `not_ready`, and the message names the state.
+The agent removes the server's container when Docker still has one.
+Then it deletes the server's directory, its server log, its record and its place in the list.
+The reply comes when the server is gone.
+No event follows.
+A server that has just ended may still be finishing its end, so `purge` waits for that first, at most 30 seconds.
+
+While the agent's retention sweep removes the server's container, or a `spawn` drops a `failed` server of that name, `purge` waits for that to end.
+Then it decides again.
+The server may still be there, or a new server may hold the name, which then answers `not_ready`.
+When Docker refuses to remove the container, or the agent cannot delete the files, the answer is `internal` and the server stays listed as it was.
+A later `purge` can try again.
+A `purge` of a name the agent does not hold answers `unknown_server`.
+Read it as success, as for `stop`.
+
 ### command
 
 `command` runs one console command on the `ready` server with the given `name` and returns what the console printed.
@@ -612,7 +641,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `settings` | At most 32 members. May be left out. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
-| `name` of a `stop`, `command`, `status` or `logs` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
+| `name` of a `stop`, `purge`, `command`, `status` or `logs` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
 | `lines` | 1 to 1000. May be left out, which means 50. |
 
@@ -627,7 +656,7 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `server_limit` | The servers that have not ended, `unmanaged` ones included, number `max_servers` already. |
 | `name_conflict` | The name of a `spawn` is held by a server with another spec, or by an `unmanaged` server. |
 | `unknown_server` | The agent has no server with this name. |
-| `not_ready` | The server is not `ready`. The message names its state. |
+| `not_ready` | The server is not `ready`, or for a `purge` it has not ended. The message names its state. |
 | `timeout` | A `command` or `status` got no answer from the game server in time, and the command may still have run. Or a `stop` found that the server has not ended yet, and the stop continues. |
 | `console_locked` | The game server refused the agent's console password. |
 
@@ -785,6 +814,8 @@ A broker must in turn protect the agents.
   A `spawn` of that name with the same spec returns the ended server and starts nothing.
   With another spec it is `name_conflict`.
   Pick a fresh name for each new match.
+  Or `purge` the ended server first, which frees its name at once.
+- Read `unknown_server` from a `purge` as success. The server is gone.
 - Treat `log_tail`, `output` and `message` as untrusted text.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
@@ -835,6 +866,7 @@ The version check does not catch such a break, because it compares majors only.
 - New request `logs` with the members `name` and `lines`, and its reply `logs` with the member `lines`.
 - The agent saves a container's whole log as the server log when a server ends. The end's `server_state` event comes after that.
 - An `unmanaged` server takes `logs` too.
+- New request `purge` with the member `name`, and its reply `purge`. It deletes an ended server now.
 
 ## Changes in 0.4
 

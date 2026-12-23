@@ -70,11 +70,7 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
                 .await
                 .map(|server| ReplyBody::Spawn { server }),
             Call::Stop { name } => servers.stop(&name).await.map(|()| ReplyBody::Stop),
-            // Served in a later commit.
-            Call::Purge { .. } => Err(gspawn_protocol::ProtocolError {
-                code: gspawn_protocol::ErrorCode::UnknownRequest,
-                message: "no such request: purge".into(),
-            }),
+            Call::Purge { name } => servers.purge(&name).await.map(|()| ReplyBody::Purge),
             Call::Command { name, command } => servers
                 .command(&name, &command)
                 .await
@@ -196,6 +192,22 @@ mod tests {
         let outcome = agent.handle(Request { id: 3, call }).await;
         assert!(
             matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::UnknownServer),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_purge_request_is_answered_by_the_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(root.path()).await;
+        spawn(&agent).await;
+        let call = Call::Purge {
+            name: "match-7".into(),
+        };
+        let outcome = agent.handle(Request { id: 2, call }).await;
+        // The server is known, and has not ended.
+        assert!(
+            matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::NotReady),
             "{outcome:?}"
         );
     }

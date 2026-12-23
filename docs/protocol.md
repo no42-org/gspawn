@@ -406,7 +406,7 @@ The image carries the definition of the game as a label.
 Host name, game type, map rotation and join password belong there.
 The agent's port and console password override anything `config` sets, at start.
 The agent never logs `config`.
-It deletes the config file when the server ends.
+It deletes the config file when the server ends, unless a directory on the way is a link, as [Packages](packages.md) says for `config_path`.
 
 The agent does not filter `config`.
 A config must not set `net_port` or `rconpassword` after the start, and must not run `net_restart`.

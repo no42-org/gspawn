@@ -170,6 +170,8 @@ pub(super) fn plan(
         }
         let label = labelled.server.as_deref();
         if !labelled.running {
+            // Also an older exited container of a name whose record claims another one. It goes
+            // without a copy of its log.
             if !label.is_some_and(|label| unreadable.iter().any(|stem| stem == label)) {
                 strays.push(labelled.container_id.clone());
             }

@@ -3635,3 +3635,17 @@ async fn an_exited_container_of_an_unreadable_record_stays() {
     assert!(rig.reopen().await.is_empty());
     assert!(rig.calls(is_remove).is_empty());
 }
+
+#[test]
+fn the_config_file_that_prepare_writes_is_the_one_its_end_deletes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let dir = store.create_server_dir("k1", None).unwrap();
+    for relative in ["baseoa/server.cfg", "./baseoa/server.cfg", "server.cfg"] {
+        let relative = Path::new(relative);
+        write_config(&dir, relative, CONFIG, None).unwrap();
+        assert!(dir.join(relative).exists(), "{}", relative.display());
+        store.remove_config("k1", relative).unwrap();
+        assert!(!dir.join(relative).exists(), "{}", relative.display());
+    }
+}

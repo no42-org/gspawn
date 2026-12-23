@@ -172,18 +172,28 @@ impl Store {
     /// Deletes the config file the agent wrote into a server's directory, at `relative` below
     /// it, and never touches a file outside that directory. A link in place of the file is
     /// removed itself. A link in place of a directory on the way is an error, and the file
-    /// stays. A missing file or directory is not an error. `InvalidInput` when `relative`
-    /// is absolute or holds `..`.
+    /// stays. A missing file or directory is not an error. `relative` is read as the package
+    /// parser reads `config_path`: a `.` component is skipped, and an absolute path or one
+    /// with `..` is `InvalidInput`.
     pub fn remove_config(&self, name: &str, relative: &Path) -> io::Result<()> {
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
+        let leaves = |part: &Component<'_>| {
+            matches!(
+                part,
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir
+            )
+        };
+        if relative.components().any(|part| leaves(&part)) {
             let message = "the config path is absolute or leaves the server directory";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         }
-        // The game wrote this directory, and the agent may delete as root. The walk is not
-        // raced, because the server's container has exited when its config file goes.
+        let relative: PathBuf = (relative.components())
+            .filter(|part| *part != Component::CurDir)
+            .collect();
+        // The game wrote this directory, and the agent may delete as root. Mostly the walk is
+        // not raced, because the server's container has exited when its config file goes.
+        // The exception is an ended record found at start beside a running container of its
+        // name. That game can swap a directory for a link between the check and the unlink,
+        // and then a file of the config's name in a directory outside is unlinked.
         let mut at = self.servers.join(name);
         for part in relative.parent().into_iter().flat_map(Path::components) {
             at.push(part);
@@ -198,7 +208,7 @@ impl Store {
             }
         }
         // Removing a link removes the link, not what it points to.
-        missing_is_ok(fs::remove_file(self.servers.join(name).join(relative)))
+        missing_is_ok(fs::remove_file(self.servers.join(name).join(&relative)))
     }
 
     /// Where the server log of a server is kept: `<name>.log` beside its record.
@@ -614,6 +624,11 @@ mod tests {
         store.remove_config("s-one", CONFIG_PATH.as_ref()).unwrap();
         assert!(!server_dir.join(CONFIG_PATH).exists());
         assert!(server_dir.join("baseoa/qconsole.log").exists());
+        // The package parser takes a leading `./`, so this does too.
+        std::fs::write(server_dir.join(CONFIG_PATH), "set g_password x").unwrap();
+        let dotted = format!("./{CONFIG_PATH}");
+        store.remove_config("s-one", dotted.as_ref()).unwrap();
+        assert!(!server_dir.join(CONFIG_PATH).exists());
     }
 
     #[test]

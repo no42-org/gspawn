@@ -365,15 +365,8 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 match &entry.dropping {
                     Some(mark) => mark.clone(),
                     None => {
-                        let (done, mark) = watch::channel(());
-                        entry.dropping = Some(mark);
-                        let dropping = Dropping {
-                            shared,
-                            name,
-                            stop: entry.stop.clone(),
-                            _done: done,
-                        };
-                        break (dropping, container_ref(&entry.record));
+                        let container = container_ref(&entry.record);
+                        break (Dropping::mark(shared, name, entry), container);
                     }
                 }
             };
@@ -942,6 +935,21 @@ struct Dropping<'a, C: Containers, K: Consoles> {
     stop: watch::Sender<bool>,
     /// Dropped after the mark is cleared, which wakes the waiting spawns.
     _done: watch::Sender<()>,
+}
+
+impl<'a, C: Containers, K: Consoles> Dropping<'a, C, K> {
+    /// Marks `entry`, the table entry of the server `name`, and returns the guard that
+    /// clears the mark. The caller holds the table lock.
+    fn mark(shared: &'a Shared<C, K>, name: &'a str, entry: &mut Entry<K::Console>) -> Self {
+        let (done, mark) = watch::channel(());
+        entry.dropping = Some(mark);
+        Dropping {
+            shared,
+            name,
+            stop: entry.stop.clone(),
+            _done: done,
+        }
+    }
 }
 
 impl<C: Containers, K: Consoles> Drop for Dropping<'_, C, K> {

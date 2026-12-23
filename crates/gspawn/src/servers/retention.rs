@@ -11,7 +11,6 @@ use crate::containers::Containers;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 /// How often the agent looks for ended servers to drop.
@@ -78,15 +77,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 let Some(entry) = table.get_mut(&name).filter(|e| needs_removal(e)) else {
                     continue;
                 };
-                let (done, mark) = watch::channel(());
-                entry.dropping = Some(mark);
-                let dropping = Dropping {
-                    shared: self,
-                    name: &name,
-                    stop: entry.stop.clone(),
-                    _done: done,
-                };
-                (dropping, container_ref(&entry.record))
+                let container = container_ref(&entry.record);
+                (Dropping::mark(self, &name, entry), container)
             };
             let removed = self.containers.remove(&container).await;
             if let Err(e) = &removed {

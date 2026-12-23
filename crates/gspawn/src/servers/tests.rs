@@ -2917,6 +2917,22 @@ async fn an_unmanaged_server_with_a_kept_record_leaves_its_log_when_it_ends() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_log_file_left_under_a_free_name_is_not_taken_over() {
+    let mut rig = Rig::new().await;
+    // As when the record of an ended server became unreadable and its log stayed.
+    let log = Store::open(rig.root.path()).unwrap().log_path("k1");
+    std::fs::write(&log, "an earlier server\n").unwrap();
+    let name = rig.ready("k1").await;
+    rig.containers.set_log(vec!["the new server".into()]);
+    rig.servers.stop(&name).await.unwrap();
+    assert_eq!(server_log(&rig, &name).as_deref(), Some("the new server\n"));
+    assert_eq!(
+        rig.servers.logs(&name, 50).await.unwrap(),
+        ["the new server"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn logs_of_a_ready_server_come_from_docker() {
     let mut rig = Rig::new().await;
     let name = rig.ready("k1").await;

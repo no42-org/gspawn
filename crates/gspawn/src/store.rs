@@ -237,6 +237,11 @@ impl Store {
         self.meta.join(format!("{name}.log"))
     }
 
+    /// Deletes the server log of a server. A missing file is not an error.
+    pub fn remove_log(&self, name: &str) -> io::Result<()> {
+        missing_is_ok(fs::remove_file(self.log_path(name)))
+    }
+
     /// The last `lines` lines of a server log, oldest first, each made printable.
     /// Reads at most the last 1 MiB of the file and returns at most 256 KiB of line text.
     /// The oldest lines are dropped to fit. A missing file has no lines.
@@ -278,7 +283,7 @@ impl Store {
     pub fn remove(&self, name: &str) -> io::Result<()> {
         missing_is_ok(fs::remove_dir_all(self.servers.join(name)))?;
         self.remove_secret(name)?;
-        missing_is_ok(fs::remove_file(self.log_path(name)))?;
+        self.remove_log(name)?;
         // Last, because the record is what tells the agent that the server has files.
         missing_is_ok(fs::remove_file(self.meta.join(format!("{name}.json"))))
     }

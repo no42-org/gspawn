@@ -546,6 +546,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 
     /// Decides a spawn under one lock of the table, by the server its name holds, as
     /// `Placed` says. A new server is saved, listed and published before the lock goes.
+    /// A server log left under the name is deleted before, so the new server never shows it.
     /// A failed server is dropped by one spawn at a time, which marks its entry. Another spawn
     /// of the name gets `Placed::Wait` while the mark is there.
     /// `dropped` is the `stop` sender of the failed server whose container the caller has
@@ -616,6 +617,16 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             package: None,
             config: Some(spawn.config.clone()),
         };
+        // A server keeps the first log saved for it, so a log left under the name would be
+        // taken for this server's. One stays when the record of an ended server became
+        // unreadable. Under the lock, as the files of a dropped server are.
+        self.store.remove_log(&spawn.name).map_err(|e| {
+            let message = format!(
+                "cannot delete the server log left under the name: {}",
+                e.kind()
+            );
+            error(ErrorCode::Internal, message)
+        })?;
         // After `drop_ended`, a failed save leaves the name free and sends no event for the
         // dropped server.
         self.store.save(&record).map_err(|e| {

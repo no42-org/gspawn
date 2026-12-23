@@ -73,7 +73,7 @@ The agent also reads the labels of the images on the box at each connect to a br
 
 ## Keys
 
-Every key in this table is required.
+Every key in this table is required, except `artifacts`.
 The agent refuses a definition with an unknown key.
 The keys `name`, `version`, `image`, `content_dir`, `required_files` and `allowed_files` are unknown.
 The image's name and tag give the name and the version.
@@ -90,6 +90,7 @@ It never repeats what the label says.
 | **`user`** | string | `uid:gid`, both numbers, and neither is 0. The container runs as this user when the agent runs as root. Otherwise it runs as the agent's own user. |
 | **`data_dir`** | string | Absolute path in the container. The server's own directory on the box is mounted here read-write. |
 | **`config_path`** | string | Relative path below `data_dir` that names a file, with no `..`. The agent writes the broker's `config` text there before the start, and deletes the file when the server ends. It leaves the file when a directory on the way is a link. It also leaves it for a server listed as `unmanaged` whose definition the agent cannot read, until the server is dropped. |
+| **`artifacts`** | array of strings | Optional. Globs for the files the server leaves behind, relative to the server directory. At most 16. See "Artifacts". |
 | **`agent_config_mount`** | string | Absolute path in the container. The agent mounts the per-server password file here, read-only. The file holds the line from `password_line`. The path must exist in the image, because the root file system is read-only. |
 | **`ready_command`** | string | A console command, not empty. The agent sends it once a second after the container starts. The server is `ready` when it answers without an error. |
 | **`quit_command`** | string | A console command, not empty. A stop of a `ready` server sends it and waits 10 seconds before it kills the container. A server that is still `starting` is killed at once. |
@@ -136,6 +137,28 @@ A value never reads as an option of the engine, because it does not start with a
 A `spawn` with a setting the definition does not declare, or with a value the setting does not take, ends as `failed` with `setting_not_allowed`.
 The message names the setting.
 
+## Artifacts
+
+The key `artifacts` lists globs for the files a server leaves behind, such as logs and demos.
+A definition without it has no artifacts.
+Each glob is relative to the server directory and uses `/`.
+A glob is split at `/`.
+The component `**` matches zero or more components, but at the end of a glob it matches one or more.
+So `demos/**` matches `demos/a/b` and not `demos`.
+In any other component `*` matches any run of characters and `?` matches exactly one.
+Both match a leading dot.
+Every other character stands for itself.
+There are no classes and no escapes.
+
+The agent refuses a definition with a glob that is empty, starts with `/`, has a `..` component or an empty component, holds `**` beside other characters, holds a control character or is longer than 255 bytes.
+It also refuses a list of more than 16 globs.
+
+The agent follows no link below the server directory, so a link is never an artifact.
+An artifact is named by its path below the server directory, with `/`, for example `baseoa/games.log`.
+The agent adds the server's log, which is what the container wrote to its output, under the name `server.log`.
+A file of the game with that name at the top of the server directory is left out.
+The config file is deleted when the server ends, so it is never an artifact.
+
 ## What the agent decides
 
 The definition does not set any of this.
@@ -160,6 +183,7 @@ ports = { first = 27960, last = 27999 }
 user = "10001:10001"
 data_dir = "/data"
 config_path = "baseoa/server.cfg"
+artifacts = ["baseoa/games.log"]
 agent_config_mount = "/usr/lib/openarena-server/baseoa/gspawn.cfg"
 ready_command = "echo gspawn-ready"
 quit_command = "quit"

@@ -39,6 +39,8 @@ The login's `registry` must be spelled as the host of the trusted prefix, port i
 For the prefix `registry.example.org:5000/games` that is `registry.example.org:5000`.
 An image that is on the box is used without a pull and without a login.
 The login is kept in memory only.
+A login the registry refuses fails the pull below that prefix, like any failed pull, so the package can then come from a later prefix.
+On a link started with `--insecure`, the login crosses the network in plain text, as the agent's own credential does.
 After an agent restart, a pull waits until the broker has welcomed the agent.
 `docker pull` and `docker load` by hand still work.
 

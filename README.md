@@ -306,6 +306,7 @@ Use `--tls-cert <file> --tls-key <file>` to serve HTTPS.
 Use `--uploads <dir>` to receive uploads into `<dir>`, which it creates when missing.
 Use `--registry-login <registry>` to send one registry login in every welcome.
 It reads the user from `GSPAWN_REGISTRY_USER` and the password from `GSPAWN_REGISTRY_PASSWORD`, and exits with status 2 when either is unset or empty.
+Without `--tls-cert`, the login crosses the network in plain text, so use a login that guards nothing or stay on one machine.
 Ticket numbers start at 1 with each start of the broker, so a second run writes over the files of an earlier run in the same directory.
 The upload URL names the scheme and the address the broker listens on, so listen on an address the agent can reach.
 

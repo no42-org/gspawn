@@ -215,14 +215,23 @@ mod tests {
         });
         let (_, mut events) = agent.attach().await;
         spawn(&agent).await;
-        loop {
-            let Event::ServerState { server } = events.recv().await.unwrap() else {
-                continue;
-            };
-            if server.status.state == ServerState::Starting {
-                break;
+        let starting = async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::ServerState { server })
+                        if server.status.state == ServerState::Starting =>
+                    {
+                        return;
+                    }
+                    // A lagged receiver skips events, and the next ones still come.
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("the events ended"),
+                }
             }
-        }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), starting)
+            .await
+            .expect("the server reaches starting");
         let pulls: Vec<_> = (containers.calls().into_iter())
             .filter(|call| matches!(call, FakeCall::Pull(..)))
             .collect();

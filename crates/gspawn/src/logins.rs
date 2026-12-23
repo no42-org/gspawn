@@ -226,6 +226,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_over_long_registry_is_ignored() {
+        // Hosts of 4097 and 4096 bytes, both trusted, so only the length decides.
+        let long = format!("{}.test", "x".repeat(4092));
+        let exact = format!("{}.test", "x".repeat(4091));
+        let logins = Logins::new(vec![long.clone(), exact.clone()]);
+        logins.welcomed(vec![login(&long, "u", "p"), login(&exact, "u", "p")]);
+        assert_eq!(logins.for_image(&format!("{long}/a:1")).await, None);
+        assert!(logins.for_image(&format!("{exact}/a:1")).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_valid_login_after_an_invalid_one_for_its_host_is_used() {
+        let logins = logins();
+        logins.welcomed(vec![
+            login("registry.test", "", "p"),
+            login("registry.test", "second", "p"),
+        ]);
+        assert_eq!(logins.for_image(ARENA).await.unwrap().username, "second");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_first_login_for_a_host_wins() {
         let logins = logins();
         logins.welcomed(vec![

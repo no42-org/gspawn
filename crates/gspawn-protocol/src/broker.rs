@@ -60,10 +60,20 @@ pub enum Call {
     Command { name: String, command: String },
     /// Read what a ready server reports about itself.
     Status { name: String },
+    /// The newest lines of a server's log, in any state.
+    /// While the server has a container they come from Docker, afterwards from the
+    /// server log the agent saved when it ended.
+    /// A server with neither, such as one in `fetching`, answers with an empty list.
+    Logs {
+        name: String,
+        /// How many lines to return, 1 to 1000. Left out, 50.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<u32>,
+    },
 }
 
 /// The `type` of each `Call`. Every `Call` wire test goes through `parse`, which keeps this complete.
-const CALLS: [&str; 5] = ["list", "spawn", "stop", "command", "status"];
+const CALLS: [&str; 6] = ["list", "spawn", "stop", "command", "status", "logs"];
 
 /// What a `spawn` asks for: the server's spec and the text of its config file.
 /// Debug redacts `config`.
@@ -213,6 +223,13 @@ impl Call {
                 (
                     (1..=1024).contains(&command.len()) && !has_control(command),
                     "command must be 1 to 1024 bytes without control characters",
+                ),
+            ],
+            Call::Logs { name, lines } => &[
+                (is_server_ref(name), NAME_LIMIT),
+                (
+                    lines.is_none_or(|n| (1..=1000).contains(&n)),
+                    "lines must be 1 to 1000",
                 ),
             ],
         };
@@ -381,6 +398,53 @@ mod tests {
         assert_wire(
             request(4, call),
             json!({"type": "status", "id": 4, "name": "match-7"}),
+        );
+    }
+
+    #[test]
+    fn logs_request_wire_format() {
+        let call = Call::Logs {
+            name: "duel-1".into(),
+            lines: None,
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "logs", "id": 1, "name": "duel-1"}),
+        );
+        let call = Call::Logs {
+            name: "duel-1".into(),
+            lines: Some(200),
+        };
+        assert_wire(
+            request(1, call),
+            json!({"type": "logs", "id": 1, "name": "duel-1", "lines": 200}),
+        );
+    }
+
+    #[test]
+    fn logs_limits_lines_and_name() {
+        for lines in [0, 1001] {
+            let reply = answer(&json!({"type": "logs", "id": 9, "name": "duel-1", "lines": lines}));
+            assert_eq!(
+                reply.outcome,
+                Outcome::Error(ProtocolError {
+                    code: ErrorCode::BadRequest,
+                    message: "bad logs request: lines must be 1 to 1000".into(),
+                }),
+                "{lines}"
+            );
+        }
+        for lines in [1, 1000] {
+            let frame = json!({"type": "logs", "id": 9, "name": "duel-1", "lines": lines});
+            assert!(BrokerMessage::parse(&frame.to_string()).is_ok(), "{lines}");
+        }
+        let reply = answer(&json!({"type": "logs", "id": 9, "name": "s/1"}));
+        assert_eq!(
+            reply.outcome,
+            Outcome::Error(ProtocolError {
+                code: ErrorCode::BadRequest,
+                message: format!("bad logs request: {NAME_LIMIT}"),
+            })
         );
     }
 

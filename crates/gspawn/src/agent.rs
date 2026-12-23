@@ -75,6 +75,11 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
                 .await
                 .map(|output| ReplyBody::Command { output }),
             Call::Status { name } => servers.status(&name).await.map(ReplyBody::Status),
+            // Served in the next commit.
+            Call::Logs { .. } => Err(gspawn_protocol::ProtocolError {
+                code: gspawn_protocol::ErrorCode::UnknownRequest,
+                message: "no such request: logs".into(),
+            }),
         };
         match body {
             Ok(body) => Outcome::Result(body),

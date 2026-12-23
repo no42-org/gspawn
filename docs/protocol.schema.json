@@ -519,6 +519,26 @@
             "kind"
           ],
           "type": "object"
+        },
+        {
+          "description": "The newest lines of the server's log, oldest first, each cleaned as `log_tail` is.\nEmpty when the server has no log.",
+          "properties": {
+            "kind": {
+              "const": "logs",
+              "type": "string"
+            },
+            "lines": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "lines"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -601,6 +621,32 @@
             },
             "type": {
               "const": "status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The newest lines of a server's log, in any state.\nWhile the server has a container they come from Docker, afterwards from the\nserver log the agent saved when it ended.\nA server with neither, such as one in `fetching`, answers with an empty list.",
+          "properties": {
+            "lines": {
+              "description": "How many lines to return, 1 to 1000. Left out, 50.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "logs",
               "type": "string"
             }
           },
@@ -840,5 +886,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.4"
+  "x-protocol-version": "0.5"
 }

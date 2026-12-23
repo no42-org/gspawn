@@ -15,7 +15,7 @@ use crate::containers::{
 };
 use crate::packages::{self, Definition, Registries, ResolveError, SettingRefusal};
 use crate::printable::printable;
-use crate::store::{Record, Store};
+use crate::store::{Record, StopReason, Store};
 use futures_util::FutureExt;
 use gspawn_protocol::{
     EndReason, ErrorCode, Event, GameStatus, ProtocolError, Server, ServerState, ServerStatus,
@@ -824,7 +824,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             Some(code) => (End::crashed(None), code),
             None => {
                 kill(&self.containers, container, name, &mut exit).await;
-                (End::stopped(EndReason::Requested), None)
+                (End::stopped(StopReason::Requested), None)
             }
         };
         if let Some(mut record) = kept {
@@ -878,10 +878,10 @@ struct Exit {
 
 impl End {
     /// The end of a server that stopped as asked, for `reason`.
-    fn stopped(reason: EndReason) -> End {
+    fn stopped(reason: StopReason) -> End {
         End {
             state: ServerState::Stopped,
-            reason: Some(reason),
+            reason: Some(reason.into()),
             message: None,
             exit: None,
         }
@@ -989,7 +989,7 @@ impl<C: Containers, K: Consoles> Drop for Dropping<'_, C, K> {
 /// What ended the start probe.
 enum Probe {
     Exited(Option<i64>),
-    Stop(EndReason),
+    Stop(StopReason),
     Ready,
     TimedOut,
 }
@@ -1014,7 +1014,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
 
     /// Resolves once this server is to stop, with the reason: `requested` once a stop is asked
     /// for, `lifetime` at the deadline. A stop asked for wins when both hold.
-    async fn asked_to_stop(&mut self) -> EndReason {
+    async fn asked_to_stop(&mut self) -> StopReason {
         let deadline = self.deadline;
         let lifetime = async move {
             match deadline {
@@ -1025,8 +1025,8 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         tokio::select! {
             biased;
             // The table keeps the sender while the server is listed, so the channel stays open.
-            _ = self.stop.wait_for(|asked| *asked) => EndReason::Requested,
-            () = lifetime => EndReason::Lifetime,
+            _ = self.stop.wait_for(|asked| *asked) => StopReason::Requested,
+            () = lifetime => StopReason::Lifetime,
         }
     }
 
@@ -1134,7 +1134,7 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         // A stop may have arrived while the pull finished, and the start below is not
         // raced against one. Only a runtime with several threads gets here with a stop.
         if *self.stop.borrow() {
-            return self.stopped_before_start(EndReason::Requested);
+            return self.stopped_before_start(StopReason::Requested);
         }
         let definition = package.definition;
         // The settings are checked before a port is taken, so a spawn the package never
@@ -1190,8 +1190,8 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     }
 
     /// The end of a server that was to stop, for `reason`, before it had a container.
-    fn stopped_before_start(&mut self, reason: EndReason) -> End {
-        self.record.stop_asked = Some(reason.clone());
+    fn stopped_before_start(&mut self, reason: StopReason) -> End {
+        self.record.stop_asked = Some(reason);
         End::stopped(reason)
     }
 
@@ -1305,9 +1305,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         container: &str,
         exit: &mut (impl Future<Output = Option<i64>> + Unpin),
         ready: bool,
-        reason: EndReason,
+        reason: StopReason,
     ) -> End {
-        self.record.stop_asked = Some(reason.clone());
+        self.record.stop_asked = Some(reason);
         self.record.server.status.state = ServerState::Stopping;
         // A stop goes on when the save fails.
         let _ = self.shared.commit(&self.record);

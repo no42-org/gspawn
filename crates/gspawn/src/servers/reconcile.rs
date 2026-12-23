@@ -15,7 +15,7 @@ use super::{End, ended};
 use crate::containers::Labelled;
 use crate::packages::Definition;
 use crate::printable::printable;
-use crate::store::Record;
+use crate::store::{Record, StopReason};
 use gspawn_protocol::{
     EndReason, Server, ServerSpec, ServerState, ServerStatus, is_server_name, unmanaged_name,
 };
@@ -28,7 +28,7 @@ pub(super) enum Found {
     /// Watched again.
     Ready(String),
     /// Its stop had begun, for this reason. The container is killed.
-    Stopping(String, EndReason),
+    Stopping(String, StopReason),
 }
 
 /// What happens to one server when the agent starts.
@@ -225,8 +225,8 @@ pub(super) fn carry_on(record: &Record, container: Option<&str>) -> Result<Found
     let state = &record.server.status.state;
     // A stop asked for wins over the state it met. One in `stopping` without a reason was
     // requested.
-    let stopping = (record.stop_asked.clone())
-        .or_else(|| (*state == ServerState::Stopping).then_some(EndReason::Requested));
+    let stopping = (record.stop_asked)
+        .or_else(|| (*state == ServerState::Stopping).then_some(StopReason::Requested));
     let container = container.map(str::to_owned);
     match (state, container, stopping) {
         (_, Some(container), Some(reason)) => Ok(Found::Stopping(container, reason)),

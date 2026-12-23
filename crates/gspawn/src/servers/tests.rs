@@ -7,7 +7,7 @@ use super::fakes::{Call, FakeConsoles, FakeContainers, GAME};
 use super::retention::SWEEP_EVERY;
 use super::*;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
-use crate::store::{Packaged, Record};
+use crate::store::{Packaged, Record, StopReason};
 use gspawn_protocol::{EndReason, ErrorCode, Player, ServerSpec, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1063,7 +1063,7 @@ async fn stop_while_ready_asks_to_quit_then_waits() {
     assert_eq!(stopped.status.exit_code, None);
     assert!(rig.calls(is_kill).is_empty());
     assert_eq!(rig.calls(is_remove), [Call::Remove("c1".into())]);
-    assert_eq!(rig.record(&name).stop_asked, Some(EndReason::Requested));
+    assert_eq!(rig.record(&name).stop_asked, Some(StopReason::Requested));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1091,7 +1091,7 @@ async fn stop_while_fetching_cancels_without_a_container() {
     assert_eq!(stopped.status.reason, Some(EndReason::Requested));
     assert!(rig.calls(is_start).is_empty());
     let record = rig.record(&name);
-    assert_eq!(record.stop_asked, Some(EndReason::Requested));
+    assert_eq!(record.stop_asked, Some(StopReason::Requested));
     assert_eq!(record.server, stopped);
 }
 
@@ -1855,7 +1855,7 @@ async fn a_fetching_server_with_a_stop_asked_for_ends_stopped_at_a_restart() {
     let mut rig = Rig::new().await;
     let mut record = stored("match-1", ServerState::Fetching, None);
     record.config = Some(CONFIG.into());
-    record.stop_asked = Some(EndReason::Requested);
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let listed = rig.reopen().await;
     assert_eq!(listed[0].status.state, ServerState::Stopped);
@@ -1992,7 +1992,7 @@ async fn a_stopping_server_with_its_container_finishes_the_stop() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_asked = Some(EndReason::Requested);
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopping);
@@ -2008,7 +2008,7 @@ async fn a_stopping_server_without_its_container_is_stopped() {
     let mut rig = Rig::new().await;
     // A stop asked for while the server was ready, before its state changed.
     let mut record = stored(STORED, ServerState::Ready, None);
-    record.stop_asked = Some(EndReason::Requested);
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopped);
@@ -2285,7 +2285,7 @@ async fn a_stop_in_progress_waits_for_docker_after_an_outage_at_start() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_asked = Some(EndReason::Requested);
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     rig.containers.fail_lists(usize::MAX);
     rig.containers.fail_waits(4);
@@ -3254,7 +3254,7 @@ async fn assert_lifetime_end(rig: &mut Rig, name: &str) {
     let stopped = rig.until(ServerState::Stopped).await;
     assert_eq!(stopped.spec.name, name);
     assert_eq!(stopped.status.reason, Some(EndReason::Lifetime));
-    assert_eq!(rig.record(name).stop_asked, Some(EndReason::Lifetime));
+    assert_eq!(rig.record(name).stop_asked, Some(StopReason::Lifetime));
 }
 
 #[tokio::test(start_paused = true)]
@@ -3323,7 +3323,7 @@ async fn a_stop_before_the_deadline_keeps_its_reason() {
     rig.servers.stop("k1").await.unwrap();
     let stopped = rig.until(ServerState::Stopped).await;
     assert_eq!(stopped.status.reason, Some(EndReason::Requested));
-    assert_eq!(rig.record("k1").stop_asked, Some(EndReason::Requested));
+    assert_eq!(rig.record("k1").stop_asked, Some(StopReason::Requested));
 }
 
 #[tokio::test(start_paused = true)]
@@ -3361,7 +3361,7 @@ async fn a_restart_in_a_lifetime_stop_keeps_the_reason() {
     let mut rig = Rig::new().await;
     let container = rig.containers.place(Some(STORED));
     let mut record = stored(STORED, ServerState::Stopping, Some(&container));
-    record.stop_asked = Some(EndReason::Lifetime);
+    record.stop_asked = Some(StopReason::Lifetime);
     rig.save(&record);
     assert_eq!(rig.reopen().await[0].status.state, ServerState::Stopping);
     assert_lifetime_end(&mut rig, STORED).await;
@@ -3369,7 +3369,7 @@ async fn a_restart_in_a_lifetime_stop_keeps_the_reason() {
 
     let mut rig = Rig::new().await;
     let mut record = stored(STORED, ServerState::Stopping, None);
-    record.stop_asked = Some(EndReason::Lifetime);
+    record.stop_asked = Some(StopReason::Lifetime);
     rig.save(&record);
     let list = rig.reopen().await;
     assert_eq!(list[0].status.state, ServerState::Stopped);
@@ -3430,7 +3430,7 @@ async fn a_fetching_record_with_a_stop_asked_for_and_an_exited_container_fails()
     record.package = None;
     record.server.status.port = None;
     record.config = Some(CONFIG.into());
-    record.stop_asked = Some(EndReason::Requested);
+    record.stop_asked = Some(StopReason::Requested);
     rig.save(&record);
     let listed = rig.reopen().await;
     assert_eq!(listed[0].status.state, ServerState::Failed);

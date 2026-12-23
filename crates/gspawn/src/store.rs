@@ -25,9 +25,9 @@ pub struct Record {
     pub spec_digest: String,
     pub password: String,
     pub container_id: Option<String>,
-    /// Why a stop was asked for, `requested` or `lifetime`, from the moment it was.
+    /// Why a stop was asked for, from the moment it was.
     /// Tells a stop from a crash after a restart, and gives the end its reason.
-    pub stop_asked: Option<EndReason>,
+    pub stop_asked: Option<StopReason>,
     /// When the server reaches its lifetime, in Unix seconds, as the wall clock read at the
     /// spawn. `None` for a server without a limit.
     #[serde(default)]
@@ -40,6 +40,26 @@ pub struct Record {
     /// and when the server ends in `fetching`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<String>,
+}
+
+/// Why the agent stops a server. A record holds `"requested"` or `"lifetime"`.
+/// Any other value makes the record unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The broker sent `stop`.
+    Requested,
+    /// The server reached its `max_lifetime_secs`.
+    Lifetime,
+}
+
+impl From<StopReason> for EndReason {
+    fn from(reason: StopReason) -> EndReason {
+        match reason {
+            StopReason::Requested => EndReason::Requested,
+            StopReason::Lifetime => EndReason::Lifetime,
+        }
+    }
 }
 
 /// The package a server started from, as its record keeps it.
@@ -494,7 +514,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let mut r = record("s-one");
         store.save(&r).unwrap();
-        r.stop_asked = Some(EndReason::Requested);
+        r.stop_asked = Some(StopReason::Requested);
         store.save(&r).unwrap();
         let files: Vec<_> = std::fs::read_dir(dir.path().join("meta"))
             .unwrap()
@@ -502,6 +522,54 @@ mod tests {
             .collect();
         assert_eq!(files, ["s-one.json"]);
         assert_eq!(store.load(), (vec![r], vec![]));
+    }
+
+    /// `record("s-one")` as JSON, with `stop_asked` and `deadline` changed by `edit`.
+    fn record_json(edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Vec<u8> {
+        let mut json = serde_json::to_value(record("s-one")).unwrap();
+        edit(json.as_object_mut().unwrap());
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    #[test]
+    fn a_record_without_a_stop_or_a_deadline_loads_with_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let json = record_json(|r| {
+            r.remove("stop_asked");
+            r.remove("deadline");
+        });
+        std::fs::write(dir.path().join("meta/s-one.json"), json).unwrap();
+        let (records, unreadable) = store.load();
+        assert_eq!(unreadable, Vec::<String>::new());
+        assert_eq!(records[0].stop_asked, None);
+        assert_eq!(records[0].deadline, None);
+    }
+
+    #[test]
+    fn a_stop_is_read_as_requested_or_lifetime_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let meta = dir.path().join("meta/s-one.json");
+        for (value, read) in [
+            ("requested", Some(StopReason::Requested)),
+            ("lifetime", Some(StopReason::Lifetime)),
+        ] {
+            std::fs::write(
+                &meta,
+                record_json(|r| _ = r.insert("stop_asked".into(), value.into())),
+            )
+            .unwrap();
+            assert_eq!(store.load().0[0].stop_asked, read, "{value}");
+        }
+        for value in ["start_timeout", "unknown", "later"] {
+            std::fs::write(
+                &meta,
+                record_json(|r| _ = r.insert("stop_asked".into(), value.into())),
+            )
+            .unwrap();
+            assert_eq!(store.load(), (vec![], vec!["s-one".into()]), "{value}");
+        }
     }
 
     #[test]

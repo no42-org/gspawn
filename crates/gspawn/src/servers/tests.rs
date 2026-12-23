@@ -3235,6 +3235,31 @@ async fn a_directory_too_deep_to_walk_answers_internal() {
     );
 }
 
+/// Takes the files of the ended server `k1` in hand, then purges it and spawns `k1` again, as
+/// can happen while those files are walked. Leaves the new server live, or `ended` when asked.
+async fn files_of_k1_then_a_new_k1(rig: &mut Rig, ended: bool) -> EndedFiles {
+    stopped_server(rig, "k1").await;
+    let files = rig.servers.shared.ended_files("k1").unwrap();
+    rig.servers.purge("k1").await.unwrap();
+    rig.ready("k1").await;
+    if ended {
+        rig.servers.stop("k1").await.unwrap();
+        rig.until(ServerState::Stopped).await;
+    }
+    write_games_log(rig, "k1");
+    files
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_meets_a_new_server_of_its_name_is_unknown_server() {
+    for ended in [false, true] {
+        let mut rig = Rig::new().await;
+        let files = files_of_k1_then_a_new_k1(&mut rig, ended).await;
+        let read = rig.servers.shared.read_ended("k1", files, Artifacts::list);
+        assert_eq!(error_code(read.await), ErrorCode::UnknownServer, "{ended}");
+    }
+}
+
 /// Starts a purge of `name` in its own task.
 fn purge_task(rig: &Rig, name: &str) -> tokio::task::JoinHandle<Result<(), ProtocolError>> {
     let (servers, name) = (rig.servers.clone(), name.to_owned());

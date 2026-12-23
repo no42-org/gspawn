@@ -472,31 +472,15 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     /// each hashed now, and whether more matched. The globs come from the definition the
     /// server started with. A record without one this agent can read lists only the server log.
     /// `unknown_server` for a name no server holds. `not_ready` for a server that has not
-    /// ended. `internal` when a file cannot be read, or the server's directory is too deep or
-    /// holds too many entries.
+    /// ended, and also when a purge and a spawn put another server under the name while the
+    /// files were read. `internal` when a file cannot be read, or the server's directory is too
+    /// deep or holds too many entries.
     pub async fn artifacts(&self, name: &str) -> Result<(Vec<Artifact>, bool), ProtocolError> {
-        let definition = {
-            let table = self.shared.lock();
-            let record = &table.get(name).ok_or_else(unknown_server)?.record;
-            let state = &record.server.status.state;
-            if !ended(state) {
-                let message = format!("the server is {}", state_name(state));
-                return Err(error(ErrorCode::NotReady, message));
-            }
-            record.package.as_ref().map(|p| p.definition.clone())
-        };
-        let globs = definition
-            .and_then(|text| Definition::parse(&text).ok())
-            .map(|definition| definition.artifacts)
-            .unwrap_or_default();
-        let store = &self.shared.store;
-        let artifacts = Artifacts::new(store.server_dir(name), store.log_path(name), globs);
-        let listed = tokio::task::spawn_blocking(move || artifacts.list()).await;
-        let failed = match listed {
-            Ok(Ok(listing)) => return Ok(listing),
-            Ok(Err(e)) if is_walk_too_large(&e) => e.to_string(),
-            Ok(Err(e)) => e.kind().to_string(),
-            Err(_) => "the listing task failed".to_string(),
+        let files = self.shared.ended_files(name)?;
+        let failed = match self.shared.read_ended(name, files, Artifacts::list).await? {
+            Ok(listing) => return Ok(listing),
+            Err(e) if is_walk_too_large(&e) => e.to_string(),
+            Err(e) => e.kind().to_string(),
         };
         tracing::warn!(server = %name, error = %failed, "cannot list the artifacts");
         let message = format!("cannot list the artifacts: {failed}");
@@ -542,6 +526,13 @@ struct Shared<C: Containers, K: Consoles> {
     /// so `attach` finds each change either in its list or in its stream.
     table: Mutex<Table<K::Console>>,
     events: broadcast::Sender<Event>,
+}
+
+/// The files of one ended server, as the artifact requests read them.
+struct EndedFiles {
+    artifacts: Artifacts,
+    /// The `stop` sender of that server, which tells it from a later one of the same name.
+    stop: watch::Sender<bool>,
 }
 
 /// Every server by name.
@@ -876,6 +867,52 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let _ = self.events.send(Event::ServerState {
             server: server.clone(),
         });
+    }
+
+    /// The files of the ended server `name`, found under the lock.
+    /// `unknown_server` for a name no server holds. `not_ready` for a server that has not ended.
+    fn ended_files(&self, name: &str) -> Result<EndedFiles, ProtocolError> {
+        let table = self.lock();
+        let entry = table.get(name).ok_or_else(unknown_server)?;
+        let record = &entry.record;
+        let state = &record.server.status.state;
+        if !ended(state) {
+            let message = format!("the server is {}", state_name(state));
+            return Err(error(ErrorCode::NotReady, message));
+        }
+        let globs = (record.package.as_ref())
+            .and_then(|p| Definition::parse(&p.definition).ok())
+            .map(|definition| definition.artifacts)
+            .unwrap_or_default();
+        let artifacts = Artifacts::new(
+            self.store.server_dir(name),
+            self.store.log_path(name),
+            globs,
+        );
+        Ok(EndedFiles {
+            artifacts,
+            stop: entry.stop.clone(),
+        })
+    }
+
+    /// Runs `read` on `files` off the async threads, without a mark that would hold off a
+    /// purge. So a purge and a spawn can put another server under `name` meanwhile, and what
+    /// `read` saw may belong to that one: then `unknown_server`, as the server read is gone.
+    /// `internal` when the task that runs `read` fails.
+    async fn read_ended<T: Send + 'static>(
+        &self,
+        name: &str,
+        files: EndedFiles,
+        read: impl FnOnce(&Artifacts) -> io::Result<T> + Send + 'static,
+    ) -> Result<io::Result<T>, ProtocolError> {
+        let artifacts = files.artifacts;
+        let read = tokio::task::spawn_blocking(move || read(&artifacts)).await;
+        let table = self.lock();
+        let entry = table.get(name).filter(|e| e.stop.same_channel(&files.stop));
+        if !entry.is_some_and(|e| ended(&e.record.server.status.state)) {
+            return Err(unknown_server());
+        }
+        read.map_err(|_| error(ErrorCode::Internal, "the task that reads the files failed"))
     }
 
     /// The console of a ready server.

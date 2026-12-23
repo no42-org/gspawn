@@ -22,6 +22,8 @@ The agent does this today:
 - runs the Docker images below the registry prefixes the operator trusts, and reads the definition of a game from the image's label
 - lists the packages on the box in its `hello`
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
+- lists the files an ended server left, with size and SHA-256: what the globs of its package's `artifacts` match, and its server log
+- uploads one of those files to a URL the broker names, with HTTP PUT, and reports the size and SHA-256 it sent
 
 A package is a Docker image that carries its definition as a label.
 A server name is 1 to 63 characters from `a-z`, `0-9` and `-`.
@@ -68,9 +70,10 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    `t0ken` is a placeholder for the enrollment token.
    The dev broker accepts the same token for every enrollment until it stops.
    A real broker issues a token that works once.
+   `--uploads` names the directory for the files the agent uploads.
 
    ```sh
-   cargo run -p gspawn-devbroker -- --token t0ken
+   cargo run -p gspawn-devbroker -- --token t0ken --uploads /tmp/gspawn-uploads
    ```
 
    Expected output:
@@ -198,24 +201,55 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    }
    ```
 
-8. Read the log of the stopped server, then purge it.
+8. Read the log of the stopped server.
 
    ```text
    logs agent-1 demo 20
-   purge agent-1 demo
    ```
 
    `logs` prints the last 20 lines the server wrote, one per line.
    The agent saved them when the server ended.
-   `purge` answers `{"kind": "purge"}`, and the server is no longer in `list`.
 
-9. Check that no container is left.
+9. List the files the stopped server left, and upload one to the broker.
 
-   ```sh
-   docker ps -a --filter label=org.no42.gspawn.agent --format '{{.ID}}'
+   ```text
+   artifacts agent-1 demo
+   upload agent-1 demo server.log
    ```
 
-   Expected output: nothing.
+   Expected output, with the sizes and hashes of your run:
+
+   ```text
+   baseoa/games.log  0 bytes  sha256 <sha256>
+   server.log  5120 bytes  sha256 <sha256>
+   {
+     "kind": "upload"
+   }
+   received server.log of demo: 5120 bytes, sha256 <sha256>, in /tmp/gspawn-uploads/1-demo-server.log
+   agent-1: demo sent server.log: 5120 bytes, sha256 <sha256>
+     the received file has the reported sha256
+   ```
+
+   The sample package lists `baseoa/games.log`, the game log of OpenArena.
+   `server.log` is the server log the agent saved.
+   The broker writes each upload to `<ticket>-<server>-<artifact>` in its uploads directory.
+   Then it compares the file with the SHA-256 the agent reports in `upload_done`.
+
+10. Purge the server.
+
+    ```text
+    purge agent-1 demo
+    ```
+
+    `purge` answers `{"kind": "purge"}`, and the server is no longer in `list`.
+
+11. Check that no container is left.
+
+    ```sh
+    docker ps -a --filter label=org.no42.gspawn.agent --format '{{.ID}}'
+    ```
+
+    Expected output: nothing.
 
 The dev broker keeps credentials in memory only.
 After you restart it, the agent reconnects and the broker closes it with `unauthorized`.
@@ -236,6 +270,8 @@ After you stop the agent and start it again, it finds the running servers again 
 | `logs <agent_id> <name> [lines]` | Print the newest log lines of a server, 1 to 1000, 50 if left out. |
 | `cmd <agent_id> <name> <command...>` | Run a console command on a ready server. |
 | `status <agent_id> <name>` | Ask a ready server what it reports about itself. |
+| `artifacts <agent_id> <name>` | List the files an ended server left, one per line, with size and SHA-256. |
+| `upload <agent_id> <name> <artifact>` | Have the agent send one artifact of an ended server to this broker. Needs `--uploads`. The broker never prints the upload URL. |
 | `help` | Show the commands. |
 
 ### Options
@@ -262,6 +298,8 @@ The default config path is `/etc/gspawn/agent.toml`.
 `gspawn-devbroker` listens on `127.0.0.1:8787`.
 Use `--listen <addr>` to change that.
 Use `--tls-cert <file> --tls-key <file>` to serve HTTPS.
+Use `--uploads <dir>` to receive uploads into `<dir>`, which it creates when missing.
+The upload URL names the scheme and the address the broker listens on, so listen on an address the agent can reach.
 
 Set `GSPAWN_LOG` to change the agent's log level.
 The default is `info`.

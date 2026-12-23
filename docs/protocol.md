@@ -406,7 +406,9 @@ The image carries the definition of the game as a label.
 Host name, game type, map rotation and join password belong there.
 The agent's port and console password override anything `config` sets, at start.
 The agent never logs `config`.
-It deletes the config file when the server ends, unless a directory on the way is a link, as [Packages](packages.md) says for `config_path`.
+It deletes the config file when the server ends, with two exceptions.
+The file stays when a directory on the way is a link, as [Packages](packages.md) says for `config_path`.
+It also stays for a server listed as `unmanaged` whose definition the agent cannot read, until the server is dropped.
 
 The agent does not filter `config`.
 A config must not set `net_port` or `rconpassword` after the start, and must not run `net_restart`.
@@ -511,6 +513,8 @@ For a `ready` server, the 10 seconds of quit time come first, so the wait is 40 
 If the server has not ended by then, for example because Docker is down, the agent answers `timeout` with the message `the server has not ended yet, the stop continues`.
 The stop does go on.
 The agent sends the kill again every 5 seconds, and the end arrives as a `server_state` event.
+The agent also copies the server log before it reports the end.
+So a `stop` of a server with a very large log can answer `timeout` too, while the stop goes on.
 A broker that waits for a `stop` reply must wait longer than these 40 seconds.
 
 ```json
@@ -635,8 +639,13 @@ It is optional and defaults to 50.
 The lines are oldest first.
 Each is made printable and cut to 200 characters, as in `log_tail`.
 
-- Until the server has ended, the lines come from Docker's log of its container. A server without a container yet has no lines.
-- Once it has ended, they come from the server log. The agent saves that copy of the container's whole log when the server ends, before it reports the end. They also come from there when Docker no longer knows the container of a server that has not ended yet.
+- Until the server has ended, the lines come from Docker's log of its container.
+  A server without a container yet has no lines.
+  While Docker fails for another reason than not knowing the container, the answer is `internal`.
+- Once it has ended, they come from the server log.
+  The agent saves that copy of the container's whole log when the server ends, before it reports the end.
+  The copy has no size limit and stays in the state directory until the server is dropped, so that directory needs room for the logs of every ended server it keeps.
+  They also come from there when Docker no longer knows the container of a server that has not ended yet.
 - The lines never come from another server, such as an earlier container under the same name.
 - The agent reads at most the last MiB of the server log.
 - A reply holds at most 256 KiB of line text, from Docker's log as from the server log.
@@ -851,7 +860,8 @@ A broker must in turn protect the agents.
   With another spec it is `name_conflict`.
   Pick a fresh name for each new match.
   Or `purge` the ended server first, which frees its name at once.
-- Read `unknown_server` from a `purge` as success. The server is gone.
+- Read `unknown_server` from a `purge` as success.
+  The server is gone.
 - Treat `log_tail`, `output` and `message` as untrusted text.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
@@ -900,12 +910,18 @@ The version check does not catch such a break, because it compares majors only.
 ## Changes in 0.5
 
 - New request `logs` with the members `name` and `lines`, and its reply `logs` with the member `lines`.
-- The agent saves a container's whole log as the server log when a server ends. The end's `server_state` event comes after that.
+- The agent saves a container's whole log as the server log when a server ends.
+  The end's `server_state` event comes after that.
 - An `unmanaged` server takes `logs` too.
-- New request `purge` with the member `name`, and its reply `purge`. It deletes an ended server now.
-- `spawn` and the server spec gain the optional member `max_lifetime_secs`, 60 to 604800 and 43200 by default. It counts for the spec. A server that reaches it ends `stopped` with the new reason `lifetime`.
+- New request `purge` with the member `name`, and its reply `purge`.
+  It deletes an ended server now.
+- `spawn` and the server spec gain the optional member `max_lifetime_secs`, 60 to 604800 and 43200 by default.
+  It counts for the spec.
+  A server that reaches it ends `stopped` with the new reason `lifetime`.
 - The agent deletes the file at the package's `config_path` when a server ends.
 - At start the agent removes each exited container with its label that no record claims.
+- The record format changed, and there is no migration.
+  An agent of this version starts with an empty state directory.
 
 ## Changes in 0.4
 

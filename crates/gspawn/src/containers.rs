@@ -18,8 +18,12 @@ use bollard::query_parameters::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 /// The label that names the agent a container belongs to.
 pub const LABEL_AGENT: &str = "org.no42.gspawn.agent";
@@ -115,6 +119,14 @@ pub trait Containers: Send + Sync + 'static {
         container_id: &str,
         lines: usize,
     ) -> impl Future<Output = Result<Vec<String>, ContainerError>> + Send;
+    /// Writes everything the container wrote to stdout and stderr, as raw bytes in the order
+    /// Docker returns them and without timestamps, to a new file at `to` with mode 0600.
+    /// Replaces a file that is there. On an error no partial file is left at `to`.
+    fn save_log(
+        &self,
+        container_id: &str,
+        to: &Path,
+    ) -> impl Future<Output = Result<(), ContainerError>> + Send;
     /// Removes an exited container. A container that is gone is not an error.
     fn remove(&self, container_id: &str)
     -> impl Future<Output = Result<(), ContainerError>> + Send;
@@ -275,6 +287,28 @@ impl Containers for Docker {
         Ok(all[start..].iter().map(|line| printable(line)).collect())
     }
 
+    async fn save_log(&self, container_id: &str, to: &Path) -> Result<(), ContainerError> {
+        let docker = self.client()?;
+        let options = LogsOptionsBuilder::new().stdout(true).stderr(true).build();
+        // Beside the target, so the rename stays on one filesystem. Dropped on an error,
+        // which deletes it.
+        let dir = to.parent().unwrap_or(Path::new("."));
+        let mut file = NamedTempFile::new_in(dir).map_err(unwritten)?;
+        // Each chunk is written as it arrives, so the log is never held in memory whole.
+        let mut chunks = docker.logs(container_id, Some(options));
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(container_error)?;
+            file.write_all(&chunk.into_bytes()).map_err(unwritten)?;
+        }
+        let written = file.as_file();
+        written
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(unwritten)?;
+        written.sync_all().map_err(unwritten)?;
+        file.persist(to).map_err(|e| unwritten(e.error))?;
+        Ok(())
+    }
+
     async fn remove(&self, container_id: &str) -> Result<(), ContainerError> {
         let docker = self.client()?;
         match docker.remove_container(container_id, None).await {
@@ -359,6 +393,10 @@ fn container_error(error: DockerError) -> ContainerError {
         Some(404) => ContainerError::NotFound,
         _ => failed(error),
     }
+}
+
+fn unwritten(error: io::Error) -> ContainerError {
+    ContainerError::Failed(format!("cannot write the log file: {}", error.kind()))
 }
 
 fn failed(error: DockerError) -> ContainerError {

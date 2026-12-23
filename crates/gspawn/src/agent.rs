@@ -13,7 +13,7 @@ use crate::console::Consoles;
 use crate::containers::Containers;
 use crate::host::HostFacts;
 use crate::link::LinkPeer;
-use crate::servers::Servers;
+use crate::servers::{LOG_TAIL_LINES, Servers};
 
 /// The most servers the agent runs at once: the configured limit, else one per core.
 pub fn max_servers(config: &AgentConfig, host: &HostFacts) -> u32 {
@@ -75,11 +75,13 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
                 .await
                 .map(|output| ReplyBody::Command { output }),
             Call::Status { name } => servers.status(&name).await.map(ReplyBody::Status),
-            // Served in the next commit.
-            Call::Logs { .. } => Err(gspawn_protocol::ProtocolError {
-                code: gspawn_protocol::ErrorCode::UnknownRequest,
-                message: "no such request: logs".into(),
-            }),
+            Call::Logs { name, lines } => {
+                let lines = lines.map_or(LOG_TAIL_LINES, |n| n as usize);
+                servers
+                    .logs(&name, lines)
+                    .await
+                    .map(|lines| ReplyBody::Logs { lines })
+            }
         };
         match body {
             Ok(body) => Outcome::Result(body),
@@ -164,6 +166,31 @@ mod tests {
         // The server is known, and not ready yet.
         assert!(
             matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::NotReady),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_logs_request_is_answered_with_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent(root.path()).await;
+        spawn(&agent).await;
+        let call = Call::Logs {
+            name: "match-7".into(),
+            lines: None,
+        };
+        let outcome = agent.handle(Request { id: 2, call }).await;
+        assert!(
+            matches!(&outcome, Outcome::Result(ReplyBody::Logs { .. })),
+            "{outcome:?}"
+        );
+        let call = Call::Logs {
+            name: "match-8".into(),
+            lines: Some(1),
+        };
+        let outcome = agent.handle(Request { id: 3, call }).await;
+        assert!(
+            matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::UnknownServer),
             "{outcome:?}"
         );
     }

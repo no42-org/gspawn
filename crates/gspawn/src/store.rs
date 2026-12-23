@@ -5,11 +5,12 @@
 
 //! What the agent keeps about its servers in the state directory.
 
+use crate::printable::printable;
 use gspawn_protocol::{Server, is_server_ref};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -60,6 +61,11 @@ impl fmt::Debug for Record {
             .finish()
     }
 }
+
+/// The most of a server log that `log_tail` reads, from its end, in bytes.
+const LOG_TAIL_WINDOW: u64 = 1 << 20;
+/// The most line text that `log_tail` returns, in bytes.
+const LOG_TAIL_BYTES: usize = 256 << 10;
 
 /// The agent's files under the state directory.
 pub struct Store {
@@ -156,12 +162,54 @@ impl Store {
         missing_is_ok(fs::remove_file(self.secrets.join(format!("{name}.cfg"))))
     }
 
-    /// Deletes everything the store holds for a server: its directory, its secret and its
-    /// record. Missing pieces are not an error.
+    /// Where the server log of a server is kept: `<name>.log` beside its record.
+    /// The game cannot write there.
+    pub fn log_path(&self, name: &str) -> PathBuf {
+        self.meta.join(format!("{name}.log"))
+    }
+
+    /// The last `lines` lines of a server log, oldest first, each made printable.
+    /// Reads at most the last 1 MiB of the file and returns at most 256 KiB of line text.
+    /// The oldest lines are dropped to fit. A missing file has no lines.
+    pub fn log_tail(&self, name: &str, lines: usize) -> io::Result<Vec<String>> {
+        let mut file = match File::open(self.log_path(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            opened => opened?,
+        };
+        let start = file.metadata()?.len().saturating_sub(LOG_TAIL_WINDOW);
+        // From one byte earlier, which tells whether the window starts a line.
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let mut window = &bytes[..];
+        if start > 0 {
+            let first = window
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(window.len(), |i| i + 1);
+            window = &window[first..];
+        }
+        let mut tail = Vec::new();
+        let mut size = 0;
+        for line in String::from_utf8_lossy(window).lines().rev().take(lines) {
+            let line = printable(line);
+            size += line.len();
+            if size > LOG_TAIL_BYTES {
+                break;
+            }
+            tail.push(line);
+        }
+        tail.reverse();
+        Ok(tail)
+    }
+
+    /// Deletes everything the store holds for a server: its directory, its secret, its
+    /// server log and its record. Missing pieces are not an error.
     /// On an error the record is still there, so a later call can finish the work.
     pub fn remove(&self, name: &str) -> io::Result<()> {
         missing_is_ok(fs::remove_dir_all(self.servers.join(name)))?;
         self.remove_secret(name)?;
+        missing_is_ok(fs::remove_file(self.log_path(name)))?;
         // Last, because the record is what tells the agent that the server has files.
         missing_is_ok(fs::remove_file(self.meta.join(format!("{name}.json"))))
     }
@@ -256,6 +304,89 @@ mod tests {
         assert!(!server_dir.exists());
         assert!(!secret.exists());
         assert_eq!(store.load(), (vec![record("s-two")], vec![]));
+    }
+
+    #[test]
+    fn the_log_file_is_beside_the_record_and_is_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let log = store.log_path("s-one");
+        assert_eq!(
+            log,
+            std::path::absolute(dir.path())
+                .unwrap()
+                .join("meta/s-one.log")
+        );
+        store.save(&record("s-one")).unwrap();
+        std::fs::write(&log, "one\n").unwrap();
+        assert_eq!(store.load(), (vec![record("s-one")], vec![]));
+        store.remove("s-one").unwrap();
+        assert!(!log.exists());
+        assert_eq!(store.load(), (vec![], vec![]));
+    }
+
+    /// The store in `dir` with a log of `bytes` for the server `s-one`.
+    fn store_with_log(dir: &Path, bytes: &[u8]) -> Store {
+        let store = Store::open(dir).unwrap();
+        std::fs::write(store.log_path("s-one"), bytes).unwrap();
+        store
+    }
+
+    #[test]
+    fn log_tail_of_a_missing_log_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.log_tail("s-one", 50).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn log_tail_returns_the_newest_lines_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_log(dir.path(), b"a\nb\nc\n");
+        assert_eq!(store.log_tail("s-one", 2).unwrap(), ["b", "c"]);
+        let store = store_with_log(dir.path(), b"a\nb\nc");
+        assert_eq!(store.log_tail("s-one", 1).unwrap(), ["c"]);
+    }
+
+    #[test]
+    fn log_tail_makes_each_line_printable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_log(dir.path(), b"a\x1b[2Jb\n");
+        assert_eq!(store.log_tail("s-one", 1).unwrap(), ["a\\u{1b}[2Jb"]);
+    }
+
+    #[test]
+    fn log_tail_reads_only_the_last_mebibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        // Empty lines, so the cap on line text does not apply.
+        let mut log = b"old\n".repeat(2 << 20 >> 2);
+        log.extend(b"\n".repeat(1 << 20));
+        let store = store_with_log(dir.path(), &log);
+        let tail = store.log_tail("s-one", usize::MAX).unwrap();
+        assert_eq!(tail.len(), 1 << 20);
+        assert!(tail.iter().all(String::is_empty));
+
+        // A line cut by the start of the window is dropped.
+        let mut log = b"o".repeat((2 << 20) + 10);
+        log.extend(b"\n".repeat((1 << 20) - 10));
+        let store = store_with_log(dir.path(), &log);
+        let tail = store.log_tail("s-one", usize::MAX).unwrap();
+        assert_eq!(tail.len(), (1 << 20) - 11);
+        assert!(tail.iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn log_tail_drops_the_oldest_lines_past_256_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        // Lines of 4 digits and 196 euro signs, 592 bytes each.
+        let log: String = (0..1000)
+            .map(|i| format!("{i:04}{}\n", "€".repeat(196)))
+            .collect();
+        let store = store_with_log(dir.path(), log.as_bytes());
+        let tail = store.log_tail("s-one", 1000).unwrap();
+        assert_eq!(tail.len(), (256 << 10) / 592);
+        assert!(tail[0].starts_with(&format!("{:04}", 1000 - tail.len())));
+        assert!(tail.last().unwrap().starts_with("0999"));
     }
 
     #[test]

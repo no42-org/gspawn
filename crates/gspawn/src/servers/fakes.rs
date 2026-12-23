@@ -12,7 +12,7 @@ use crate::containers::{
 };
 use gspawn_protocol::GameStatus;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -48,6 +48,7 @@ pub enum Call {
     Wait(String),
     Kill(String),
     LogTail(String),
+    SaveLog(String),
     Remove(String),
     List,
 }
@@ -116,6 +117,8 @@ struct ContainersState {
     packaged: Step,
     /// `remove` waits while this is true.
     remove_held: watch::Sender<bool>,
+    /// `save_log` waits while this is true.
+    save_log_held: watch::Sender<bool>,
     /// The images on the box, by name.
     images: BTreeMap<String, Image>,
     /// The images a pull puts on the box, by name.
@@ -125,6 +128,8 @@ struct ContainersState {
     failed_kills: usize,
     failed_removes: usize,
     failed_lists: usize,
+    failed_log_tails: usize,
+    failed_save_logs: usize,
     /// The call, by method name, that panics.
     panics_on: Option<&'static str>,
     log: Vec<String>,
@@ -150,6 +155,7 @@ impl FakeContainers {
                 start: Step::new(),
                 packaged: Step::new(),
                 remove_held: watch::channel(false).0,
+                save_log_held: watch::channel(false).0,
                 images: BTreeMap::new(),
                 offered: BTreeMap::new(),
                 failed_images: 0,
@@ -157,6 +163,8 @@ impl FakeContainers {
                 failed_kills: 0,
                 failed_removes: 0,
                 failed_lists: 0,
+                failed_log_tails: 0,
+                failed_save_logs: 0,
                 panics_on: None,
                 log: vec!["log line".into()],
             })),
@@ -229,6 +237,11 @@ impl FakeContainers {
         self.lock().remove_held.send_replace(held);
     }
 
+    /// `save_log` waits while `held` is true, before it writes the file.
+    pub fn hold_save_log(&self, held: bool) {
+        self.lock().save_log_held.send_replace(held);
+    }
+
     /// The next `count` calls of `wait` fail as if the daemon were restarting.
     pub fn fail_waits(&self, count: usize) {
         self.lock().failed_waits = count;
@@ -248,6 +261,16 @@ impl FakeContainers {
     /// The next `count` calls of `list` fail as if the daemon were down.
     pub fn fail_lists(&self, count: usize) {
         self.lock().failed_lists = count;
+    }
+
+    /// The next `count` calls of `log_tail` fail as if the daemon were down.
+    pub fn fail_log_tails(&self, count: usize) {
+        self.lock().failed_log_tails = count;
+    }
+
+    /// The next `count` calls of `save_log` fail as if the daemon were down.
+    pub fn fail_save_log(&self, count: usize) {
+        self.lock().failed_save_logs = count;
     }
 
     /// A running container of `agent-1` that was there before the agent started,
@@ -330,6 +353,11 @@ impl ContainersState {
         self.labels.insert(id.clone(), server_label);
         self.agents.insert(id.clone(), agent_id.into());
         id
+    }
+
+    /// True while Docker knows the container: until it is removed or vanishes.
+    fn knows(&self, container_id: &str) -> bool {
+        (self.containers.get(container_id)).is_some_and(|c| *c.borrow() != Status::Gone)
     }
 }
 
@@ -453,8 +481,34 @@ impl Containers for FakeContainers {
         self.maybe_panic("log_tail");
         let mut state = self.lock();
         state.calls.push(Call::LogTail(container_id.into()));
+        if state.failed_log_tails > 0 {
+            state.failed_log_tails -= 1;
+            return Err(ContainerError::Failed("the daemon is down".into()));
+        }
+        if !state.knows(container_id) {
+            return Err(ContainerError::NotFound);
+        }
         let start = state.log.len().saturating_sub(lines);
         Ok(state.log[start..].to_vec())
+    }
+
+    /// Writes each line of `set_log` with a newline.
+    async fn save_log(&self, container_id: &str, to: &Path) -> Result<(), ContainerError> {
+        let (mut held, text): (_, String) = {
+            let mut state = self.lock();
+            state.calls.push(Call::SaveLog(container_id.into()));
+            if state.failed_save_logs > 0 {
+                state.failed_save_logs -= 1;
+                return Err(ContainerError::Failed("the daemon is down".into()));
+            }
+            if !state.knows(container_id) {
+                return Err(ContainerError::NotFound);
+            }
+            let text = state.log.iter().map(|line| format!("{line}\n")).collect();
+            (state.save_log_held.subscribe(), text)
+        };
+        let _ = held.wait_for(|held| !held).await;
+        std::fs::write(to, text).map_err(|e| ContainerError::Failed(e.kind().to_string()))
     }
 
     async fn remove(&self, container_id: &str) -> Result<(), ContainerError> {

@@ -52,7 +52,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a stop waits for the server to end before it answers `timeout`, counted from the
 /// request. A ready server has its `STOP_GRACE` on top.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most log lines kept from a container that ended.
+/// The most log lines kept from a container that ended, and the lines a `logs` request
+/// gets when it names no number.
 pub const LOG_TAIL_LINES: usize = 50;
 
 /// How often a starting server is asked whether it is ready.
@@ -234,6 +235,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 .insert(entry.record.server.spec.name.clone(), entry);
         }
         for (name, container) in removals {
+            shared.keep_log(&name, &container).await;
             if let Err(e) = shared.containers.remove(&container).await {
                 tracing::warn!(server = %name, error = %e, "cannot remove the container");
             }
@@ -349,6 +351,43 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
     pub async fn status(&self, name: &str) -> Result<GameStatus, ProtocolError> {
         let console = self.shared.ready_console(name)?;
         console.status().await.map_err(console_error)
+    }
+
+    /// The last `lines` lines of a server's log, oldest first, each made printable.
+    /// Works in every state. While the server has not ended and its record names its
+    /// container, they come from Docker. Otherwise, and when Docker no longer knows that
+    /// container, they come from the server log the agent saved at the end. Empty when
+    /// there is neither, as for a server in `fetching`. Never the lines of another server.
+    /// `internal` when Docker fails for another reason than not knowing the container, or
+    /// the server log cannot be read.
+    pub async fn logs(&self, name: &str, lines: usize) -> Result<Vec<String>, ProtocolError> {
+        let (has_ended, container) = {
+            let table = self.shared.lock();
+            let record = &table.get(name).ok_or_else(unknown_server)?.record;
+            (
+                ended(&record.server.status.state),
+                record.container_id.clone(),
+            )
+        };
+        if !has_ended {
+            // Not the container's name: a leftover container of an earlier server can hold it.
+            let Some(container) = container else {
+                return Ok(Vec::new());
+            };
+            match self.shared.containers.log_tail(&container, lines).await {
+                Ok(lines) => return Ok(lines),
+                // The server may have ended since, and its container be removed.
+                Err(ContainerError::NotFound) => {}
+                Err(e) => {
+                    let message = format!("cannot read the container log: {e}");
+                    return Err(error(ErrorCode::Internal, message));
+                }
+            }
+        }
+        self.shared.store.log_tail(name, lines).map_err(|e| {
+            let message = format!("cannot read the server log: {}", e.kind());
+            error(ErrorCode::Internal, message)
+        })
     }
 
     /// All servers now, and every state change after this moment, taken in one step.
@@ -637,11 +676,25 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         let container = container_ref(&record);
         let mut exit = pin!(exit_code(&self.containers, &container, name));
         kill(&self.containers, &container, name, &mut exit).await;
+        self.keep_log(name, &container).await;
         let message = "the agent failed while it ran the server";
         End::lost(&record.server.status.state, message).write_into(&mut record.server.status);
         self.forget_secrets(&mut record);
         // `commit` logs a failed save, and an end is published all the same.
         let _ = self.commit(&record);
+    }
+
+    /// Saves the whole log of the server's `container` as the server log of `name`, unless
+    /// the server has one already. A server keeps the first log saved for it.
+    /// A failure is logged as a warning, and the server then has no server log.
+    async fn keep_log(&self, name: &str, container: &str) {
+        let path = self.store.log_path(name);
+        if path.exists() {
+            return;
+        }
+        if let Err(e) = self.containers.save_log(container, &path).await {
+            tracing::warn!(server = %name, error = %e, "cannot save the server log");
+        }
     }
 
     /// Logs and sends one `server_state` event. The message of an end is printable already.
@@ -697,6 +750,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             }
         };
         if let Some(mut record) = kept {
+            self.keep_log(name, container).await;
             end.write_into(&mut record.server.status);
             record.server.status.exit_code = exit_code;
             self.forget_secrets(&mut record);
@@ -1175,9 +1229,14 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         Some(Exit { code, log_tail })
     }
 
-    /// Records and publishes how the server ended, then removes its container.
+    /// Keeps the server log, records and publishes how the server ended, then removes its
+    /// container. So a broker that sees the end can read the server log at once.
     /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
     async fn end(mut self, end: End) {
+        if let Some(container) = &self.record.container_id {
+            let name = &self.record.server.spec.name;
+            self.shared.keep_log(name, container).await;
+        }
         end.write_into(&mut self.record.server.status);
         self.shared.forget_secrets(&mut self.record);
         // `commit` logs a failed save, and an end is published all the same.

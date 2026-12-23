@@ -78,6 +78,9 @@ impl Containers for NoDocker {
     ) -> Result<Vec<String>, ContainerError> {
         Err(ContainerError::NotFound)
     }
+    async fn save_log(&self, _container_id: &str, _to: &Path) -> Result<(), ContainerError> {
+        Err(ContainerError::NotFound)
+    }
     async fn remove(&self, _container_id: &str) -> Result<(), ContainerError> {
         Ok(())
     }

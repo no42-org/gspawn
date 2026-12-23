@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.4.
+It describes protocol version 0.5.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
-The broker sends the requests `list`, `spawn`, `stop`, `command` and `status`.
+The broker sends the requests `list`, `spawn`, `stop`, `command`, `status` and `logs`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.4](#changes-in-04) lists what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
+[Changes in 0.5](#changes-in-05) lists what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -81,7 +81,7 @@ It states the agent's protocol version, ID, host facts, packages and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.4",
+  "protocol": "0.5",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -102,7 +102,7 @@ The broker accepts the hello with a `welcome`.
 It names the protocol version the broker speaks.
 
 ```json
-{"type": "welcome", "protocol": "0.4"}
+{"type": "welcome", "protocol": "0.5"}
 ```
 
 A 0.1 broker sends `{"type": "welcome"}` without `protocol`.
@@ -292,7 +292,7 @@ An ended server stays in the list for the retention time, and keeps its name.
 A `spawn` of that name returns the ended server for the same spec, and is `name_conflict` for another.
 A `failed` server is the exception: a `spawn` drops it and starts a new server.
 The retention time is 4 hours by default, and `--keep-ended-hours` on `gspawn run` sets it.
-Then the agent drops the server: it removes the record and the server directory, and the server leaves the list.
+Then the agent drops the server: it removes the record, the server directory and the server log, and the server leaves the list.
 The agent sends no event for that.
 A broker that is away for longer than the retention time does not learn how the server ended.
 
@@ -316,7 +316,7 @@ It also happens when the agent cannot read a server's saved definition after an 
 It may hold a running match, so the agent leaves it running.
 
 - It counts toward `max_servers`.
-- It takes `stop` and nothing else.
+- It takes `stop` and `logs` and nothing else.
 - Its name is taken. A `spawn` of that name is refused with `name_conflict`, whatever the spec.
 - `command` and `status` answer `not_ready`.
 - When it is stopped, the agent sends one `server_state` event with `stopped` and reason `requested`.
@@ -574,6 +574,32 @@ Every later `command` then fails with `console_locked`.
 `name`, `map` and `max_players`, and each player's `score` and `ping`, are left out when the server does not report them.
 `ping` is in milliseconds.
 
+### logs
+
+`logs` reads the newest lines of the log of the server with the given `name`.
+`lines` says how many, 1 to 1000.
+It is optional and defaults to 50.
+
+```json
+{"type": "logs", "id": 5, "name": "match-7", "lines": 200}
+```
+
+```json
+{"type": "reply", "id": 5, "result": {"kind": "logs", "lines": ["Opening IP socket: 0.0.0.0:27960", "Hunk_Clear: reset the hunk ok"]}}
+```
+
+`logs` works in every state, `unmanaged` included.
+The lines are oldest first.
+Each is made printable and cut to 200 characters, as in `log_tail`.
+
+- Until the server has ended, the lines come from Docker's log of its container. A server without a container yet has no lines.
+- Once it has ended, they come from the server log. The agent saves that copy of the container's whole log when the server ends, before it reports the end. They also come from there when Docker no longer knows the container of a server that has not ended yet.
+- The lines never come from another server, such as an earlier container under the same name.
+- The agent reads at most the last MiB of the server log and returns at most 256 KiB of line text. It leaves out the oldest lines to fit.
+
+The list is empty when the server has neither log.
+That covers a server in `fetching`, a server that ended before it had a container, and a server whose log the agent could not save.
+
 ### Limits
 
 The agent refuses a request with `bad_request` when a member breaks its limit.
@@ -586,8 +612,9 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `settings` | At most 32 members. May be left out. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
-| `name` of a `stop`, `command` or `status` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
+| `name` of a `stop`, `command`, `status` or `logs` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
 | `command` | 1 to 1024 bytes, no control character. |
+| `lines` | 1 to 1000. May be left out, which means 50. |
 
 ### Error codes
 
@@ -656,6 +683,9 @@ An event has no `id` and gets no answer.
   }
 }
 ```
+
+The `server_state` event of an end comes after the agent saved the server log.
+A broker that sees `stopped`, `crashed` or `failed` can read the server log with `logs` at once.
 
 Events are not sent again after a reconnect.
 Changes that happen while the link is down produce no event for that connection.
@@ -799,6 +829,12 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.5
+
+- New request `logs` with the members `name` and `lines`, and its reply `logs` with the member `lines`.
+- The agent saves a container's whole log as the server log when a server ends. The end's `server_state` event comes after that.
+- An `unmanaged` server takes `logs` too.
 
 ## Changes in 0.4
 

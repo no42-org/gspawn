@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use gspawn_devbroker::console::{command, describe};
+use gspawn_devbroker::console::{Describer, command};
 use gspawn_devbroker::{DevBroker, DevBrokerOptions, TlsFiles};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::signal::unix::{SignalKind, signal};
@@ -30,6 +30,10 @@ struct Cli {
     /// PEM private key for --tls-cert
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+    /// Directory to write received uploads to, created when missing.
+    /// Without it, the upload command is refused.
+    #[arg(long)]
+    uploads: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -43,6 +47,7 @@ async fn main() -> ExitCode {
         listen: cli.listen,
         token: cli.token,
         tls,
+        uploads: cli.uploads,
         ..Default::default()
     })
     .await
@@ -69,9 +74,10 @@ async fn main() -> ExitCode {
 
     let mut events = broker.events();
     tokio::spawn(async move {
+        let mut describer = Describer::default();
         loop {
             match events.recv().await {
-                Ok(event) => println!("{}", describe(&event)),
+                Ok(event) => println!("{}", describer.describe(&event)),
                 Err(RecvError::Lagged(missed)) => println!("missed {missed} events"),
                 Err(RecvError::Closed) => return,
             }

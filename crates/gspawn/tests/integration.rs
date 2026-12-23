@@ -14,22 +14,28 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bollard::Docker;
-use bollard::models::ContainerInspectResponse;
+use bollard::auth::DockerCredentials;
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig};
 use bollard::query_parameters::{
-    InspectContainerOptions, InspectImageOptions, KillContainerOptions,
-    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
-    TagImageOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
+    InspectImageOptions, KillContainerOptions, ListContainersOptionsBuilder,
+    PushImageOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
+    StartContainerOptions, TagImageOptionsBuilder,
 };
+use futures_util::TryStreamExt;
 use gspawn::containers::LABEL_AGENT;
-use gspawn_devbroker::{BrokerEvent, DevBroker};
+use gspawn::tls::Trust;
+use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions};
 use gspawn_protocol::{
-    Artifact, Call, EndReason, ErrorCode, Event, Outcome, ReplyBody, ServerState, Spawn,
-    UploadOutcome,
+    Artifact, Call, EndReason, ErrorCode, Event, Outcome, RegistryLogin, ReplyBody, Server,
+    ServerState, Spawn, UploadOutcome,
 };
 use tokio::sync::broadcast::Receiver;
 
 mod common;
-use common::{AgentProcess, NO_DOCKER, next_hello, start_broker, wait_for_state};
+use common::{
+    AgentProcess, NO_DOCKER, next_hello, start_broker, start_broker_with, wait_for_state,
+};
 
 /// The broker's config text. Its port and password must lose to the agent's.
 const CONFIG: &str = "\
@@ -72,15 +78,7 @@ impl Drop for TestAgent {
         let process = self.process.take().unwrap();
         let agent_id = process.agent_id().to_owned();
         drop(process);
-        // A drop cannot await, and may run inside a runtime, so this gets a thread of its own.
-        let removed = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(remove_containers(&agent_id));
-        })
-        .join();
+        let removed = run_apart(async move { remove_containers(&agent_id).await });
         if removed.is_err() && !std::thread::panicking() {
             panic!("cannot remove the test containers");
         }
@@ -117,6 +115,22 @@ async fn remove_containers(agent_id: &str) {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("the containers of {agent_id} are still there");
+}
+
+/// Runs `work` to its end on a thread and a runtime of its own, and returns `Err` when it
+/// panicked. For a drop, which cannot await and may run inside a runtime.
+fn run_apart<F>(work: F) -> std::thread::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    })
+    .join()
 }
 
 fn docker() -> Docker {
@@ -588,7 +602,6 @@ async fn a_spawn_sets_a_startup_setting() {
 const IMAGE: &str = "ghcr.io/no42-org/gspawn-openarena:1";
 
 /// Puts the image tag back on drop, also when the test fails.
-/// A drop cannot await, and may run inside a runtime, so this gets a thread of its own.
 struct TagRestorer {
     image_id: String,
 }
@@ -596,18 +609,11 @@ struct TagRestorer {
 impl Drop for TagRestorer {
     fn drop(&mut self) {
         let image_id = self.image_id.clone();
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let (repo, tag) = IMAGE.rsplit_once(':').unwrap();
-                    let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
-                    let _ = docker().tag_image(&image_id, Some(options)).await;
-                });
-        })
-        .join();
+        let _ = run_apart(async move {
+            let (repo, tag) = IMAGE.rsplit_once(':').unwrap();
+            let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
+            let _ = docker().tag_image(&image_id, Some(options)).await;
+        });
     }
 }
 
@@ -904,5 +910,237 @@ async fn an_artifact_request_of_a_running_server_is_refused() {
     assert_eq!(
         error_code(request(&broker, &agent, call).await),
         ErrorCode::UnknownArtifact
+    );
+}
+
+/// `registry:3`, version 3.1.5.
+const REGISTRY_IMAGE: &str =
+    "registry@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04";
+const REGISTRY_CONTAINER: &str = "gspawn-test-registry";
+/// The registry runs on the host network, so this is the same place for the test and for
+/// the Docker daemon, also inside a Docker VM. Docker pulls from `localhost` over plain HTTP.
+const REGISTRY_HOST: &str = "localhost:5099";
+const REGISTRY_PREFIX: &str = "localhost:5099/gspawn-test";
+/// The OpenArena package as the test registry holds it.
+const PUSHED: &str = "localhost:5099/gspawn-test/gspawn-openarena:1";
+/// The user and password in `tests/registry/htpasswd`. They guard nothing: the registry
+/// lives for one test and holds a public image.
+const REGISTRY_USER: &str = "gspawn-test";
+const REGISTRY_PASSWORD: &str = "gspawn-test-password";
+
+/// A registry on `localhost:5099` that needs the test login and holds `IMAGE` as `PUSHED`.
+/// The box itself keeps no `PUSHED` tag, so a spawn of it pulls.
+/// When dropped, also when the test fails, the tag and the registry are removed.
+struct TestRegistry;
+
+impl TestRegistry {
+    async fn start() -> TestRegistry {
+        let docker = docker();
+        remove_registry().await;
+        if docker
+            .inspect_image(REGISTRY_IMAGE, None::<InspectImageOptions>)
+            .await
+            .is_err()
+        {
+            let pull = CreateImageOptionsBuilder::new()
+                .from_image(REGISTRY_IMAGE)
+                .build();
+            docker
+                .create_image(Some(pull), None, None)
+                .try_for_each(|_| async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        // An absolute host path, which `make integration-linux` keeps the same inside.
+        let htpasswd = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/registry/htpasswd");
+        let body = ContainerCreateBody {
+            image: Some(REGISTRY_IMAGE.into()),
+            env: Some(vec![
+                "REGISTRY_HTTP_ADDR=127.0.0.1:5099".into(),
+                "REGISTRY_AUTH=htpasswd".into(),
+                "REGISTRY_AUTH_HTPASSWD_REALM=gspawn-test".into(),
+                "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd".into(),
+            ]),
+            host_config: Some(HostConfig {
+                network_mode: Some("host".into()),
+                binds: Some(vec![format!("{htpasswd}:/auth/htpasswd:ro")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let named = CreateContainerOptionsBuilder::new()
+            .name(REGISTRY_CONTAINER)
+            .build();
+        docker.create_container(Some(named), body).await.unwrap();
+        let registry = TestRegistry;
+        docker
+            .start_container(REGISTRY_CONTAINER, None::<StartContainerOptions>)
+            .await
+            .unwrap();
+        wait_for_login_prompt().await;
+
+        let (repo, tag) = PUSHED.rsplit_once(':').unwrap();
+        let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
+        docker.tag_image(IMAGE, Some(options)).await.unwrap();
+        let credentials = DockerCredentials {
+            username: Some(REGISTRY_USER.into()),
+            password: Some(REGISTRY_PASSWORD.into()),
+            serveraddress: Some(REGISTRY_HOST.into()),
+            ..Default::default()
+        };
+        let push = PushImageOptionsBuilder::new().tag(tag).build();
+        docker
+            .push_image(repo, Some(push), Some(credentials))
+            .try_for_each(|_| async { Ok(()) })
+            .await
+            .unwrap();
+        untag_pushed().await;
+        registry
+    }
+}
+
+impl Drop for TestRegistry {
+    fn drop(&mut self) {
+        // Apart, so a failed untag cannot leave the registry running.
+        let _ = run_apart(remove_registry());
+        let _ = run_apart(untag_pushed());
+    }
+}
+
+/// Waits until the registry answers and asks for a login.
+async fn wait_for_login_prompt() {
+    let client = Trust::new(None)
+        .unwrap()
+        .http_client_builder()
+        .build()
+        .unwrap();
+    let asked = tokio::time::timeout(EVENT_WITHIN, async {
+        loop {
+            let answer = client.get("http://127.0.0.1:5099/v2/").send().await;
+            if answer.is_ok_and(|a| a.status() == reqwest::StatusCode::UNAUTHORIZED) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    assert!(asked.await.is_ok(), "the registry asks for a login in time");
+}
+
+/// Removes the tag `PUSHED` from the box, if it is there. The image keeps its other tags.
+async fn untag_pushed() {
+    let untag = RemoveImageOptionsBuilder::new()
+        .force(true)
+        .noprune(true)
+        .build();
+    match docker().remove_image(PUSHED, Some(untag), None).await {
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        })
+        | Ok(_) => {}
+        Err(e) => panic!("cannot untag {PUSHED}: {e}"),
+    }
+}
+
+/// Removes the registry container and its volume of pushed images, if it is there.
+async fn remove_registry() {
+    let force = RemoveContainerOptionsBuilder::new()
+        .force(true)
+        .v(true)
+        .build();
+    match docker()
+        .remove_container(REGISTRY_CONTAINER, Some(force))
+        .await
+    {
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        })
+        | Ok(()) => {}
+        Err(e) => panic!("cannot remove {REGISTRY_CONTAINER}: {e}"),
+    }
+}
+
+/// A broker that sends the test user's login for the test registry, with `password`.
+async fn broker_with_password(password: &str) -> common::TestBroker {
+    start_broker_with(DevBrokerOptions {
+        registry_logins: vec![RegistryLogin {
+            registry: REGISTRY_HOST.into(),
+            username: REGISTRY_USER.into(),
+            password: password.into(),
+        }],
+        ..Default::default()
+    })
+    .await
+}
+
+/// An agent with `GSPAWN_LOG=<log>` that trusts only the test registry.
+async fn registry_agent(broker: &DevBroker, log: &str) -> TestAgent {
+    TestAgent {
+        process: Some(AgentProcess::start_trusting(broker, log, &[], REGISTRY_PREFIX).await),
+    }
+}
+
+/// Spawns the server `name` of the package in the test registry, so the agent must pull it,
+/// and waits until the server is in `state`.
+async fn spawn_pulled(
+    broker: &DevBroker,
+    agent: &AgentProcess,
+    name: &str,
+    state: ServerState,
+) -> Server {
+    untag_pushed().await;
+    let mut events = broker.events();
+    let name = spawn(broker, agent, name).await;
+    wait_for_state(&mut events, &name, state, READY_WITHIN).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_is_pulled_from_a_registry_with_a_login() {
+    let _registry = TestRegistry::start().await;
+
+    let broker = start_broker().await;
+    let agent = registry_agent(&broker, "debug").await;
+    let anonymous = spawn_pulled(&broker, &agent, "r-anon", ServerState::Failed).await;
+    assert_eq!(anonymous.status.reason, Some(EndReason::ImagePullFailed));
+
+    let wrong = "marker-wrong-password";
+    let broker = broker_with_password(wrong).await;
+    let mut agent = registry_agent(&broker, "debug").await;
+    let refused = spawn_pulled(&broker, &agent, "r-wrong", ServerState::Failed).await;
+    assert_eq!(refused.status.reason, Some(EndReason::ImagePullFailed));
+    let message = refused.status.message.unwrap_or_default();
+    assert!(!message.contains(wrong), "{message}");
+    let stderr = agent.terminate().await;
+    assert!(!stderr.contains(wrong), "the password is in the log");
+
+    let broker = broker_with_password(REGISTRY_PASSWORD).await;
+    // The most verbose log, so a library that traces the welcome or the pull would show it.
+    let mut agent = registry_agent(&broker, "trace").await;
+    spawn_pulled(&broker, &agent, "r-login", ServerState::Ready).await;
+    let stderr = agent.terminate().await;
+    assert!(
+        !stderr.contains(REGISTRY_PASSWORD),
+        "the password is in the log"
+    );
+    assert!(
+        !stderr.to_ascii_lowercase().contains("x-registry-auth"),
+        "the login header is in the log"
+    );
+    // `REGISTRY_PASSWORD` in base64, at each of the three places it can start in a group
+    // of three bytes. Docker's login header holds it somewhere inside a JSON text. Each
+    // marker is the part that the bytes around the password do not change.
+    for marker in [
+        "Z3NwYXduLXRlc3QtcGFzc3dv",
+        "cGF3bi10ZXN0LXBhc3N3b3Jk",
+        "c3Bhd24tdGVzdC1wYXNzd29y",
+    ] {
+        assert!(
+            !stderr.contains(marker),
+            "the password is in the log in base64"
+        );
+    }
+    let record = std::fs::read_to_string(agent.state_dir().join("meta/r-login.json")).unwrap();
+    assert!(
+        !record.contains(REGISTRY_PASSWORD),
+        "the password is in the record"
     );
 }

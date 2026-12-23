@@ -12,24 +12,23 @@ use gspawn_devbroker::console::command;
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, Call, CloseReason, ErrorCode, Event, Hello, Outcome,
-    PROTOCOL_VERSION, ProtocolError, ProtocolVersion, Reply, ReplyBody, Request, Server,
-    ServerSpec, ServerState, ServerStatus, Spawn, Welcome,
+    AgentMessage, BrokerMessage, Call, CloseReason, ErrorCode, Event, Outcome, PROTOCOL_VERSION,
+    ProtocolError, ProtocolVersion, RegistryLogin, Reply, ReplyBody, Request, Server, ServerSpec,
+    ServerState, ServerStatus, Spawn, Welcome,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::Receiver;
 use tokio::time::timeout;
+
+#[allow(dead_code)]
+mod common;
+use common::{Socket, client, connect, hello};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const TOKEN: &str = "dev-token";
 const WAIT: Duration = Duration::from_secs(5);
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn start() -> DevBroker {
     DevBroker::start(DevBrokerOptions {
@@ -38,14 +37,6 @@ async fn start() -> DevBroker {
     })
     .await
     .unwrap()
-}
-
-/// reqwest is built without a TLS provider. Installing one twice is harmless.
-fn client() -> reqwest::Client {
-    // ring's default_provider is deprecated for lacking post-quantum groups, which plain HTTP tests do not need.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::new()
 }
 
 async fn enroll(addr: SocketAddr, token: &str) -> reqwest::Response {
@@ -66,32 +57,6 @@ async fn enrolled(addr: SocketAddr) -> (String, String) {
     )
 }
 
-async fn connect(addr: SocketAddr, credential: Option<&str>) -> Socket {
-    let mut request = format!("ws://{addr}/agent").into_client_request().unwrap();
-    if let Some(credential) = credential {
-        request.headers_mut().insert(
-            "Authorization",
-            HeaderValue::from_str(&format!("Bearer {credential}")).unwrap(),
-        );
-    }
-    tokio_tungstenite::connect_async(request).await.unwrap().0
-}
-
-fn hello(agent_id: &str, protocol: ProtocolVersion) -> Message {
-    let hello = AgentMessage::Hello(Hello {
-        protocol,
-        agent_id: agent_id.into(),
-        agent_version: "0.1.0".into(),
-        arch: "x86_64".into(),
-        cores: 2,
-        memory_bytes: 1 << 30,
-        max_servers: 1,
-        packages: vec![],
-        servers: vec![],
-    });
-    Message::text(serde_json::to_string(&hello).unwrap())
-}
-
 /// Connects, says hello and reads the welcome.
 async fn welcomed(addr: SocketAddr, agent_id: &str, credential: &str) -> Socket {
     let mut socket = connect(addr, Some(credential)).await;
@@ -102,7 +67,8 @@ async fn welcomed(addr: SocketAddr, agent_id: &str, credential: &str) -> Socket 
     assert_eq!(
         next_broker_message(&mut socket).await,
         BrokerMessage::Welcome(Welcome {
-            protocol: Some(PROTOCOL_VERSION)
+            protocol: Some(PROTOCOL_VERSION),
+            registry_logins: vec![],
         })
     );
     socket
@@ -218,6 +184,55 @@ async fn hello_is_answered_with_welcome_and_the_agent_is_listed() {
         next_event(&mut events).await,
         BrokerEvent::Connected { hello } if hello.agent_id == "agent-1"
     ));
+}
+
+fn login() -> RegistryLogin {
+    RegistryLogin {
+        registry: "registry.test".into(),
+        username: "robot".into(),
+        password: "s3cret".into(),
+    }
+}
+
+#[tokio::test]
+async fn every_welcome_carries_the_configured_logins() {
+    let broker = DevBroker::start(DevBrokerOptions {
+        token: TOKEN.into(),
+        registry_logins: vec![login()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (id, credential) = enrolled(broker.addr()).await;
+    for _ in 0..2 {
+        let mut socket = connect(broker.addr(), Some(&credential)).await;
+        socket.send(hello(&id, PROTOCOL_VERSION)).await.unwrap();
+        assert_eq!(
+            next_broker_message(&mut socket).await,
+            BrokerMessage::Welcome(Welcome {
+                protocol: Some(PROTOCOL_VERSION),
+                registry_logins: vec![login()],
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_welcome_has_no_logins_member_by_default() {
+    let broker = start().await;
+    let (id, credential) = enrolled(broker.addr()).await;
+    let mut socket = connect(broker.addr(), Some(&credential)).await;
+    socket.send(hello(&id, PROTOCOL_VERSION)).await.unwrap();
+    let Message::Text(text) = timeout(WAIT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected text");
+    };
+    let frame: Value = serde_json::from_str(&text).unwrap();
+    assert!(frame.get("registry_logins").is_none(), "{frame}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

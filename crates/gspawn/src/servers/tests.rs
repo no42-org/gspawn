@@ -9,8 +9,9 @@ use super::*;
 use crate::beneath::WALK_TOO_LARGE;
 use crate::containers::{LABEL_AGENT, LABEL_SERVER};
 use crate::store::{Packaged, Record, StopReason};
+use crate::test_logs::Logs;
 use crate::uploads::tests::{MARKERS, Received, read_request, url};
-use gspawn_protocol::{EndReason, ErrorCode, Player, ServerSpec, ServerState};
+use gspawn_protocol::{EndReason, ErrorCode, Player, RegistryLogin, ServerSpec, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -67,7 +68,14 @@ impl Rig {
     /// Starts the agent again over the same state directory and Docker, and attaches.
     /// Returns the server list of the first attach.
     async fn reopen(&mut self) -> Vec<Server> {
-        let servers = open(
+        let list = self.reopen_unwelcomed().await;
+        self.servers.welcomed(Vec::new());
+        list
+    }
+
+    /// `reopen`, with an agent that has had no welcome yet.
+    async fn reopen_unwelcomed(&mut self) -> Vec<Server> {
+        let servers = open_unwelcomed(
             self.root.path(),
             self.max_servers,
             self.port_free,
@@ -163,7 +171,20 @@ impl Rig {
     }
 }
 
+/// An agent with the fakes over `root`, as after its first welcome, which carried no login.
 async fn open(
+    root: &Path,
+    max_servers: u32,
+    port_free: fn(u16) -> bool,
+    fakes: (&FakeContainers, &FakeConsoles),
+) -> TestServers {
+    let servers = open_unwelcomed(root, max_servers, port_free, fakes).await;
+    servers.welcomed(Vec::new());
+    servers
+}
+
+/// `open`, before the first welcome.
+async fn open_unwelcomed(
     root: &Path,
     max_servers: u32,
     port_free: fn(u16) -> bool,
@@ -309,7 +330,7 @@ fn is_remove(call: &Call) -> bool {
 }
 
 fn is_pull(call: &Call) -> bool {
-    matches!(call, Call::Pull(_))
+    matches!(call, Call::Pull(..))
 }
 
 fn ended(state: &ServerState) -> bool {
@@ -1456,44 +1477,6 @@ async fn a_failed_save_fails_the_server() {
     settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
 }
 
-/// Everything the unit tests log, kept in memory.
-#[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    /// The logs of every test in this binary from the first call on.
-    /// A global subscriber, because tracing caches per call site whether anyone listens,
-    /// and a subscriber for one thread races with the tests on other threads.
-    fn global() -> &'static Logs {
-        static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
-        LOGS.get_or_init(|| {
-            let logs = Logs::default();
-            let writer = logs.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber).unwrap();
-            logs
-        })
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn the_log_says_why_a_server_failed() {
     let logs = Logs::global();
@@ -1834,6 +1817,121 @@ async fn a_fetching_server_carries_on_after_a_restart() {
     assert_eq!(written, CONFIG);
     assert_eq!(rig.record("match-1").config, None);
     assert_eq!(rig.calls(is_start).len(), 1);
+}
+
+/// The user name of `registry_login`.
+const LOGIN_USER: &str = "puller";
+
+/// A login for the host of `IMAGE` with `password`.
+fn registry_login(password: &str) -> RegistryLogin {
+    RegistryLogin {
+        registry: "registry.test".into(),
+        username: LOGIN_USER.into(),
+        password: password.into(),
+    }
+}
+
+/// A pull of `image` that sent `registry_login`.
+fn pull_with_login(image: &str) -> Call {
+    Call::Pull(image.into(), Some(LOGIN_USER.into()))
+}
+
+/// The record an earlier run left for `match-1` during its pull, with `spawn`'s spec.
+fn fetching_record(spawn: &Spawn) -> Record {
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.server.spec = spawn.spec();
+    record.spec_digest = spec_digest(spawn);
+    record.server.status.port = None;
+    record.package = None;
+    record.config = Some(CONFIG.into());
+    record
+}
+
+/// A rig whose agent started again with `record` in `fetching` on disk and has had no
+/// welcome yet. The package's image is not on the box.
+async fn fetching_before_the_first_welcome(record: &Record) -> Rig {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.save(record);
+    let listed = rig.reopen_unwelcomed().await;
+    assert_eq!(listed[0].status.state, ServerState::Fetching);
+    rig
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_server_of_an_earlier_run_pulls_after_the_first_welcome() {
+    let mut rig = fetching_before_the_first_welcome(&fetching_record(&spec("match-1"))).await;
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(rig.calls(is_pull).is_empty());
+    assert_eq!(
+        rig.servers.attach().0[0].status.state,
+        ServerState::Fetching
+    );
+    rig.servers.welcomed(vec![registry_login("p")]);
+    assert_eq!(rig.until(ServerState::Starting).await.spec.name, "match-1");
+    assert_eq!(rig.calls(is_pull), [pull_with_login(IMAGE)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_a_server_that_waits_for_the_first_welcome() {
+    // The wait for a welcome has no end of its own, so a stop must end it.
+    let mut rig = fetching_before_the_first_welcome(&fetching_record(&spec("match-1"))).await;
+    rig.servers.stop("match-1").await.unwrap();
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.status.reason, Some(EndReason::Requested));
+    assert!(rig.calls(is_pull).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lifetime_ends_a_server_that_waits_for_the_first_welcome() {
+    let mut record = fetching_record(&with_lifetime("match-1", 60));
+    record.deadline = Some(unix_now() + 60);
+    let mut rig = fetching_before_the_first_welcome(&record).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_lifetime_end(&mut rig, "match-1").await;
+    assert!(rig.calls(is_pull).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_link_keeps_the_logins() {
+    let mut rig = Rig::new().await;
+    rig.servers.welcomed(vec![registry_login("p")]);
+    rig.pull_needed();
+    rig.ready("k1").await;
+    assert_eq!(rig.calls(is_pull), [pull_with_login(IMAGE)]);
+    // No second welcome comes before the next spawn.
+    let zone = "registry.test/games/zone:1";
+    rig.containers.offer(zone, "sha256:zone1", Some(GAME));
+    let mut spawn = spec("k2");
+    spawn.package = "zone:1".into();
+    rig.servers.spawn(spawn).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    assert_eq!(
+        rig.calls(is_pull),
+        [pull_with_login(IMAGE), pull_with_login(zone)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_pull_names_no_password() {
+    let logs = Logs::global();
+    let mut rig = Rig::new().await;
+    rig.servers
+        .welcomed(vec![registry_login("marker-password")]);
+    rig.pull_needed();
+    rig.containers.fail_pull(Some("unauthorized"));
+    rig.servers.spawn(spec("k1")).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::ImagePullFailed));
+    assert_eq!(rig.calls(is_pull), [pull_with_login(IMAGE)]);
+    let message = failed.status.message.unwrap_or_default();
+    assert!(!message.contains("marker-password"), "{message}");
+    let saved = std::fs::read_to_string(rig.root.path().join("meta/k1.json")).unwrap();
+    assert!(!saved.contains("marker-password"), "{saved}");
+    let logged = logs.text();
+    // Docker's error is in the log, so the capture hears this pull.
+    assert!(logged.contains("unauthorized"), "{logged}");
+    assert!(!logged.contains("marker-password"), "{logged}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2612,7 +2710,7 @@ async fn a_restart_needs_no_image_to_handle_a_ready_server() {
     let output = rig.servers.command(STORED, "status").await;
     assert_eq!(output.unwrap(), "map oa_dm1\n");
     assert!(
-        rig.calls(|c| matches!(c, Call::Image(_) | Call::Pull(_)))
+        rig.calls(|c| matches!(c, Call::Image(_) | Call::Pull(..)))
             .is_empty()
     );
 }

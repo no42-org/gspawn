@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use gspawn_devbroker::console::{Describer, command};
 use gspawn_devbroker::{DevBroker, DevBrokerOptions, TlsFiles};
+use gspawn_protocol::RegistryLogin;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast::error::RecvError;
@@ -34,11 +35,39 @@ struct Cli {
     /// Without it, the upload command is refused.
     #[arg(long)]
     uploads: Option<PathBuf>,
+    /// A registry to send a login for in every welcome, at most once.
+    /// The user comes from GSPAWN_REGISTRY_USER and the password from GSPAWN_REGISTRY_PASSWORD.
+    #[arg(long, value_name = "REGISTRY")]
+    registry_login: Option<String>,
+}
+
+/// The login `--registry-login` asks for, or `None` without the flag.
+/// `Err` names what is missing. The password stays out of the message.
+fn registry_login(registry: Option<String>) -> Result<Option<RegistryLogin>, String> {
+    let Some(registry) = registry else {
+        return Ok(None);
+    };
+    let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    match (var("GSPAWN_REGISTRY_USER"), var("GSPAWN_REGISTRY_PASSWORD")) {
+        (Some(username), Some(password)) => Ok(Some(RegistryLogin {
+            registry,
+            username,
+            password,
+        })),
+        _ => Err("--registry-login needs GSPAWN_REGISTRY_USER and GSPAWN_REGISTRY_PASSWORD".into()),
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let login = match registry_login(cli.registry_login) {
+        Ok(login) => login,
+        Err(e) => {
+            eprintln!("gspawn-devbroker: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let tls = cli
         .tls_cert
         .zip(cli.tls_key)
@@ -48,6 +77,7 @@ async fn main() -> ExitCode {
         token: cli.token,
         tls,
         uploads: cli.uploads,
+        registry_logins: login.into_iter().collect(),
         ..Default::default()
     })
     .await

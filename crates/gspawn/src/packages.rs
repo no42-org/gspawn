@@ -8,6 +8,7 @@
 
 use crate::artifacts::Globs;
 use crate::containers::{ContainerError, Containers, Image};
+use crate::logins::Logins;
 use crate::printable::printable;
 use crate::store::Packaged;
 use gspawn_protocol::is_package_name;
@@ -321,6 +322,18 @@ fn allowed_value(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Whether `host` can start a trusted prefix: no `/`, no whitespace, no uppercase letter,
+/// and it holds a `.` or a `:` or is `localhost`.
+pub fn is_registry_host(host: &str) -> bool {
+    !host.contains(|c: char| c == '/' || c.is_whitespace() || c.is_uppercase())
+        && (host.contains(['.', ':']) || host == "localhost")
+}
+
+/// The first `/`-separated component of `name`: the registry host of a prefix or an image name.
+pub fn host_of(name: &str) -> &str {
+    name.split('/').next().unwrap_or_default()
+}
+
 /// The registry prefixes an agent trusts, in the order it tries them.
 /// A prefix is a registry host, perhaps followed by a path: `ghcr.io/no42-org`.
 pub struct Registries {
@@ -337,8 +350,7 @@ impl Registries {
     /// A refusal names the prefix, made printable.
     pub fn new(prefixes: Vec<String>) -> Result<Registries, String> {
         for prefix in &prefixes {
-            let host = prefix.split('/').next().unwrap_or_default();
-            let has_host = host.contains(['.', ':']) || host == "localhost";
+            let has_host = is_registry_host(host_of(prefix));
             let plain = !prefix.split('/').any(str::is_empty)
                 && !prefix.contains(|c: char| c.is_whitespace() || c.is_uppercase());
             if !has_host || !plain {
@@ -350,6 +362,17 @@ impl Registries {
             }
         }
         Ok(Registries { prefixes })
+    }
+
+    /// The registry host of each prefix, without repeats, in the order of the prefixes.
+    pub fn hosts(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        for host in self.prefixes.iter().map(|prefix| host_of(prefix)) {
+            if !hosts.iter().any(|seen| seen == host) {
+                hosts.push(host.to_string());
+            }
+        }
+        hosts
     }
 
     /// The images that may hold `package`, one per prefix, in the order of the prefixes.
@@ -399,7 +422,8 @@ pub enum ResolveError {
 }
 
 /// Finds the image of `package` under the trusted prefixes, in their order.
-/// The images on the box come first. Only when none is there does it pull each prefix in turn.
+/// The images on the box come first. Only when none is there does it pull each prefix in turn,
+/// each with the login `logins` holds for its host. A pull waits for the first welcome.
 /// The first image found is final: its label decides, and no later prefix is tried.
 /// A failed lookup ends the call without a pull.
 /// When every pull fails, the error names the first failure.
@@ -407,6 +431,7 @@ pub enum ResolveError {
 pub async fn resolve(
     containers: &impl Containers,
     registries: &Registries,
+    logins: &Logins,
     package: &str,
 ) -> Result<Package, ResolveError> {
     if !is_package_name(package) {
@@ -427,7 +452,8 @@ pub async fn resolve(
     }
     let mut first_pull_error = None;
     for name in &names {
-        match containers.pull(name).await {
+        let login = logins.for_image(name).await;
+        match containers.pull(name, login.as_ref()).await {
             Ok(()) => {
                 if let Some(image) = containers.image(name).await.map_err(lookup_failed)? {
                     return with_definition(name, image);
@@ -502,6 +528,7 @@ fn with_definition(name: &str, image: Image) -> Result<Package, ResolveError> {
 mod tests {
     use super::*;
     use crate::servers::fakes::{Call, FakeContainers};
+    use gspawn_protocol::RegistryLogin;
 
     const OPENARENA: &str = include_str!("../../../packages/openarena/gspawn.toml");
 
@@ -631,6 +658,17 @@ command = ["/bin/arena", "--port", "{port}"]
             let named = format!("the registry prefix \"{}\" ", printable(bad));
             assert!(reason.starts_with(&named), "{bad:?}: {reason}");
         }
+    }
+
+    #[test]
+    fn hosts_are_the_first_component_of_each_prefix_without_repeats() {
+        let r = Registries::new(vec![
+            "registry.test/games".into(),
+            "localhost:5099".into(),
+            "registry.test/other".into(),
+        ])
+        .unwrap();
+        assert_eq!(r.hosts(), ["registry.test", "localhost:5099"]);
     }
 
     #[test]
@@ -982,6 +1020,69 @@ free = true
         Registries::new(vec!["a.example/x".into(), "b.example/y".into()]).unwrap()
     }
 
+    /// Logins for the hosts of `two()` after a welcome that carried `sent`.
+    fn welcomed(sent: Vec<RegistryLogin>) -> Logins {
+        let logins = Logins::new(two().hosts());
+        logins.welcomed(sent);
+        logins
+    }
+
+    /// Logins after a welcome without any.
+    fn anonymous() -> Logins {
+        welcomed(Vec::new())
+    }
+
+    fn login(registry: &str, username: &str, password: &str) -> RegistryLogin {
+        RegistryLogin {
+            registry: registry.into(),
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_sends_the_login_of_its_prefix_and_none_for_another() {
+        let c = FakeContainers::new();
+        // The first pull fails: the fake has nothing under that name.
+        c.offer("b.example/y/arena:1", "sha256:b1", Some(DEF));
+        let logins = welcomed(vec![login("a.example", "u", "p")]);
+        assert!(resolve(&c, &two(), &logins, "arena:1").await.is_ok());
+        let pulls: Vec<_> = (c.calls().into_iter())
+            .filter(|call| matches!(call, Call::Pull(..)))
+            .collect();
+        assert_eq!(
+            pulls,
+            [
+                Call::Pull("a.example/x/arena:1".into(), Some("u".into())),
+                Call::Pull("b.example/y/arena:1".into(), None)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_image_on_the_box_needs_no_welcome() {
+        let c = FakeContainers::new();
+        c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
+        let never_welcomed = Logins::new(two().hosts());
+        let registries = two();
+        let resolved = resolve(&c, &registries, &never_welcomed, "arena:1");
+        let resolved = tokio::time::timeout(std::time::Duration::from_secs(3600), resolved)
+            .await
+            .expect("no wait for a welcome");
+        assert!(resolved.is_ok());
+        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(..))));
+    }
+
+    #[tokio::test]
+    async fn a_password_reaches_the_pull_unchanged() {
+        // No escaping and no trimming on the way: Docker takes the password as it came.
+        let c = FakeContainers::new();
+        c.offer("a.example/x/arena:1", "sha256:a1", Some(DEF));
+        let logins = welcomed(vec![login("a.example", "u", "p\"a\nß")]);
+        assert!(resolve(&c, &two(), &logins, "arena:1").await.is_ok());
+        assert_eq!(c.pull_passwords(), [Some("p\"a\nß".to_string())]);
+    }
+
     #[tokio::test]
     async fn a_package_is_runnable_when_resolve_gives_it_without_a_pull() {
         let c = FakeContainers::new();
@@ -1000,7 +1101,10 @@ free = true
     async fn the_first_failed_pull_is_the_one_reported() {
         let c = FakeContainers::new();
         assert_eq!(
-            resolve(&c, &two(), "arena:1").await.err().unwrap(),
+            resolve(&c, &two(), &anonymous(), "arena:1")
+                .await
+                .err()
+                .unwrap(),
             ResolveError::NotFound("pull access denied for a.example/x/arena:1".into())
         );
     }
@@ -1009,12 +1113,16 @@ free = true
     async fn an_image_on_the_box_is_used_without_a_pull() {
         let c = FakeContainers::new();
         c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
-        let package = resolve(&c, &two(), "arena:1").await.ok().unwrap().packaged;
+        let package = resolve(&c, &two(), &anonymous(), "arena:1")
+            .await
+            .ok()
+            .unwrap()
+            .packaged;
         assert_eq!(
             (package.image.as_str(), package.image_id.as_str()),
             ("b.example/y/arena:1", "sha256:b1")
         );
-        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(_))));
+        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(..))));
     }
 
     #[tokio::test]
@@ -1023,7 +1131,7 @@ free = true
         c.add_image("a.example/x/arena:1", "sha256:a1", Some(DEF));
         c.add_image("b.example/y/arena:1", "sha256:b1", Some(DEF));
         assert_eq!(
-            resolve(&c, &two(), "arena:1")
+            resolve(&c, &two(), &anonymous(), "arena:1")
                 .await
                 .ok()
                 .unwrap()
@@ -1035,7 +1143,7 @@ free = true
         let c = FakeContainers::new();
         c.offer("b.example/y/arena:1", "sha256:b1", Some(DEF));
         assert_eq!(
-            resolve(&c, &two(), "arena:1")
+            resolve(&c, &two(), &anonymous(), "arena:1")
                 .await
                 .ok()
                 .unwrap()
@@ -1044,13 +1152,13 @@ free = true
             "b.example/y/arena:1"
         );
         let pulls: Vec<_> = (c.calls().into_iter())
-            .filter(|call| matches!(call, Call::Pull(_)))
+            .filter(|call| matches!(call, Call::Pull(..)))
             .collect();
         assert_eq!(
             pulls,
             [
-                Call::Pull("a.example/x/arena:1".into()),
-                Call::Pull("b.example/y/arena:1".into())
+                Call::Pull("a.example/x/arena:1".into(), None),
+                Call::Pull("b.example/y/arena:1".into(), None)
             ]
         );
     }
@@ -1059,11 +1167,13 @@ free = true
     async fn no_image_anywhere_is_not_found() {
         let c = FakeContainers::new();
         assert!(matches!(
-            resolve(&c, &two(), "arena:1").await,
+            resolve(&c, &two(), &anonymous(), "arena:1").await,
             Err(ResolveError::NotFound(_))
         ));
         let none = Registries::new(Vec::new()).unwrap();
-        let Err(ResolveError::NotFound(message)) = resolve(&c, &none, "arena:1").await else {
+        let Err(ResolveError::NotFound(message)) =
+            resolve(&c, &none, &anonymous(), "arena:1").await
+        else {
             panic!()
         };
         assert_eq!(message, "no trusted registry is set");
@@ -1075,13 +1185,13 @@ free = true
             let c = FakeContainers::new();
             assert!(
                 matches!(
-                    resolve(&c, &two(), name).await,
+                    resolve(&c, &two(), &anonymous(), name).await,
                     Err(ResolveError::NotFound(_))
                 ),
                 "{name}"
             );
             assert!(
-                (c.calls().iter()).all(|call| !matches!(call, Call::Image(_) | Call::Pull(_))),
+                (c.calls().iter()).all(|call| !matches!(call, Call::Image(_) | Call::Pull(..))),
                 "{name}"
             );
         }
@@ -1093,24 +1203,28 @@ free = true
         c.offer("a.example/x/arena:1", "sha256:a1", Some(DEF));
         c.fail_images(1);
         assert!(matches!(
-            resolve(&c, &two(), "arena:1").await,
+            resolve(&c, &two(), &anonymous(), "arena:1").await,
             Err(ResolveError::NotFound(_))
         ));
-        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(_))));
+        assert!(c.calls().iter().all(|call| !matches!(call, Call::Pull(..))));
     }
 
     #[tokio::test]
     async fn a_missing_or_invalid_label_is_no_definition() {
         let c = FakeContainers::new();
         c.add_image("a.example/x/arena:1", "sha256:a1", None);
-        let Err(ResolveError::NoDefinition(message)) = resolve(&c, &two(), "arena:1").await else {
+        let Err(ResolveError::NoDefinition(message)) =
+            resolve(&c, &two(), &anonymous(), "arena:1").await
+        else {
             panic!()
         };
         assert_eq!(message, "the image has no definition label");
 
         let c = FakeContainers::new();
         c.add_image("a.example/x/arena:1", "sha256:a1", Some("name = \"x\""));
-        let Err(ResolveError::NoDefinition(message)) = resolve(&c, &two(), "arena:1").await else {
+        let Err(ResolveError::NoDefinition(message)) =
+            resolve(&c, &two(), &anonymous(), "arena:1").await
+        else {
             panic!()
         };
         assert!(

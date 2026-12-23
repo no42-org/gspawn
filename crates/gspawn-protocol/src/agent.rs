@@ -480,7 +480,7 @@ mod tests {
             msg,
             json!({
                 "type": "hello",
-                "protocol": "0.5",
+                "protocol": "0.6",
                 "agent_id": "agent-1",
                 "agent_version": "0.1.0",
                 "arch": "x86_64",

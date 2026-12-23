@@ -5,7 +5,7 @@
 
 //! The agent's state and how it answers the broker.
 
-use gspawn_protocol::{Call, Event, Hello, Outcome, PROTOCOL_VERSION, ReplyBody, Request};
+use gspawn_protocol::{Call, Event, Hello, Outcome, PROTOCOL_VERSION, ReplyBody, Request, Welcome};
 use tokio::sync::broadcast;
 
 use crate::config::AgentConfig;
@@ -47,6 +47,10 @@ impl<C: Containers, K: Consoles> Agent<C, K> {
 }
 
 impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
+    fn welcomed(&self, welcome: Welcome) {
+        self.servers.welcomed(welcome.registry_logins);
+    }
+
     async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
         // Asked before the servers and the events, which are taken together.
         let packages = self.servers.packages().await;
@@ -105,12 +109,12 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
 
 #[cfg(test)]
 mod tests {
-    use gspawn_protocol::{ErrorCode, ServerState, Spawn};
+    use gspawn_protocol::{ErrorCode, RegistryLogin, ServerState, Spawn};
 
     use super::*;
     use crate::config::BrokerUrl;
     use crate::packages::Registries;
-    use crate::servers::fakes::{FakeConsoles, FakeContainers, GAME};
+    use crate::servers::fakes::{Call as FakeCall, FakeConsoles, FakeContainers, GAME};
     use crate::servers::{Servers, ServersOptions};
     use crate::store::Store;
     use crate::tls::Trust;
@@ -120,6 +124,12 @@ mod tests {
 
     /// An agent with fakes, the package `arena:1` on the box and an empty state directory.
     async fn agent(root: &std::path::Path) -> TestAgent {
+        agent_over(root, FakeContainers::new()).await
+    }
+
+    /// `agent` over `containers`, which the test keeps to look at.
+    /// No link runs, so the first welcome, which carried no login, is given here.
+    async fn agent_over(root: &std::path::Path, containers: FakeContainers) -> TestAgent {
         let config = AgentConfig {
             broker: BrokerUrl::parse("http://unused", true).unwrap(),
             agent_id: "agent-1".into(),
@@ -133,7 +143,6 @@ mod tests {
             cores: 8,
             memory_bytes: 1 << 30,
         };
-        let containers = FakeContainers::new();
         containers.add_image("registry.test/games/arena:1", "sha256:a1", Some(GAME));
         let options = ServersOptions {
             agent_id: config.agent_id.clone(),
@@ -151,6 +160,7 @@ mod tests {
             |_| true,
         )
         .await;
+        servers.welcomed(Vec::new());
         Agent::new(&config, host, servers)
     }
 
@@ -185,6 +195,47 @@ mod tests {
             matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::NotReady),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_welcome_reaches_the_pull() {
+        let root = tempfile::tempdir().unwrap();
+        let containers = FakeContainers::new();
+        let agent = agent_over(root.path(), containers.clone()).await;
+        let image = "registry.test/games/arena:1";
+        containers.remove_image(image);
+        containers.offer(image, "sha256:arena1", Some(GAME));
+        agent.welcomed(Welcome {
+            protocol: None,
+            registry_logins: vec![RegistryLogin {
+                registry: "registry.test".into(),
+                username: "puller".into(),
+                password: "p".into(),
+            }],
+        });
+        let (_, mut events) = agent.attach().await;
+        spawn(&agent).await;
+        let starting = async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::ServerState { server })
+                        if server.status.state == ServerState::Starting =>
+                    {
+                        return;
+                    }
+                    // A lagged receiver skips events, and the next ones still come.
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("the events ended"),
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), starting)
+            .await
+            .expect("the server reaches starting");
+        let pulls: Vec<_> = (containers.calls().into_iter())
+            .filter(|call| matches!(call, FakeCall::Pull(..)))
+            .collect();
+        assert_eq!(pulls, [FakeCall::Pull(image.into(), Some("puller".into()))]);
     }
 
     #[tokio::test]

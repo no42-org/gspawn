@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gspawn_protocol::{Call, Event, Hello, Outcome, Reply, UploadUrl};
+use gspawn_protocol::{Call, Event, Hello, Outcome, RegistryLogin, Reply, UploadUrl};
 use tokio::sync::{broadcast, watch};
 
 use accept::Acceptor;
@@ -45,11 +45,13 @@ pub struct DevBrokerOptions {
     pub request_timeout: Duration,
     /// Where received uploads are written. `None` answers 404 on the upload path.
     pub uploads: Option<PathBuf>,
+    /// Sent in every welcome. Empty by default.
+    pub registry_logins: Vec<RegistryLogin>,
 }
 
 impl Default for DevBrokerOptions {
     /// Listens on a free port of 127.0.0.1 with token `t0ken`, no TLS, a 30 second timeout
-    /// and no uploads.
+    /// no uploads and no registry logins.
     fn default() -> Self {
         DevBrokerOptions {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -57,6 +59,7 @@ impl Default for DevBrokerOptions {
             tls: None,
             request_timeout: Duration::from_secs(30),
             uploads: None,
+            registry_logins: vec![],
         }
     }
 }
@@ -142,7 +145,11 @@ impl DevBroker {
             .transpose()?;
         let shared = Arc::new(Shared {
             enrollment: Enrollment::new(options.token, events.clone()),
-            sessions: Sessions::new(events.clone(), options.request_timeout),
+            sessions: Sessions::new(
+                events.clone(),
+                options.request_timeout,
+                options.registry_logins,
+            ),
             uploads,
             events,
         });

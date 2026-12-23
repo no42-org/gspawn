@@ -15,6 +15,7 @@ pub mod enroll;
 mod hex;
 pub mod host;
 pub mod link;
+pub mod logins;
 pub mod packages;
 mod printable;
 pub mod servers;
@@ -22,3 +23,6 @@ pub mod store;
 pub mod tls;
 pub mod up;
 pub mod uploads;
+
+#[cfg(test)]
+mod test_logs;

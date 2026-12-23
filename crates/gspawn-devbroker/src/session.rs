@@ -14,8 +14,8 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use axum::response::Response;
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, Call, CloseReason, Hello, Outcome, PROTOCOL_VERSION, Reply,
-    Request, Welcome,
+    AgentMessage, BrokerMessage, Call, CloseReason, Hello, Outcome, PROTOCOL_VERSION,
+    RegistryLogin, Reply, Request, Welcome,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -32,6 +32,8 @@ enum Out {
 pub(crate) struct Sessions {
     events: broadcast::Sender<BrokerEvent>,
     request_timeout: Duration,
+    /// Sent in every welcome.
+    registry_logins: Vec<RegistryLogin>,
     state: Mutex<Book>,
 }
 
@@ -59,10 +61,12 @@ impl Sessions {
     pub(crate) fn new(
         events: broadcast::Sender<BrokerEvent>,
         request_timeout: Duration,
+        registry_logins: Vec<RegistryLogin>,
     ) -> Sessions {
         Sessions {
             events,
             request_timeout,
+            registry_logins,
             state: Mutex::default(),
         }
     }
@@ -286,6 +290,7 @@ async fn converse(
     }
     let welcome = BrokerMessage::Welcome(Welcome {
         protocol: Some(PROTOCOL_VERSION),
+        registry_logins: sessions.registry_logins.clone(),
     });
     let welcome = serde_json::to_string(&welcome).expect("welcome serialises");
     if socket.send(Message::text(welcome)).await.is_err() {

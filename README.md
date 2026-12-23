@@ -6,9 +6,10 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 5 of 6.
-Milestone 5 is artifacts and housekeeping, and it is complete.
-Milestone 6 is bootstrap and release.
+This is milestone 6 of 6, and it is under way.
+Milestone 6 is registry login, bootstrap and release.
+Registry login is done.
+Bootstrap and release follow.
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
 
@@ -20,6 +21,7 @@ The agent does this today:
 - runs console commands and reads the status of a ready server
 - finds its servers again after an agent restart, and carries on with a server that was still fetching its image
 - runs the Docker images below the registry prefixes the operator trusts, and reads the definition of a game from the image's label
+- pulls a package from a registry that needs a login, with a login the broker sends
 - lists the packages on the box in its `hello`
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
 - stops a server when its lifetime runs out
@@ -123,7 +125,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    Expected output in the broker terminal:
 
    ```text
-   connected agent-1 (agent 0.1.0, protocol 0.5, x86_64, 2 cores, 4112908288 bytes of memory)
+   connected agent-1 (agent 0.1.0, protocol 0.6, x86_64, 2 cores, 4112908288 bytes of memory)
    ```
 
 6. Spawn a server.
@@ -302,6 +304,9 @@ The default config path is `/etc/gspawn/agent.toml`.
 Use `--listen <addr>` to change that.
 Use `--tls-cert <file> --tls-key <file>` to serve HTTPS.
 Use `--uploads <dir>` to receive uploads into `<dir>`, which it creates when missing.
+Use `--registry-login <registry>` to send one registry login in every welcome.
+It reads the user from `GSPAWN_REGISTRY_USER` and the password from `GSPAWN_REGISTRY_PASSWORD`, and exits with status 2 when either is unset or empty.
+Without `--tls-cert`, the login crosses the network in plain text, so use a login that guards nothing or stay on one machine.
 Ticket numbers start at 1 with each start of the broker, so a second run writes over the files of an earlier run in the same directory.
 The upload URL names the scheme and the address the broker listens on, so listen on an address the agent can reach.
 
@@ -313,8 +318,9 @@ The default is `info`.
 A game is a Docker image that carries its definition as the label `org.no42.gspawn.definition`.
 `packages/openarena` is the sample.
 [docs/packages.md](docs/packages.md) describes the label, the trust rules and how to name a package.
-The agent pulls without credentials.
-An image comes from a registry that needs none, or you put it on the box with `docker pull` or `docker load`.
+The broker can send a login for a registry host.
+The agent then pulls from that host with it.
+`docker pull` and `docker load` by hand still work.
 
 ## Makefile targets
 

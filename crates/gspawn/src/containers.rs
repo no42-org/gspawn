@@ -6,6 +6,7 @@
 //! The container runtime: a small trait, and Docker behind it.
 
 use crate::printable::printable;
+use bollard::auth::DockerCredentials;
 use bollard::errors::Error as DockerError;
 use bollard::models::{
     ContainerCreateBody, ContainerSummaryStateEnum, ContainerWaitResponse, HostConfig,
@@ -17,6 +18,7 @@ use bollard::query_parameters::{
     RemoveContainerOptionsBuilder,
 };
 use futures_util::{StreamExt, TryStreamExt};
+use gspawn_protocol::RegistryLogin;
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
@@ -99,8 +101,13 @@ pub trait Containers: Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<Image>, ContainerError>> + Send;
-    /// Pulls the image `name`, which carries a tag, with no credentials.
-    fn pull(&self, name: &str) -> impl Future<Output = Result<(), ContainerError>> + Send;
+    /// Pulls the image `name`, which carries a tag. Sends `login` to the registry when given,
+    /// else pulls without credentials. Nothing is written to Docker's config.
+    fn pull(
+        &self,
+        name: &str,
+        login: Option<&RegistryLogin>,
+    ) -> impl Future<Output = Result<(), ContainerError>> + Send;
     /// Each name of each image on the box that carries `LABEL_DEFINITION`,
     /// with the label's text.
     fn packaged(
@@ -181,11 +188,17 @@ impl Containers for Docker {
         }
     }
 
-    async fn pull(&self, name: &str) -> Result<(), ContainerError> {
+    async fn pull(&self, name: &str, login: Option<&RegistryLogin>) -> Result<(), ContainerError> {
         let docker = self.client()?;
         let options = CreateImageOptionsBuilder::new().from_image(name).build();
+        let credentials = login.map(|login| DockerCredentials {
+            username: Some(login.username.clone()),
+            password: Some(login.password.clone()),
+            serveraddress: Some(login.registry.clone()),
+            ..DockerCredentials::default()
+        });
         docker
-            .create_image(Some(options), None, None)
+            .create_image(Some(options), None, credentials)
             .try_for_each(|_| async { Ok(()) })
             .await
             .map_err(failed)

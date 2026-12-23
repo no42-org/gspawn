@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.5.
+It describes protocol version 0.6.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
 The broker sends the requests `list`, `spawn`, `stop`, `purge`, `command`, `status` and `logs`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.5](#changes-in-05) lists what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
+[Changes in 0.6](#changes-in-06) lists what differs from 0.5, [Changes in 0.5](#changes-in-05) what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -81,7 +81,7 @@ It states the agent's protocol version, ID, host facts, packages and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.5",
+  "protocol": "0.6",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -100,13 +100,48 @@ It states the agent's protocol version, ID, host facts, packages and servers.
 
 The broker accepts the hello with a `welcome`.
 It names the protocol version the broker speaks.
+It can also carry registry logins for the agent's image pulls.
 
 ```json
-{"type": "welcome", "protocol": "0.5"}
+{
+  "type": "welcome",
+  "protocol": "0.6",
+  "registry_logins": [
+    {"registry": "registry.example.org", "username": "pull", "password": "s3cret"}
+  ]
+}
 ```
 
 A 0.1 broker sends `{"type": "welcome"}` without `protocol`.
 The agent accepts both.
+
+`registry_logins` is optional.
+Each `welcome` replaces the agent's whole list of logins.
+A `welcome` without the member clears the list.
+So does `"registry_logins": null`.
+Each login has a `registry`, a `username` and a `password`, as `docker login` takes them.
+A registry token goes into `password`.
+`registry` is a registry host, with a port when it has one: `registry.example.org` or `localhost:5000`.
+It has no scheme, no path and no whitespace.
+It holds a `.` or a `:`, or it is `localhost`.
+A `registry` of any other form is invalid.
+The agent compares it as text, without case.
+The agent uses the first 16 logins and ignores the rest.
+It ignores a login with an invalid `registry`, an empty `username` or an empty `password`.
+It also ignores a login with a text longer than 4096 bytes.
+A login that lacks a member reads as if that member were empty, so the agent ignores it.
+The other logins of the `welcome` still hold.
+When two logins name the same host, the first wins.
+These limits are the agent's.
+The schema sets no `maxItems` and no `maxLength` for them, and a `welcome` that exceeds them is still a `welcome`.
+
+The agent uses a login only for a host of its trusted prefixes.
+It ignores a login for any other host.
+The box owner sets the trusted prefixes, and the broker cannot see them.
+
+A member of the wrong type, such as a number as `password`, makes the `welcome` unreadable.
+The agent then drops the connection and reconnects.
+Its log says that the welcome had a bad member, and quotes no value from it.
 
 The agent sends nothing else until it has the welcome.
 The broker sends no requests before it has sent the welcome.
@@ -488,6 +523,8 @@ Its progress arrives as `server_state` events.
 The agent checks a spawn in this order and refuses it with the first code that applies: `name_conflict`, `server_limit`.
 It checks nothing else at the request.
 Everything that needs the image happens in `fetching`: finding or pulling the image, reading the definition, checking the settings and picking the port.
+An image on the box needs no pull.
+A pull waits for the first `welcome` the agent gets after it starts, so it can send a login from it.
 A check that fails there ends the server as `failed`, with the reason in [States](#states).
 If the agent cannot save the new server's record, it answers `internal` and creates nothing.
 When it had dropped a `failed` server for this `spawn`, that server is gone too, so the name is free.
@@ -877,7 +914,7 @@ A server that was already `starting` has none, and the agent cannot start it aga
 
 | Record before the restart | Docker has | The server is |
 | --- | --- | --- |
-| `fetching`, no stop requested, the record holds the `config` | no container of the server's name | `fetching` again. The agent carries on with the spawn, with the spec and the config it saved. |
+| `fetching`, no stop requested, the record holds the `config` | no container of the server's name | `fetching` again. The agent carries on with the spawn, with the spec and the config it saved. An image on the box needs no pull. A pull waits for the first `welcome` after the restart. |
 | `fetching`, no stop requested, the record holds the `config` | an exited container of the server's name | `failed` with `agent_restarted`. The start would meet the container, which the agent removes. The broker spawns again under the same name. |
 | `fetching` | a running container of the server's name | `unmanaged`. The agent keeps the record. |
 | `fetching`, a stop was asked for | an exited container of the server's name | `failed` with `start_failed` and the message `the agent cannot read the server's definition`. The agent removes the container. |
@@ -986,6 +1023,16 @@ A broker must in turn protect the agents.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
 
+Registry logins add three more duties.
+
+- Send the logins in every `welcome`.
+- Use a token that can pull and nothing else.
+  The box owner is root on the box and can read it.
+- To rotate, change the token and close the agent's connection.
+  The agent reconnects and gets the new one.
+
+A broker should not send a login over plain HTTP outside a test.
+
 A game server writes `log_tail`, `output` and the names of its artifacts.
 An error from Docker can end up in `message`.
 A leaked credential database gives no way to impersonate an agent only when the credentials are hashed.
@@ -1026,6 +1073,12 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.6
+
+- New optional member `registry_logins` of `welcome`, a list of the new type `RegistryLogin` with the members `registry`, `username` and `password`.
+- An agent older than 0.6 ignores the member and pulls without a login.
+  A broker reads `hello.protocol` to know which agent it has.
 
 ## Changes in 0.5
 

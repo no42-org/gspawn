@@ -33,9 +33,16 @@ Only when no prefix has it on the box does the agent pull, again in that order, 
 A pull that fails below an earlier prefix therefore hands the package to a later prefix on that box, until that image is removed from the box.
 When every pull fails, the server's `message` carries the first failure.
 
-The agent pulls without credentials.
-Registry login is not part of this version.
-An image comes from a registry that needs none, or you put it on the box with `docker pull` or `docker load`.
+The broker can send a login for a registry host.
+The agent then pulls from that host with it.
+The login's `registry` must be spelled as the host of the trusted prefix, port included.
+For the prefix `registry.example.org:5000/games` that is `registry.example.org:5000`.
+An image that is on the box is used without a pull and without a login.
+The login is kept in memory only.
+A login the registry refuses fails the pull below that prefix, like any failed pull, so the package can then come from a later prefix.
+On a link started with `--insecure`, the login crosses the network in plain text, as the agent's own credential does.
+After an agent restart, a pull waits until the broker has welcomed the agent.
+`docker pull` and `docker load` by hand still work.
 
 An agent started without `--registry` runs.
 Every `spawn` on it ends as `failed` with `image_pull_failed` and the message `no trusted registry is set`.

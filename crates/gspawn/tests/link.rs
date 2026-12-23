@@ -188,6 +188,10 @@ struct Slow {
 }
 
 impl LinkPeer for Slow {
+    fn welcomed(&self, welcome: gspawn_protocol::Welcome) {
+        self.agent.welcomed(welcome);
+    }
+
     async fn attach(
         &self,
     ) -> (

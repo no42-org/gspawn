@@ -69,21 +69,59 @@ fn sigterm_stops_the_broker_while_stdin_is_idle() {
     exits_0_on("TERM");
 }
 
-#[test]
-fn the_login_flag_needs_both_variables() {
-    let out = Command::new(env!("CARGO_BIN_EXE_gspawn-devbroker"))
+/// Starts the broker with `--registry-login` and these two variables, `None` for unset.
+/// Asserts that it exits with status 2 and names both variables.
+fn refuses_the_login(user: Option<&str>, password: Option<&str>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gspawn-devbroker"));
+    command
         .args(["--token", "t0ken", "--listen", "127.0.0.1:0"])
         .args(["--registry-login", "registry.test"])
-        .env("GSPAWN_REGISTRY_USER", "robot")
-        .env_remove("GSPAWN_REGISTRY_PASSWORD")
         .stdin(Stdio::null())
-        .output()
+        .stderr(Stdio::piped());
+    for (name, value) in [
+        ("GSPAWN_REGISTRY_USER", user),
+        ("GSPAWN_REGISTRY_PASSWORD", password),
+    ] {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let mut child = Guard(command.spawn().unwrap());
+    // A broker that takes the login keeps running, so the wait has an end.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the broker took the login");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(2));
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
+        stderr,
         "gspawn-devbroker: --registry-login needs GSPAWN_REGISTRY_USER and GSPAWN_REGISTRY_PASSWORD\n"
     );
+}
+
+#[test]
+fn the_login_flag_needs_both_variables() {
+    refuses_the_login(Some("robot"), None);
+    refuses_the_login(None, Some("s3cret"));
+}
+
+#[test]
+fn the_login_flag_takes_no_empty_variable() {
+    refuses_the_login(Some("robot"), Some(""));
+    refuses_the_login(Some(""), Some("s3cret"));
 }
 
 #[tokio::test]

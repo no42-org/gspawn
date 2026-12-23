@@ -283,6 +283,35 @@ mod tests {
         assert!(!logged.contains("h17.test"), "{logged}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sixteen_logins_are_all_used_without_a_warning() {
+        let host = |n: usize| format!("h{n}.test");
+        let logins = Logins::new((1..=16).map(host).collect());
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.subscriber(EnvFilter::new("info")));
+        logins.welcomed((1..=16).map(|n| login(&host(n), "u", "p")).collect());
+        assert!(logins.for_image("h16.test/a:1").await.is_some());
+        assert_eq!(logs.text(), "");
+    }
+
+    #[tokio::test]
+    async fn a_second_login_for_a_host_is_ignored_with_a_warning() {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.subscriber(EnvFilter::new("info")));
+        logins().welcomed(vec![
+            login("registry.test", "first", "p"),
+            login("REGISTRY.test", "second", "p"),
+        ]);
+        let logged = logs.text();
+        assert_eq!(
+            logged
+                .matches("ignored a second registry login for \"registry.test\"")
+                .count(),
+            1,
+            "{logged}"
+        );
+    }
+
     #[tokio::test]
     async fn no_warning_names_the_user_or_the_password() {
         let logs = Logs::default();

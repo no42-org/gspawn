@@ -328,7 +328,9 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             let message = "the server has not ended yet, the stop continues";
             return Err(error(ErrorCode::Timeout, message));
         }
-        match self.shared.lock().get(name) {
+        // A spawn may have put a new server under the name since. Nobody asked that one to stop.
+        let table = self.shared.lock();
+        match table.get(name).filter(|e| e.stop.same_channel(&stop)) {
             Some(entry) if !ended(&entry.record.server.status.state) => Err(error(
                 ErrorCode::Internal,
                 "the server has not ended and the agent does not watch it",

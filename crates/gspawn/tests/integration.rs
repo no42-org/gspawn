@@ -72,15 +72,7 @@ impl Drop for TestAgent {
         let process = self.process.take().unwrap();
         let agent_id = process.agent_id().to_owned();
         drop(process);
-        // A drop cannot await, and may run inside a runtime, so this gets a thread of its own.
-        let removed = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(remove_containers(&agent_id));
-        })
-        .join();
+        let removed = run_apart(async move { remove_containers(&agent_id).await });
         if removed.is_err() && !std::thread::panicking() {
             panic!("cannot remove the test containers");
         }
@@ -117,6 +109,22 @@ async fn remove_containers(agent_id: &str) {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("the containers of {agent_id} are still there");
+}
+
+/// Runs `work` to its end on a thread and a runtime of its own, and returns `Err` when it
+/// panicked. For a drop, which cannot await and may run inside a runtime.
+fn run_apart<F>(work: F) -> std::thread::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    })
+    .join()
 }
 
 fn docker() -> Docker {
@@ -588,7 +596,6 @@ async fn a_spawn_sets_a_startup_setting() {
 const IMAGE: &str = "ghcr.io/no42-org/gspawn-openarena:1";
 
 /// Puts the image tag back on drop, also when the test fails.
-/// A drop cannot await, and may run inside a runtime, so this gets a thread of its own.
 struct TagRestorer {
     image_id: String,
 }
@@ -596,18 +603,11 @@ struct TagRestorer {
 impl Drop for TagRestorer {
     fn drop(&mut self) {
         let image_id = self.image_id.clone();
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let (repo, tag) = IMAGE.rsplit_once(':').unwrap();
-                    let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
-                    let _ = docker().tag_image(&image_id, Some(options)).await;
-                });
-        })
-        .join();
+        let _ = run_apart(async move {
+            let (repo, tag) = IMAGE.rsplit_once(':').unwrap();
+            let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
+            let _ = docker().tag_image(&image_id, Some(options)).await;
+        });
     }
 }
 

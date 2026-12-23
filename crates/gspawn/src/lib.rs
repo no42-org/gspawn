@@ -6,6 +6,7 @@
 //! The gspawn agent library.
 
 pub mod agent;
+pub mod beneath;
 pub mod config;
 pub mod console;
 pub mod containers;

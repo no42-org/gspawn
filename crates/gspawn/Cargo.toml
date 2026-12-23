@@ -17,7 +17,7 @@ gspawn-protocol.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ring = "0.17.14"
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 rustls.workspace = true
 rustls-native-certs = "0.8.5"
 serde.workspace = true

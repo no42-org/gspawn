@@ -194,6 +194,10 @@ async fn greet(socket: &mut Socket, hello: Hello) -> Result<Welcome, String> {
                         }
                         Ok(welcome)
                     }
+                    // The reason never quotes a value from the frame.
+                    Err(Unreadable::Drop(reason)) => {
+                        Err(format!("the broker answered the hello with {reason}"))
+                    }
                     _ => Err("the broker answered the hello with something else".into()),
                 };
             }
@@ -490,6 +494,29 @@ mod tests {
         let ended = connect_and_serve(&config_for(&url), &trust, &Scripted::new(1), FAST).await;
         assert_eq!(ended.welcomed_for, Duration::ZERO);
         assert!(ended.reason.contains("something else"), "{}", ended.reason);
+    }
+
+    #[tokio::test]
+    async fn a_welcome_with_a_bad_member_ends_the_connection_and_says_so() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await;
+            let welcome = r#"{"type":"welcome","registry_logins":[
+                {"registry":"marker.example.org","username":"marker-user","password":7319}]}"#;
+            ws.send(Message::text(welcome)).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let trust = Trust::new(None).unwrap();
+        let ended = connect_and_serve(&config_for(&url), &trust, &Scripted::new(1), FAST).await;
+        assert_eq!(ended.welcomed_for, Duration::ZERO);
+        let reason = ended.reason;
+        assert!(reason.contains("a welcome with a bad member"), "{reason}");
+        for value in ["marker", "7319"] {
+            assert!(!reason.contains(value), "{reason}");
+        }
     }
 
     #[test]

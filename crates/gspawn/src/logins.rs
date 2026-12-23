@@ -184,6 +184,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_login_without_a_registry_is_ignored_with_a_warning() {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.subscriber(EnvFilter::new("info")));
+        let read: RegistryLogin =
+            serde_json::from_str(r#"{"username": "u", "password": "p"}"#).unwrap();
+        let other = login("localhost:5099", "u2", "p2");
+        let logins = logins();
+        logins.welcomed(vec![read, other.clone()]);
+        assert_eq!(logins.for_image(LOCAL).await, Some(other));
+        let logged = logs.text();
+        assert!(
+            logged.contains("ignored the registry login for \"\": the registry is no host"),
+            "{logged}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_port_is_part_of_the_host() {
         let logins = logins();
         logins.welcomed(vec![login("registry.test:443", "u", "p")]);

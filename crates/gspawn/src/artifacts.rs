@@ -171,6 +171,7 @@ pub struct Artifacts {
 pub struct Opened {
     pub file: File,
     /// The size of the file when it was opened.
+    /// A game that still writes the file may grow it past this size. A reader stops here.
     pub size_bytes: u64,
 }
 

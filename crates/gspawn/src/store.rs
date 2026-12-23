@@ -157,12 +157,17 @@ impl Store {
     /// files of an earlier one: a container wrote them, and the agent writes below this
     /// directory as root.
     pub fn create_server_dir(&self, name: &str, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
-        let dir = self.servers.join(name);
+        let dir = self.server_dir(name);
         DirBuilder::new().mode(0o700).create(&dir)?;
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
         }
         Ok(dir)
+    }
+
+    /// Where the writable directory of a server is, whether or not it exists.
+    pub fn server_dir(&self, name: &str) -> PathBuf {
+        self.servers.join(name)
     }
 
     /// Writes the agent's own config file for a server, mode 0400, owned by `owner` when given.
@@ -212,7 +217,7 @@ impl Store {
         // The exception is an ended record found at start beside a running container of its
         // name. That game can swap a directory for a link between the check and the unlink,
         // and then a file of the config's name in a directory outside is unlinked.
-        let mut at = self.servers.join(name);
+        let mut at = self.server_dir(name);
         for part in relative.parent().into_iter().flat_map(Path::components) {
             at.push(part);
             match fs::symlink_metadata(&at) {
@@ -226,7 +231,7 @@ impl Store {
             }
         }
         // Removing a link removes the link, not what it points to.
-        missing_is_ok(fs::remove_file(self.servers.join(name).join(&relative)))
+        missing_is_ok(fs::remove_file(self.server_dir(name).join(&relative)))
     }
 
     /// Where the server log of a server is kept: `<name>.log` beside its record.
@@ -270,7 +275,7 @@ impl Store {
     /// server log and its record. Missing pieces are not an error.
     /// On an error the record is still there, so a later call can finish the work.
     pub fn remove(&self, name: &str) -> io::Result<()> {
-        missing_is_ok(fs::remove_dir_all(self.servers.join(name)))?;
+        missing_is_ok(fs::remove_dir_all(self.server_dir(name)))?;
         self.remove_secret(name)?;
         self.remove_log(name)?;
         // Last, because the record is what tells the agent that the server has files.

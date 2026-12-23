@@ -203,6 +203,7 @@ fn stored(name: &str, state: ServerState, container_id: Option<&str>) -> Record 
         password: STORED_PASSWORD.into(),
         container_id: container_id.map(Into::into),
         stop_asked: None,
+        deadline: None,
         package: Some(packaged()),
         config: None,
     }
@@ -1638,7 +1639,12 @@ async fn dropping_a_server_sends_no_event() {
 #[tokio::test(start_paused = true)]
 async fn a_live_server_is_never_dropped() {
     let mut rig = Rig::new().await;
-    let name = rig.ready("k1").await;
+    // The longest lifetime, so the server is still live after the sleep.
+    rig.servers
+        .spawn(with_lifetime("k1", 604_800))
+        .await
+        .unwrap();
+    let name = rig.until(ServerState::Ready).await.spec.name;
     tokio::time::sleep(3 * KEEP).await;
     assert_eq!(rig.servers.attach().0[0].status.state, ServerState::Ready);
     assert!(files(&rig, &name).1.exists());
@@ -2483,7 +2489,7 @@ fn a_spawn_without_settings_keeps_its_digest() {
     // change would make a repeated spawn of a saved server a conflict.
     assert_eq!(
         spec_digest(&spec("k1")),
-        "7d389cc81117a4f8eac8c968d664b096c15efa0f5ad336a25b0937db66f89778"
+        "7ecbd50dcd13dd79efb8bb3535de7034b34bf3b9156c6c7d1bf5e9e0419e8011"
     );
     // The name is not part of the digest.
     assert_eq!(spec_digest(&spec("k2")), spec_digest(&spec("k1")));
@@ -2593,7 +2599,7 @@ fn a_spawn_with_a_setting_keeps_its_digest() {
     let spawn = with_setting("k1", "mode", "duel");
     assert_eq!(
         spec_digest(&spawn),
-        "9bd2a72034bdff05115c4836ce586b33407afadb9b198eaacc1cf463cc609029"
+        "467ebc147c678d8c733ec04e05d4cafe0e33c245d13db6108b3aeaaec7344bfd"
     );
 }
 
@@ -3238,4 +3244,221 @@ async fn a_purged_name_takes_a_new_spawn() {
     rig.until(ServerState::Ready).await;
     let config = std::fs::read_to_string(rig.config_file("k1")).unwrap();
     assert_eq!(config, "map other\n");
+}
+
+/// `spec(name)` with a lifetime of `secs`.
+fn with_lifetime(name: &str, secs: u32) -> Spawn {
+    Spawn {
+        max_lifetime_secs: Some(secs),
+        ..spec(name)
+    }
+}
+
+/// The wall clock in Unix seconds.
+fn unix_now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_secs()
+}
+
+/// A server spawned with a lifetime of 60 seconds, once its lifetime stop has begun.
+async fn lifetime_stopping(rig: &mut Rig, name: &str) {
+    rig.servers.spawn(with_lifetime(name, 60)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+}
+
+/// Waits for the end of a server and checks that it stopped for its lifetime.
+async fn assert_lifetime_end(rig: &mut Rig, name: &str) {
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.spec.name, name);
+    assert_eq!(stopped.status.reason, Some(EndReason::Lifetime));
+    assert_eq!(rig.record(name).stop_asked, Some(EndReason::Lifetime));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_digest_counts_the_lifetime() {
+    let rig = Rig::new().await;
+    let first = rig.servers.spawn(spec("k1")).await.unwrap();
+    assert_eq!(first.spec.max_lifetime_secs, Some(43200));
+    let again = rig.servers.spawn(with_lifetime("k1", 43200)).await.unwrap();
+    assert_eq!(again, first);
+    let other = rig.servers.spawn(with_lifetime("k1", 3600)).await;
+    assert_eq!(error_code(other), ErrorCode::NameConflict);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_server_has_a_deadline() {
+    let rig = Rig::new().await;
+    rig.servers.spawn(with_lifetime("k1", 3600)).await.unwrap();
+    rig.servers.spawn(spec("k2")).await.unwrap();
+    for (name, secs) in [("k1", 3600), ("k2", 43200)] {
+        let deadline = rig.record(name).deadline.expect("a deadline");
+        let expected = unix_now() + secs;
+        assert!(
+            deadline.abs_diff(expected) <= 5,
+            "{name}: {deadline} {expected}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_server_ends_at_its_lifetime() {
+    let mut rig = Rig::new().await;
+    lifetime_stopping(&mut rig, "k1").await;
+    settle(|| rig.consoles.commands().contains(&"quit".to_string())).await;
+    assert_lifetime_end(&mut rig, "k1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_server_ends_at_its_lifetime() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    assert_eq!(rig.next().await.status.state, ServerState::Fetching);
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_lifetime_end(&mut rig, "k1").await;
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_starting_server_ends_at_its_lifetime() {
+    let mut rig = Rig::new().await;
+    rig.consoles.fail_next(usize::MAX);
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    rig.until(ServerState::Starting).await;
+    // The lifetime counts from the spawn, so it ends before the start timeout.
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+    assert_lifetime_end(&mut rig, "k1").await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill("c1".into())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_before_the_deadline_keeps_its_reason() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    rig.servers.stop("k1").await.unwrap();
+    let stopped = rig.until(ServerState::Stopped).await;
+    assert_eq!(stopped.status.reason, Some(EndReason::Requested));
+    assert_eq!(rig.record("k1").stop_asked, Some(EndReason::Requested));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_lifetime_stop_does_not_change_the_reason() {
+    let mut rig = Rig::new().await;
+    rig.containers.hold_save_log(true);
+    lifetime_stopping(&mut rig, "k1").await;
+    let servers = Arc::clone(&rig.servers);
+    let stop = tokio::spawn(async move { servers.stop("k1").await });
+    // The fake's quit does not end the server, so the container is killed after the grace.
+    tokio::time::sleep(STOP_GRACE).await;
+    let_others_run().await;
+    assert_eq!(rig.calls(is_save_log), [Call::SaveLog("c1".into())]);
+    assert!(rig.quiet(), "no end while the log is copied");
+    rig.containers.hold_save_log(false);
+    stop.await.unwrap().unwrap();
+    assert_lifetime_end(&mut rig, "k1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_passed_while_the_agent_was_down() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let mut record = stored(STORED, ServerState::Ready, Some(&container));
+    record.deadline = Some(1);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await[0].status.state, ServerState::Ready);
+    assert_eq!(rig.next().await.status.state, ServerState::Stopping);
+    assert_lifetime_end(&mut rig, STORED).await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_in_a_lifetime_stop_keeps_the_reason() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let mut record = stored(STORED, ServerState::Stopping, Some(&container));
+    record.stop_asked = Some(EndReason::Lifetime);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await[0].status.state, ServerState::Stopping);
+    assert_lifetime_end(&mut rig, STORED).await;
+    assert_eq!(rig.calls(is_kill), [Call::Kill(container)]);
+
+    let mut rig = Rig::new().await;
+    let mut record = stored(STORED, ServerState::Stopping, None);
+    record.stop_asked = Some(EndReason::Lifetime);
+    rig.save(&record);
+    let list = rig.reopen().await;
+    assert_eq!(list[0].status.state, ServerState::Stopped);
+    assert_eq!(list[0].status.reason, Some(EndReason::Lifetime));
+    assert_eq!(rig.record(STORED).server, list[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unmanaged_server_has_no_deadline() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let mut record = unreadable(stored(STORED, ServerState::Ready, Some(&container)));
+    record.deadline = Some(1);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await, [orphaned(&container)]);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(rig.quiet());
+    assert!(rig.calls(is_kill).is_empty());
+    assert!(rig.record(STORED) == record, "the record is untouched");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_without_a_deadline_has_no_limit() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some(STORED));
+    let record = stored(STORED, ServerState::Ready, Some(&container));
+    assert_eq!(record.deadline, None);
+    rig.save(&record);
+    assert_eq!(rig.reopen().await[0].status.state, ServerState::Ready);
+    // Past the longest lifetime a spawn can ask for.
+    tokio::time::sleep(Duration::from_secs(604_800 + 60)).await;
+    assert!(rig.quiet());
+    assert!(rig.calls(is_kill).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lifetime_that_ends_during_the_pull_starts_no_container() {
+    let mut rig = Rig::new().await;
+    rig.pull_needed();
+    rig.containers.hold_pull(true);
+    rig.servers.spawn(with_lifetime("k1", 60)).await.unwrap();
+    assert_eq!(rig.next().await.status.state, ServerState::Fetching);
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    rig.containers.hold_pull(false);
+    assert_lifetime_end(&mut rig, "k1").await;
+    let_others_run().await;
+    assert!(rig.calls(is_start).is_empty());
+    assert_eq!(rig.record("k1").server.status.port, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetching_record_with_a_stop_asked_for_and_an_exited_container_fails() {
+    let mut rig = Rig::new().await;
+    let container = rig.containers.place(Some("match-1"));
+    rig.containers.exit(&container, 1);
+    // As a spawn leaves it in `fetching`: no package and no port yet.
+    let mut record = stored("match-1", ServerState::Fetching, None);
+    record.package = None;
+    record.server.status.port = None;
+    record.config = Some(CONFIG.into());
+    record.stop_asked = Some(EndReason::Requested);
+    rig.save(&record);
+    let listed = rig.reopen().await;
+    assert_eq!(listed[0].status.state, ServerState::Failed);
+    assert_eq!(listed[0].status.reason, Some(EndReason::StartFailed));
+    assert_eq!(
+        listed[0].status.message.as_deref(),
+        Some("the agent cannot read the server's definition")
+    );
+    assert_eq!(rig.record("match-1").config, None);
+    settle(|| rig.calls(is_remove) == [Call::Remove(container.clone())]).await;
+    assert!(rig.calls(is_pull).is_empty());
 }

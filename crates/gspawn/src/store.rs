@@ -20,13 +20,18 @@ use tempfile::NamedTempFile;
 pub struct Record {
     /// The server as the broker sees it. Its name names the record's files.
     pub server: Server,
-    /// SHA-256 of the spawn's package, config and settings, hex. Tells a retry from a conflict.
+    /// SHA-256 of the spawn's package, config, lifetime and settings, hex. Tells a retry from a
+    /// conflict.
     pub spec_digest: String,
     pub password: String,
     pub container_id: Option<String>,
     /// Why a stop was asked for, `requested` or `lifetime`, from the moment it was.
     /// Tells a stop from a crash after a restart, and gives the end its reason.
     pub stop_asked: Option<EndReason>,
+    /// When the server reaches its lifetime, in Unix seconds, as the wall clock read at the
+    /// spawn. `None` for a server without a limit.
+    #[serde(default)]
+    pub deadline: Option<u64>,
     /// The package the server runs. `None` until the server leaves `fetching`.
     #[serde(default)]
     pub package: Option<Packaged>,
@@ -57,6 +62,7 @@ impl fmt::Debug for Record {
             .field("password", &"<redacted>")
             .field("container_id", &self.container_id)
             .field("stop_asked", &self.stop_asked)
+            .field("deadline", &self.deadline)
             .field("package", &self.package)
             .field("config", &self.config.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -278,6 +284,7 @@ mod tests {
             password: "Pa55wordPa55wordPa55word".into(),
             container_id: Some("c0ffee".into()),
             stop_asked: None,
+            deadline: None,
             package: Some(Packaged {
                 image: "registry.test/games/openarena:1".into(),
                 image_id: "sha256:0a".into(),

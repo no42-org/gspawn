@@ -271,6 +271,7 @@ fn unmanaged(name: String, container_id: &str) -> Record {
         password: String::new(),
         container_id: Some(container_id.into()),
         stop_asked: None,
+        deadline: None,
         package: None,
         config: None,
     }

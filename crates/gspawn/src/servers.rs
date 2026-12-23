@@ -31,7 +31,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until};
 
@@ -270,7 +270,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
             let dropped = dropping.as_ref().map(|d| &d.stop);
             match shared.place(&spawn, &digest, dropped)? {
                 Placed::Taken(server) => return Ok(server),
-                Placed::New(record, stop) => break (record, stop),
+                Placed::New(record, stop) => break (*record, stop),
                 Placed::Drop(stop, container, done) => {
                     let drop = Dropping {
                         shared,
@@ -579,9 +579,12 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         } else {
             self.check_limit(&table)?;
         }
+        let spec = spawn.spec();
+        // The lifetime counts from now.
+        let deadline = (spec.max_lifetime_secs).map(|secs| unix_now() + u64::from(secs));
         let record = Record {
             server: Server {
-                spec: spawn.spec(),
+                spec,
                 status: ServerStatus {
                     state: ServerState::Fetching,
                     address: Some(self.options.address.clone()),
@@ -598,6 +601,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             password: Alphanumeric.sample_string(&mut rand::rng(), 24),
             container_id: None,
             stop_asked: None,
+            deadline,
             package: None,
             config: Some(spawn.config.clone()),
         };
@@ -620,7 +624,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             },
         );
         self.publish(&record.server);
-        Ok(Placed::New(record, stop_asked))
+        Ok(Placed::New(Box::new(record), stop_asked))
     }
 
     /// `server_limit` when the live servers in `table` fill the agent's limit.
@@ -817,6 +821,8 @@ struct Life<C: Containers, K: Consoles> {
     record: Record,
     /// Turns true when a stop is asked for. Dropped when the task ends, which tells `stop`.
     stop: watch::Receiver<bool>,
+    /// When the server reaches its lifetime. `None` for a server without a limit.
+    deadline: Option<Instant>,
 }
 
 /// What a server with a port runs: its package's definition and its console.
@@ -902,8 +908,8 @@ enum Placed {
     /// The server the name holds answers the spawn as it is now.
     Taken(Server),
     /// A new server, saved, listed and published, with the receiver its task watches for a
-    /// stop. The task is not launched yet.
-    New(Record, watch::Receiver<bool>),
+    /// stop. The task is not launched yet. Boxed, because a record is large.
+    New(Box<Record>, watch::Receiver<bool>),
     /// The name holds a failed server, whose table entry holds this `stop` sender and which
     /// may have left this container. The caller drops it: it removes the container, then
     /// places again. The entry is marked until the last sender, held by the caller, goes.
@@ -961,20 +967,39 @@ enum Probe {
 }
 
 impl<C: Containers, K: Consoles> Life<C, K> {
-    /// The task of the server of `record`, which stops when `stop` turns true.
+    /// The task of the server of `record`, which stops when `stop` turns true or at the
+    /// record's deadline. The deadline is read against the wall clock once, here. One that has
+    /// passed is due at once.
     fn new(shared: Arc<Shared<C, K>>, record: Record, stop: watch::Receiver<bool>) -> Self {
+        // A deadline too far out for an `Instant` is never reached.
+        let deadline = record.deadline.and_then(|at| {
+            let left = Duration::from_secs(at.saturating_sub(unix_now()));
+            Instant::now().checked_add(left)
+        });
         Life {
             shared,
             record,
             stop,
+            deadline,
         }
     }
 
-    /// Resolves once this server is to stop, with the reason of the stop.
+    /// Resolves once this server is to stop, with the reason: `requested` once a stop is asked
+    /// for, `lifetime` at the deadline. A stop asked for wins when both hold.
     async fn asked_to_stop(&mut self) -> EndReason {
-        // The table keeps the sender while the server is listed, so the channel stays open.
-        let _ = self.stop.wait_for(|asked| *asked).await;
-        EndReason::Requested
+        let deadline = self.deadline;
+        let lifetime = async move {
+            match deadline {
+                Some(at) => sleep_until(at).await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            // The table keeps the sender while the server is listed, so the channel stays open.
+            _ = self.stop.wait_for(|asked| *asked) => EndReason::Requested,
+            () = lifetime => EndReason::Lifetime,
+        }
     }
 
     /// Runs `task` in the background as this server's task. A panic in it ends the server
@@ -1442,7 +1467,7 @@ fn container_ref(record: &Record) -> String {
     named.unwrap_or_else(|| container_name(&record.server.spec.name))
 }
 
-/// SHA-256 of package, config, and each setting's name and value, as hex.
+/// SHA-256 of package, config, lifetime, and each setting's name and value, as hex.
 /// Each part is prefixed with its length, so two different specs never hash the same bytes.
 /// The name is the table's key and is not part of it.
 fn spec_digest(spawn: &Spawn) -> String {
@@ -1451,7 +1476,9 @@ fn spec_digest(spawn: &Spawn) -> String {
         sha.update(&(part.len() as u64).to_be_bytes());
         sha.update(part.as_bytes());
     };
-    for part in [&spawn.package, &spawn.config] {
+    // With the default filled in, so a spawn that names the default is the same spec.
+    let lifetime = spawn.spec().max_lifetime_secs.unwrap_or_default();
+    for part in [&spawn.package, &spawn.config, &lifetime.to_string()] {
         add(part);
     }
     for (name, value) in &spawn.settings {
@@ -1463,6 +1490,13 @@ fn spec_digest(spawn: &Spawn) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The wall clock in Unix seconds. A clock before 1970 reads as 0.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn ended(state: &ServerState) -> bool {

@@ -2861,12 +2861,33 @@ async fn a_server_that_ended_in_fetching_has_no_log() {
 async fn a_failed_log_copy_does_not_change_the_end() {
     let mut rig = Rig::new().await;
     let name = rig.ready("k1").await;
-    rig.containers.fail_save_log(1);
+    // The copy before the end, and the one again before the removal.
+    rig.containers.fail_save_log(2);
     rig.servers.stop(&name).await.unwrap();
     let stopped = rig.until(ServerState::Stopped).await;
     assert_eq!(stopped.status.reason, Some(EndReason::Requested));
     assert_eq!(server_log(&rig, &name), None);
     settle(|| rig.calls(is_remove) == [Call::Remove("c1".into())]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_keeps_the_log_before_it_removes_the_container() {
+    let mut rig = Rig::new().await;
+    let name = rig.ready("k1").await;
+    // Both copies at the end fail, and so does the removal, as in a Docker hiccup.
+    rig.containers.fail_save_log(2);
+    rig.containers.fail_removes(1);
+    rig.servers.stop(&name).await.unwrap();
+    settle(|| rig.calls(is_remove).len() == 1).await;
+    assert_eq!(server_log(&rig, &name), None);
+    tokio::time::sleep(SWEEP_EVERY).await;
+    settle(|| rig.calls(is_remove).len() == 2).await;
+    assert_eq!(server_log(&rig, &name).as_deref(), Some("log line\n"));
+    let calls = rig.calls(is_save_log_or_remove);
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [Call::SaveLog("c1".into()), Call::Remove("c1".into())]
+    );
 }
 
 #[tokio::test(start_paused = true)]

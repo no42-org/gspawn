@@ -227,8 +227,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 .insert(entry.record.server.spec.name.clone(), entry);
         }
         for (name, container) in removals {
-            shared.keep_log(&name, &container).await;
-            if let Err(e) = shared.containers.remove(&container).await {
+            if let Err(e) = shared.remove_container(&name, Some(&container)).await {
                 tracing::warn!(server = %name, error = %e, "cannot remove the container");
             }
         }
@@ -290,8 +289,11 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                         stop,
                         _done: done,
                     };
-                    let removed =
-                        shared.remove_ended_container(&spawn.name, &drop.stop, &container);
+                    let removed = shared.remove_ended_container(
+                        &spawn.name,
+                        &drop.stop,
+                        container.as_deref(),
+                    );
                     if !removed.await {
                         return Err(cannot_drop());
                     }
@@ -364,14 +366,14 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
                 match &entry.dropping {
                     Some(mark) => mark.clone(),
                     None => {
-                        let container = container_ref(&entry.record);
+                        let container = entry.record.container_id.clone();
                         break (Dropping::mark(shared, name, entry), container);
                     }
                 }
             };
             while mark.changed().await.is_ok() {}
         };
-        let removed = shared.remove_ended_container(name, &dropping.stop, &container);
+        let removed = shared.remove_ended_container(name, &dropping.stop, container.as_deref());
         if !removed.await {
             let message = "cannot remove the container of the server";
             return Err(error(ErrorCode::Internal, message));
@@ -575,7 +577,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 if let Some(mark) = &entry.dropping {
                     return Ok(Placed::Wait(mark.clone()));
                 }
-                let (stop, container) = (entry.stop.clone(), container_ref(&entry.record));
+                let (stop, container) = (entry.stop.clone(), entry.record.container_id.clone());
                 let (done, mark) = watch::channel(());
                 if let Some(entry) = table.get_mut(&spawn.name) {
                     entry.dropping = Some(mark);
@@ -663,7 +665,8 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     }
 
     /// Waits until the task of the ended server `name`, whose table entry holds `stop`, is
-    /// over, at most `STOP_TIMEOUT`, then removes the `container` that server may have left.
+    /// over, at most `STOP_TIMEOUT`, then removes the container that server may have left,
+    /// as `remove_container` does with the `container_id` of its record.
     /// The task removes that container itself after it has published the end, and Docker
     /// refuses a second removal while the first one runs. False when either fails, which is
     /// logged.
@@ -671,7 +674,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         &self,
         name: &str,
         stop: &watch::Sender<bool>,
-        container: &str,
+        container_id: Option<&str>,
     ) -> bool {
         if tokio::time::timeout(STOP_TIMEOUT, stop.closed())
             .await
@@ -680,7 +683,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             tracing::warn!(server = %name, "the task of an ended server is not over");
             return false;
         }
-        match self.containers.remove(container).await {
+        match self.remove_container(name, container_id).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(server = %name, error = %e, "cannot remove the container of an ended server");
@@ -789,6 +792,25 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         if let Err(e) = self.containers.save_log(container, &path).await {
             tracing::warn!(server = %name, error = %e, "cannot save the server log");
         }
+    }
+
+    /// Removes the container that the ended server `name` may have left: `container_id` when
+    /// its record names one, else the container of the server's name. Saves the log of the
+    /// container the record names first, as `keep_log` does. A container the record does not
+    /// name may be a leftover of an earlier server under the name, so its log is not saved.
+    async fn remove_container(
+        &self,
+        name: &str,
+        container_id: Option<&str>,
+    ) -> Result<(), ContainerError> {
+        let container = match container_id {
+            Some(container) => {
+                self.keep_log(name, container).await;
+                container.to_owned()
+            }
+            None => container_name(name),
+        };
+        self.containers.remove(&container).await
     }
 
     /// Logs and sends one `server_state` event. The message of an end is printable already.
@@ -955,10 +977,10 @@ enum Placed {
     /// A new server, saved, listed and published, with the receiver its task watches for a
     /// stop. The task is not launched yet. Boxed, because a record is large.
     New(Box<Record>, watch::Receiver<bool>),
-    /// The name holds a failed server, whose table entry holds this `stop` sender and which
-    /// may have left this container. The caller drops it: it removes the container, then
-    /// places again. The entry is marked until the last sender, held by the caller, goes.
-    Drop(watch::Sender<bool>, String, watch::Sender<()>),
+    /// The name holds a failed server, whose table entry holds this `stop` sender and whose
+    /// record names this container, if any. The caller drops it: it removes the container
+    /// that server may have left, then places again. The entry is marked until the last sender, held by the caller, goes.
+    Drop(watch::Sender<bool>, Option<String>, watch::Sender<()>),
     /// Another spawn or a purge drops the server of the name, or the sweep removes its
     /// container. Wait until this closes, then place again.
     Wait(watch::Receiver<()>),
@@ -1387,7 +1409,8 @@ impl<C: Containers, K: Consoles> Life<C, K> {
     }
 
     /// Keeps the server log, records and publishes how the server ended, then removes its
-    /// container. So a broker that sees the end can read the server log at once.
+    /// container. So a broker that sees the end can read the server log at once. A copy that
+    /// failed is tried again before the removal.
     /// Dropping `self` at the end tells every waiting `stop` that the server has ended.
     async fn end(mut self, end: End) {
         if let Some(container) = &self.record.container_id {
@@ -1401,10 +1424,10 @@ impl<C: Containers, K: Consoles> Life<C, K> {
         // record with its config. The broker was told `failed`, and the next restart carries
         // on with the server.
         let _ = self.shared.commit(&self.record);
+        let name = &self.record.server.spec.name;
         if let Some(container) = &self.record.container_id
-            && let Err(e) = self.shared.containers.remove(container).await
+            && let Err(e) = self.shared.remove_container(name, Some(container)).await
         {
-            let name = &self.record.server.spec.name;
             tracing::warn!(server = %name, error = %e, "cannot remove the container");
         }
     }

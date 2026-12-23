@@ -19,7 +19,9 @@ mod server;
 mod version;
 
 pub use agent::{AgentMessage, ErrorCode, Event, Hello, Outcome, ProtocolError, Reply, ReplyBody};
-pub use broker::{BrokerMessage, Call, Request, Spawn, Unreadable, Welcome};
+pub use broker::{
+    BrokerMessage, Call, DEFAULT_MAX_LIFETIME_SECS, Request, Spawn, Unreadable, Welcome,
+};
 pub use close::CloseReason;
 pub use enroll::{EnrollRefusal, EnrollRequest, EnrollResponse};
 pub use name::{is_server_name, is_server_ref, unmanaged_name};

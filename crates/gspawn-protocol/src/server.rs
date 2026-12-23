@@ -19,6 +19,11 @@ pub struct ServerSpec {
     /// The game settings the broker chose. Left out when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
+    /// The longest the server lives, in seconds from the spawn.
+    /// The agent fills in the default, so every server it manages has one.
+    /// Left out for an `unmanaged` server, which has no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_secs: Option<u32>,
 }
 
 /// Where a game server is in its life.
@@ -99,6 +104,9 @@ pub enum ServerState {
 pub enum EndReason {
     /// The broker sent `stop`. Goes with `stopped`.
     Requested,
+    /// The server reached its `max_lifetime_secs`, so the agent stopped it.
+    /// Goes with `stopped`.
+    Lifetime,
     /// The image was not on the box and could not be pulled.
     ImagePullFailed,
     /// The container could not be started.
@@ -171,6 +179,7 @@ mod tests {
     fn end_reasons_wire_values() {
         let reasons = [
             (EndReason::Requested, "requested"),
+            (EndReason::Lifetime, "lifetime"),
             (EndReason::ImagePullFailed, "image_pull_failed"),
             (EndReason::StartFailed, "start_failed"),
             (EndReason::StartTimeout, "start_timeout"),
@@ -217,6 +226,7 @@ mod tests {
                 name: "match-1".into(),
                 package: "arena:1".into(),
                 settings: BTreeMap::new(),
+                max_lifetime_secs: None,
             },
             status: ServerStatus {
                 state: ServerState::Fetching,
@@ -242,6 +252,11 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(read.spec.settings["dedicated"], "1");
+        assert_eq!(read.spec.max_lifetime_secs, None);
         assert_eq!(read.status.port, Some(27960));
+        let read: ServerSpec = serde_json::from_value(json!({"name": "m", "package": "arena:1",
+                                          "max_lifetime_secs": 3600}))
+        .unwrap();
+        assert_eq!(read.max_lifetime_secs, Some(3600));
     }
 }

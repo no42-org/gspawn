@@ -260,6 +260,7 @@ mod tests {
                     name: name.into(),
                     package: "openarena:1".into(),
                     settings: Default::default(),
+                    max_lifetime_secs: Some(43200),
                 },
                 status: ServerStatus {
                     state: ServerState::Starting,

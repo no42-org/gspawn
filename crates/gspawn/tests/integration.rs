@@ -129,6 +129,7 @@ fn spawn_call(name: &str, config: &str) -> Call {
             package: "gspawn-openarena:1".into(),
             settings: BTreeMap::new(),
             config: config.into(),
+            max_lifetime_secs: None,
         },
     }
 }

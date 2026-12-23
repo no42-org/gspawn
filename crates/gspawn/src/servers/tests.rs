@@ -246,6 +246,7 @@ fn unmanaged(name: &str, container_id: &str) -> Server {
             name: name.into(),
             package: String::new(),
             settings: BTreeMap::new(),
+            max_lifetime_secs: None,
         },
         status: ServerStatus {
             state: ServerState::Unmanaged,
@@ -267,6 +268,7 @@ fn spec(name: &str) -> Spawn {
         package: "arena:1".into(),
         settings: BTreeMap::new(),
         config: CONFIG.into(),
+        max_lifetime_secs: None,
     }
 }
 

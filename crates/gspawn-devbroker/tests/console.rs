@@ -155,6 +155,7 @@ fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
                     name: "srv-1".into(),
                     package: "openarena:1".into(),
                     settings: Default::default(),
+                    max_lifetime_secs: None,
                 },
                 status: ServerStatus {
                     state: ServerState::Failed,

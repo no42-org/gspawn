@@ -94,15 +94,25 @@ pub struct Spawn {
     pub settings: BTreeMap<String, String>,
     /// The text of the server config file. Never sent back.
     pub config: String,
+    /// The longest the server lives, in seconds from the spawn, 60 to 604800.
+    /// Then the agent stops it, and it ends `stopped` with the reason `lifetime`.
+    /// Left out, `DEFAULT_MAX_LIFETIME_SECS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_secs: Option<u32>,
 }
+
+/// The lifetime of a server whose spawn names none: 12 hours.
+pub const DEFAULT_MAX_LIFETIME_SECS: u32 = 43_200;
 
 impl Spawn {
     /// The spec without the config text, as the agent reports the server.
+    /// It always holds a lifetime: the default when the spawn names none.
     pub fn spec(&self) -> ServerSpec {
         ServerSpec {
             name: self.name.clone(),
             package: self.package.clone(),
             settings: self.settings.clone(),
+            max_lifetime_secs: Some(self.max_lifetime_secs.unwrap_or(DEFAULT_MAX_LIFETIME_SECS)),
         }
     }
 }
@@ -114,6 +124,7 @@ impl fmt::Debug for Spawn {
             .field("package", &self.package)
             .field("settings", &self.settings)
             .field("config", &"<redacted>")
+            .field("max_lifetime_secs", &self.max_lifetime_secs)
             .finish()
     }
 }
@@ -220,6 +231,10 @@ impl Call {
                 (
                     spawn.settings.values().all(|v| visible_ascii(v, 64)),
                     "a setting value must be 1 to 64 bytes of visible ASCII",
+                ),
+                (
+                    (spawn.max_lifetime_secs).is_none_or(|secs| (60..=604_800).contains(&secs)),
+                    "max_lifetime_secs must be 60 to 604800",
                 ),
             ],
             Call::Stop { name } | Call::Purge { name } | Call::Status { name } => {
@@ -365,6 +380,7 @@ mod tests {
                 package: "openarena:1".into(),
                 settings: BTreeMap::new(),
                 config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
+                max_lifetime_secs: None,
             },
         };
         assert_wire(
@@ -484,6 +500,7 @@ mod tests {
                 name: "match-1".into(),
                 package: "arena:1".into(),
                 settings: BTreeMap::from([("dedicated".into(), "1".into())]),
+                max_lifetime_secs: Some(43200),
             }
         );
         assert!(!format!("{spec:?}").contains("q3dm17"));
@@ -554,6 +571,7 @@ mod tests {
             package: "openarena:1".into(),
             settings: BTreeMap::new(),
             config: "set rconpassword s3cret\n".into(),
+            max_lifetime_secs: None,
         };
         let shown = format!("{spawn:?}");
         assert!(
@@ -588,6 +606,35 @@ mod tests {
         assert_eq!(spawn.settings["fs_game"], "cpma");
         let parsed = BrokerMessage::parse(&frame.to_string()).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), frame);
+    }
+
+    #[test]
+    fn a_spawn_without_a_lifetime_gets_the_default_in_its_spec() {
+        let spawn = parsed_spawn(&spawn_with(json!({})));
+        assert_eq!(spawn.max_lifetime_secs, None);
+        assert_eq!(spawn.spec().max_lifetime_secs, Some(43200));
+        assert_eq!(DEFAULT_MAX_LIFETIME_SECS, 43200);
+        let spawn = parsed_spawn(&spawn_with(json!({"max_lifetime_secs": 3600})));
+        assert_eq!(spawn.spec().max_lifetime_secs, Some(3600));
+    }
+
+    #[test]
+    fn spawn_limits_the_lifetime() {
+        for secs in [59, 604801] {
+            let reply = answer(&spawn_with(json!({"max_lifetime_secs": secs})));
+            assert_eq!(
+                reply.outcome,
+                Outcome::Error(ProtocolError {
+                    code: ErrorCode::BadRequest,
+                    message: "bad spawn request: max_lifetime_secs must be 60 to 604800".into(),
+                }),
+                "{secs}"
+            );
+        }
+        for secs in [60, 604800] {
+            let spawn = parsed_spawn(&spawn_with(json!({"max_lifetime_secs": secs})));
+            assert_eq!(spawn.max_lifetime_secs, Some(secs));
+        }
     }
 
     #[test]

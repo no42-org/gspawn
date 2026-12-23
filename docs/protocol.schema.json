@@ -69,6 +69,11 @@
           "type": "string"
         },
         {
+          "const": "lifetime",
+          "description": "The server reached its `max_lifetime_secs`, so the agent stopped it.\nGoes with `stopped`.",
+          "type": "string"
+        },
+        {
           "const": "image_pull_failed",
           "description": "The image was not on the box and could not be pulled.",
           "type": "string"
@@ -721,6 +726,15 @@
     "ServerSpec": {
       "description": "What a broker asked for: the server's name, its package and its settings.\nThe `config` text of a spawn is not part of it and is never sent back.",
       "properties": {
+        "max_lifetime_secs": {
+          "description": "The longest the server lives, in seconds from the spawn.\nThe agent fills in the default, so every server it manages has one.\nLeft out for an `unmanaged` server, which has no limit.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "name": {
           "description": "The server's name. Unique on one agent.",
           "type": "string"
@@ -872,6 +886,15 @@
         "config": {
           "description": "The text of the server config file. Never sent back.",
           "type": "string"
+        },
+        "max_lifetime_secs": {
+          "description": "The longest the server lives, in seconds from the spawn, 60 to 604800.\nThen the agent stops it, and it ends `stopped` with the reason `lifetime`.\nLeft out, `DEFAULT_MAX_LIFETIME_SECS`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "name": {
           "description": "The server's name, picked by the broker. Unique on one agent.",

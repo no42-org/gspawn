@@ -158,6 +158,7 @@ mod tests {
                 name: "match-7".into(),
                 package: "openarena:1".into(),
                 settings: Default::default(),
+                max_lifetime_secs: None,
             },
             status: ServerStatus {
                 state,

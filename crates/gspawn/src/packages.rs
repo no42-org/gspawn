@@ -321,6 +321,18 @@ fn allowed_value(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Whether `host` can start a trusted prefix: no `/`, no whitespace, no uppercase letter,
+/// and it holds a `.` or a `:` or is `localhost`.
+pub fn is_registry_host(host: &str) -> bool {
+    !host.contains(|c: char| c == '/' || c.is_whitespace() || c.is_uppercase())
+        && (host.contains(['.', ':']) || host == "localhost")
+}
+
+/// The first `/`-separated component of `prefix`.
+fn host_of(prefix: &str) -> &str {
+    prefix.split('/').next().unwrap_or_default()
+}
+
 /// The registry prefixes an agent trusts, in the order it tries them.
 /// A prefix is a registry host, perhaps followed by a path: `ghcr.io/no42-org`.
 pub struct Registries {
@@ -337,8 +349,7 @@ impl Registries {
     /// A refusal names the prefix, made printable.
     pub fn new(prefixes: Vec<String>) -> Result<Registries, String> {
         for prefix in &prefixes {
-            let host = prefix.split('/').next().unwrap_or_default();
-            let has_host = host.contains(['.', ':']) || host == "localhost";
+            let has_host = is_registry_host(host_of(prefix));
             let plain = !prefix.split('/').any(str::is_empty)
                 && !prefix.contains(|c: char| c.is_whitespace() || c.is_uppercase());
             if !has_host || !plain {
@@ -350,6 +361,17 @@ impl Registries {
             }
         }
         Ok(Registries { prefixes })
+    }
+
+    /// The registry host of each prefix, without repeats, in the order of the prefixes.
+    pub fn hosts(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        for host in self.prefixes.iter().map(|prefix| host_of(prefix)) {
+            if !hosts.iter().any(|seen| seen == host) {
+                hosts.push(host.to_string());
+            }
+        }
+        hosts
     }
 
     /// The images that may hold `package`, one per prefix, in the order of the prefixes.
@@ -631,6 +653,17 @@ command = ["/bin/arena", "--port", "{port}"]
             let named = format!("the registry prefix \"{}\" ", printable(bad));
             assert!(reason.starts_with(&named), "{bad:?}: {reason}");
         }
+    }
+
+    #[test]
+    fn hosts_are_the_first_component_of_each_prefix_without_repeats() {
+        let r = Registries::new(vec![
+            "registry.test/games".into(),
+            "localhost:5099".into(),
+            "registry.test/other".into(),
+        ])
+        .unwrap();
+        assert_eq!(r.hosts(), ["registry.test", "localhost:5099"]);
     }
 
     #[test]

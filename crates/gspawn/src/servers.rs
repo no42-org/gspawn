@@ -10,7 +10,7 @@
 //! `select!`, so they cannot interleave.
 
 use crate::artifacts::Artifacts;
-use crate::beneath::WALK_TOO_LARGE;
+use crate::beneath::is_walk_too_large;
 use crate::console::{Console, Consoles, console_error};
 use crate::containers::{
     ContainerError, ContainerSpec, Containers, LABEL_AGENT, LABEL_SERVER, Mount,
@@ -494,7 +494,7 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         let listed = tokio::task::spawn_blocking(move || artifacts.list()).await;
         let failed = match listed {
             Ok(Ok(listing)) => return Ok(listing),
-            Ok(Err(e)) if e.to_string() == WALK_TOO_LARGE => WALK_TOO_LARGE.to_string(),
+            Ok(Err(e)) if is_walk_too_large(&e) => e.to_string(),
             Ok(Err(e)) => e.kind().to_string(),
             Err(_) => "the listing task failed".to_string(),
         };

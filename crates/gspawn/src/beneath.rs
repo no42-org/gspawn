@@ -14,6 +14,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -22,6 +23,25 @@ use std::path::{Component, Path, PathBuf};
 
 /// The text of the error `Beneath::files` returns when the walk passes one of its bounds.
 pub const WALK_TOO_LARGE: &str = "the directory is too deep or holds too many entries";
+
+/// True when `error` is the one `Beneath::files` returns past one of its bounds.
+pub fn is_walk_too_large(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<WalkTooLarge>())
+}
+
+/// The error behind `WALK_TOO_LARGE`, so that `is_walk_too_large` needs no text compare.
+#[derive(Debug)]
+struct WalkTooLarge;
+
+impl fmt::Display for WalkTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(WALK_TOO_LARGE)
+    }
+}
+
+impl std::error::Error for WalkTooLarge {}
 
 /// How many directories below the root `files` enters.
 const MAX_DEPTH: usize = 16;
@@ -97,7 +117,8 @@ impl Beneath {
 
     /// The relative path of every regular file below the directory, in no fixed order.
     /// Links are not followed and not reported. Other kinds of files are not reported.
-    /// An error of kind `Other` with the text of `WALK_TOO_LARGE` past 16 levels or 65536 entries.
+    /// Past 16 levels or 65536 entries, an error that `is_walk_too_large` tells apart, with
+    /// the text of `WALK_TOO_LARGE`.
     pub fn files(&self) -> io::Result<Vec<PathBuf>> {
         let mut walk = Walk {
             entries: 0,
@@ -153,7 +174,7 @@ impl Walk {
             }
             self.entries += 1;
             if self.entries > MAX_ENTRIES {
-                return Err(io::Error::other(WALK_TOO_LARGE));
+                return Err(io::Error::other(WalkTooLarge));
             }
             let entry_kind = match entry.file_type() {
                 // Some filesystems do not say in the entry.
@@ -167,7 +188,7 @@ impl Walk {
             match entry_kind {
                 FileType::RegularFile => self.files.push(prefix.join(name)),
                 FileType::Directory if depth == MAX_DEPTH => {
-                    return Err(io::Error::other(WALK_TOO_LARGE));
+                    return Err(io::Error::other(WalkTooLarge));
                 }
                 FileType::Directory => match openat(dir, name, dir_flags(), Mode::empty()) {
                     Ok(sub) => self.dir(sub.as_fd(), &prefix.join(name), depth + 1)?,
@@ -247,10 +268,6 @@ mod tests {
         let mut files = beneath.files().unwrap();
         files.sort();
         files
-    }
-
-    fn is_walk_too_large(error: &io::Error) -> bool {
-        error.kind() == io::ErrorKind::Other && error.to_string() == WALK_TOO_LARGE
     }
 
     #[test]

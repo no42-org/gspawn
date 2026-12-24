@@ -1,7 +1,7 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
 # SPDX-License-Identifier: MIT
 
-.PHONY: build test check shellcheck msrv schema images integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
+.PHONY: build test check shellcheck msrv schema images integration integration-tests integration-linux image-publish dist-archive dist-sums dist tag-check install-test
 
 build:
 	cargo build --workspace --all-targets
@@ -33,10 +33,24 @@ IMAGE_OPENARENA := ghcr.io/no42-org/gspawn-openarena:1
 # digest is updated by hand together with the version.
 IMAGE_RUST := rust:1.99.1@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 
+# IMAGE_PLATFORM is empty by default, so the image has the platform of the Docker host.
 images:
-	docker build -t $(IMAGE_OPENARENA) \
+	docker build $(if $(IMAGE_PLATFORM),--platform $(IMAGE_PLATFORM)) -t $(IMAGE_OPENARENA) \
 		--label "org.no42.gspawn.definition=$$(cat packages/openarena/gspawn.toml)" \
 		packages/openarena
+
+# Pushes the image for linux/amd64, and only when its tag is not in the registry yet,
+# so a published tag never changes. The check runs first, so a refusal builds nothing.
+# `docker manifest inspect` fails alike for an absent tag, a registry it may not read and a
+# network error. Such a failure reads as "absent" here. The push then ends in the registry's
+# refusal, or it succeeds because the tag was absent after all.
+# Signing in to the registry is the caller's job.
+image-publish:
+	@if docker manifest inspect $(IMAGE_OPENARENA) >/dev/null 2>&1; then \
+	  echo "$(IMAGE_OPENARENA) exists in the registry, change its tag in the Makefile" >&2; exit 1; \
+	fi
+	$(MAKE) images IMAGE_PLATFORM=linux/amd64
+	docker push $(IMAGE_OPENARENA)
 
 # Needs Docker with host networking, so Linux. See integration-linux for other hosts.
 # The tests run `gspawn down`, which removes every container on the Docker host that carries the gspawn agent label.

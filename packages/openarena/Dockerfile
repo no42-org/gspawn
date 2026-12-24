@@ -10,5 +10,7 @@ RUN apt-get update \
     # The target of the agent's read-only config mount. The root file system is read-only
     # at run time, so the file must exist in the image.
     && touch /usr/lib/openarena-server/baseoa/gspawn.cfg
+# Links the package on ghcr.io to the repository.
+LABEL org.opencontainers.image.source="https://github.com/no42-org/gspawn"
 USER 10001:10001
 EXPOSE 27960/udp

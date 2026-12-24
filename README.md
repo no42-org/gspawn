@@ -522,6 +522,18 @@ The integration tests start a real OpenArena server.
 They remove the containers they start.
 They also remove every container on the Docker host that carries the gspawn agent label, because they run `gspawn down`.
 
+## Support
+
+gspawn is free and open source, and it stays that way.
+A donation is a thank-you that helps to pay for the time spent on releases, security fixes, issues and docs.
+It buys nothing: no support contract, no feature and no early access.
+
+- [GitHub Sponsors](https://github.com/sponsors/indigo423)
+- [Ko-fi](https://ko-fi.com/indigo423)
+
+Supporters who agree to be named are listed in [SPONSORS.md](SPONSORS.md).
+A good bug report or a pull request helps as much.
+
 ## License
 
 MIT.

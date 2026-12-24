@@ -997,6 +997,7 @@ A live server whose saved definition the agent cannot read is listed as `unmanag
 The agent trusts its broker with every package below its trusted prefixes.
 The broker can run any of them, with the settings their definitions declare, and nothing else.
 It cannot send an image name with a `/`, a command line or a mount.
+With a login in `welcome` it can try a user name and a password against the registry of a trusted prefix, from the network address of the box.
 A broker must in turn protect the agents.
 
 - Issue enrollment tokens that work once, and let them expire.

@@ -750,12 +750,22 @@ fn status_with_a_stale_or_broken_file_exits_1() {
     assert_eq!(stdout(&out), "the agent is not running\n");
 }
 
+/// A child process that is killed when dropped, so a failed assertion leaves none running.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn status_of_an_agent_without_a_broker_exits_1() {
     let dir = tempfile::tempdir().unwrap();
     let config = valid_config(dir.path());
     let state = dir.path().join("state");
-    let mut agent = std::process::Command::new(gspawn().get_program())
+    let spawned = std::process::Command::new(gspawn().get_program())
         .args(["run", "--config"])
         .arg(&config)
         .arg("--state-dir")
@@ -764,6 +774,7 @@ fn status_of_an_agent_without_a_broker_exits_1() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let _agent = KilledOnDrop(spawned);
     let file = state.join("status.json");
     let deadline = std::time::Instant::now() + WAIT;
     while !file.exists() {
@@ -771,8 +782,6 @@ fn status_of_an_agent_without_a_broker_exits_1() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let out = status(&state).assert().code(1);
-    agent.kill().unwrap();
-    agent.wait().unwrap();
     let stdout = stdout(&out);
     assert!(stdout.contains("connecting"), "{stdout}");
 }

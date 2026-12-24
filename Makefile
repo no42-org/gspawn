@@ -1,7 +1,7 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
 # SPDX-License-Identifier: MIT
 
-.PHONY: build test check shellcheck msrv schema images integration integration-tests integration-linux install-test-release install-test
+.PHONY: build test check shellcheck msrv schema images integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
 
 build:
 	cargo build --workspace --all-targets
@@ -61,30 +61,87 @@ integration-linux: images
 	  $(IMAGE_RUST) make integration-tests
 
 # The version of every crate, from [workspace.package] in Cargo.toml.
-VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$$/\1/p' Cargo.toml)
-INSTALL_TEST_RELEASE := target/install-test/release
-ARCHIVE := gspawn-$(VERSION)-$(shell uname -m)-unknown-linux-musl.tar.gz
+# Expanding it fails when there is none, so only the targets that need it fail.
+CARGO_VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$$/\1/p' Cargo.toml)
+VERSION = $(or $(CARGO_VERSION),$(error no version in [workspace.package] of Cargo.toml))
 
-# Writes a release for the host's architecture to $(INSTALL_TEST_RELEASE): the archive with
-# gspawn, gspawn.service and LICENSE at its top level, install.sh with its version, and
-# SHA256SUMS over both.
-# The archive is named for musl, as a release archive is, but holds a binary built for the
-# host's default target. It is for the install test only.
-install-test-release:
-	@test -n "$(VERSION)" || { echo "no version in [workspace.package] of Cargo.toml" >&2; exit 1; }
-	cargo build --release -p gspawn
-	rm -rf $(INSTALL_TEST_RELEASE)
-	mkdir -p $(INSTALL_TEST_RELEASE)
-	tar -czf $(INSTALL_TEST_RELEASE)/$(ARCHIVE) \
-	  -C $(CURDIR)/target/release gspawn \
-	  -C $(CURDIR)/packaging gspawn.service \
-	  -C $(CURDIR) LICENSE
-	sed 's/@VERSION@/$(VERSION)/' install.sh > $(INSTALL_TEST_RELEASE)/install.sh
-	cd $(INSTALL_TEST_RELEASE) && sha256sum $(ARCHIVE) install.sh > SHA256SUMS
+# The architecture of a release archive, in the spelling of the Rust target.
+DIST_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
+DIST_PLATFORM_x86_64 := linux/amd64
+DIST_PLATFORM_aarch64 := linux/arm64
+DIST_PLATFORM = $(or $(DIST_PLATFORM_$(DIST_ARCH)),$(error DIST_ARCH $(DIST_ARCH) is not x86_64 or aarch64))
+# rust:1.99.1-alpine, pinned as IMAGE_RUST is, but by the digest of each platform's manifest:
+# a daemon with the classic image store keeps one platform per index digest.
+IMAGE_RUST_MUSL_x86_64 := rust:1.99.1-alpine@sha256:2c83bf1a38975801abfd05e92387242ab4d5f96fe05131e2a279f3009ad16393
+IMAGE_RUST_MUSL_aarch64 := rust:1.99.1-alpine@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632
+IMAGE_RUST_MUSL = $(IMAGE_RUST_MUSL_$(DIST_ARCH))
+# The Rust release the repository builds with, from the channel of rust-toolchain.toml.
+TOOLCHAIN_CHANNEL := $(shell sed -n 's/^channel = "\(.*\)"$$/\1/p' rust-toolchain.toml)
+DIST_ARCHIVE = dist/gspawn-$(VERSION)-$(DIST_ARCH)-unknown-linux-musl.tar.gz
 
-# Installs the release on this machine as a systemd service, drives up, status and down
-# through it, and removes it again. Needs Linux with systemd, Docker and sudo.
+# Builds a static gspawn for DIST_ARCH in a musl container and writes $(DIST_ARCHIVE)
+# with gspawn, gspawn.service and LICENSE at its top level.
+# The container runs with the caller's uid, so on Linux too dist/ and target/dist belong to
+# the caller. CARGO_HOME moves into target/dist, because that uid cannot write the image's.
+# RUSTUP_TOOLCHAIN selects the image's own toolchain over rust-toolchain.toml, which would
+# make rustup download clippy and rustfmt. The build needs neither. Because the image's
+# Rust builds the release, the build refuses an image whose Rust is not that channel.
+# The readelf output is captured first, so a failing readelf stops the script.
+# The archive is written only after the binary passed its checks.
+dist-archive:
+	mkdir -p dist target/dist
+	rm -f $(DIST_ARCHIVE)
+	docker run --rm --platform $(DIST_PLATFORM) --user "$$(id -u):$$(id -g)" \
+	  -v "$(CURDIR)":"$(CURDIR)" -w "$(CURDIR)" \
+	  -e CARGO_HOME="$(CURDIR)/target/dist/cargo-home" \
+	  -e CARGO_TARGET_DIR="$(CURDIR)/target/dist/$(DIST_ARCH)" \
+	  $(IMAGE_RUST_MUSL) sh -euc '\
+	    die() { echo "$$*" >&2; exit 1; }; \
+	    [ "$$RUST_VERSION" = "$(TOOLCHAIN_CHANNEL)" ] || die "the image has Rust $$RUST_VERSION, rust-toolchain.toml asks for $(TOOLCHAIN_CHANNEL)"; \
+	    export RUSTUP_TOOLCHAIN="$$RUST_VERSION"; \
+	    cargo build --release --locked -p gspawn; \
+	    bin="$$CARGO_TARGET_DIR/release/gspawn"; \
+	    headers=$$(readelf -lW "$$bin"); \
+	    case "$$headers" in *"program interpreter"*) die "$$bin names an ELF interpreter" ;; esac; \
+	    dynamic=$$(readelf -dW "$$bin"); \
+	    case "$$dynamic" in *"(NEEDED)"*) die "$$bin needs a shared library" ;; esac; \
+	    out=$$("$$bin" --version); \
+	    [ "$$out" = "gspawn $(VERSION)" ] || die "gspawn --version printed: $$out"; \
+	    stage="$$CARGO_TARGET_DIR/archive"; \
+	    rm -rf "$$stage"; mkdir "$$stage"; \
+	    cp "$$bin" packaging/gspawn.service LICENSE "$$stage"; \
+	    tar -czf "$(DIST_ARCHIVE).tmp" -C "$$stage" gspawn gspawn.service LICENSE; \
+	    mv "$(DIST_ARCHIVE).tmp" "$(DIST_ARCHIVE)"'
+
+# Completes the release in dist/ around the archives there: install.sh with its version and
+# SHA256SUMS in text mode over the archives and install.sh. Removes every other file first.
+# sha256sum runs in the container of DIST_ARCH, so the lines are the same on Linux and on a Mac.
+# The host writes both files, so they belong to the caller.
+dist-sums:
+	@ls dist/gspawn-$(VERSION)-*.tar.gz >/dev/null 2>&1 || { echo "dist/ holds no archive of version $(VERSION)" >&2; exit 1; }
+	find dist -type f ! -name 'gspawn-$(VERSION)-*.tar.gz' -delete
+	sed 's/@VERSION@/$(VERSION)/' install.sh > dist/install.sh
+	docker run --rm --platform $(DIST_PLATFORM) -v "$(CURDIR)/dist":/dist -w /dist $(IMAGE_RUST_MUSL) \
+	  sh -c 'sha256sum gspawn-$(VERSION)-*.tar.gz install.sh' > dist/SHA256SUMS.tmp
+	mv dist/SHA256SUMS.tmp dist/SHA256SUMS
+
+# Writes the whole release to dist/.
+dist:
+	$(MAKE) dist-archive DIST_ARCH=x86_64
+	$(MAKE) dist-archive DIST_ARCH=aarch64
+	$(MAKE) dist-sums
+
+# Fails unless TAG names the version in Cargo.toml.
+# The shell reads TAG from the environment, so a tag name never becomes shell text.
+tag-check:
+	@test "$$TAG" = "v$(VERSION)" || { echo "TAG is $$TAG, but the version in Cargo.toml asks for v$(VERSION)" >&2; exit 1; }
+
+# Installs the release in dist/ for the host's architecture on this machine as a systemd
+# service, drives up, status and down through it, and removes it again.
+# Needs Linux with systemd, Docker and sudo.
 # It changes the machine it runs on, so it is meant for CI.
-install-test: install-test-release
+install-test:
+	$(MAKE) dist-archive
+	$(MAKE) dist-sums
 	cargo build --release -p gspawn-devbroker
-	sh tests/install/run.sh $(INSTALL_TEST_RELEASE)
+	sh tests/install/run.sh dist

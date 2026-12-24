@@ -57,6 +57,45 @@ The code also builds on Rust 1.88, which `make msrv` checks.
 cargo build --workspace
 ```
 
+## Install
+
+Install gspawn on a Linux box as a systemd service:
+
+```sh
+curl -fsSL https://github.com/no42-org/gspawn/releases/latest/download/install.sh | sudo sh
+```
+
+The script installs `/usr/local/bin/gspawn` and `/etc/systemd/system/gspawn.service`.
+It does not enable the service.
+Its last line is the `gspawn up` command to run next.
+
+It checks the box first and installs nothing when a check fails:
+
+- it runs as root
+- the box runs Linux on `x86_64` or `aarch64`
+- systemd is the running init
+- `tar`, `sha256sum`, and `curl` or `wget` are there
+- Docker runs as the root daemon, not rootless and not Docker Desktop
+
+It checks the archive against the release's `SHA256SUMS` before it unpacks it.
+
+Set `GSPAWN_RELEASE_URL` to take the release files from a mirror on the LAN:
+
+```sh
+curl -fsSL http://mirror.example.org/gspawn/install.sh | sudo GSPAWN_RELEASE_URL=http://mirror.example.org/gspawn sh
+```
+
+Running the script again upgrades gspawn.
+It restarts the service when the service runs.
+
+Verify where an archive was built with the GitHub CLI:
+
+```sh
+gh attestation verify gspawn-<version>-<arch>-unknown-linux-musl.tar.gz --repo no42-org/gspawn
+```
+
+This works from the first release on.
+
 ## Run a game server
 
 You need a Linux box with Docker and a user that can use the Docker socket.
@@ -395,7 +434,7 @@ The agent then pulls from that host with it.
 make check
 ```
 
-`make check` runs the format check, clippy with warnings denied, and all tests.
+`make check` runs `make shellcheck`, the format check, clippy with warnings denied, and all tests.
 It needs no Docker.
 
 | Target | Needs | What it does |
@@ -404,8 +443,10 @@ It needs no Docker.
 | `make integration` | Linux with Docker, host networking | Runs `images`, then `integration-tests`. |
 | `make integration-tests` | Docker, the image from `make images`, host networking | Runs the integration tests with cargo and nothing else. |
 | `make integration-linux` | Docker on any host, such as OrbStack or Docker Desktop | Builds the image on the host, then runs `make integration-tests` in a `rust:1.99.1` container that shares the Docker daemon's network. The repository is mounted at the same path inside. |
+| `make install-test` | Linux with systemd, Docker and `sudo` | Packs a release into `target/install-test/release`, installs it with `install.sh`, and drives `gspawn up`, `status` and `down` through the installed service. It changes the machine it runs on, so it is meant for CI. |
 | `make msrv` | `rustup` | Builds on the minimum Rust version. |
 | `make schema` | | Regenerates the JSON Schema. |
+| `make shellcheck` | `shellcheck` | Checks `install.sh` and `tests/install/run.sh`. |
 
 The integration tests start a real OpenArena server.
 They remove the containers they start.

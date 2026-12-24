@@ -1,7 +1,7 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
 # SPDX-License-Identifier: MIT
 
-.PHONY: build test check msrv schema images integration integration-tests integration-linux
+.PHONY: build test check shellcheck msrv schema images integration integration-tests integration-linux install-test-release install-test
 
 build:
 	cargo build --workspace --all-targets
@@ -9,10 +9,13 @@ build:
 test:
 	cargo test --workspace
 
-check:
+check: shellcheck
 	cargo fmt --check
 	cargo clippy --workspace --all-targets --features gspawn/integration -- -D warnings
 	cargo test --workspace
+
+shellcheck:
+	shellcheck install.sh tests/install/run.sh
 
 # The workspace builds on its declared rust-version.
 msrv:
@@ -56,3 +59,32 @@ integration-linux: images
 	  -e CARGO_TARGET_DIR="$(CURDIR)/target/linux" \
 	  -e GSPAWN_TEST_STATE_ROOT="$(CURDIR)/target/integration-state" \
 	  $(IMAGE_RUST) make integration-tests
+
+# The version of every crate, from [workspace.package] in Cargo.toml.
+VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$$/\1/p' Cargo.toml)
+INSTALL_TEST_RELEASE := target/install-test/release
+ARCHIVE := gspawn-$(VERSION)-$(shell uname -m)-unknown-linux-musl.tar.gz
+
+# Writes a release for the host's architecture to $(INSTALL_TEST_RELEASE): the archive with
+# gspawn, gspawn.service and LICENSE at its top level, install.sh with its version, and
+# SHA256SUMS over both.
+# The archive is named for musl, as a release archive is, but holds a binary built for the
+# host's default target. It is for the install test only.
+install-test-release:
+	@test -n "$(VERSION)" || { echo "no version in [workspace.package] of Cargo.toml" >&2; exit 1; }
+	cargo build --release -p gspawn
+	rm -rf $(INSTALL_TEST_RELEASE)
+	mkdir -p $(INSTALL_TEST_RELEASE)
+	tar -czf $(INSTALL_TEST_RELEASE)/$(ARCHIVE) \
+	  -C $(CURDIR)/target/release gspawn \
+	  -C $(CURDIR)/packaging gspawn.service \
+	  -C $(CURDIR) LICENSE
+	sed 's/@VERSION@/$(VERSION)/' install.sh > $(INSTALL_TEST_RELEASE)/install.sh
+	cd $(INSTALL_TEST_RELEASE) && sha256sum $(ARCHIVE) install.sh > SHA256SUMS
+
+# Installs the release on this machine as a systemd service, drives up, status and down
+# through it, and removes it again. Needs Linux with systemd, Docker and sudo.
+# It changes the machine it runs on, so it is meant for CI.
+install-test: install-test-release
+	cargo build --release -p gspawn-devbroker
+	sh tests/install/run.sh $(INSTALL_TEST_RELEASE)

@@ -63,6 +63,9 @@ enum Command {
         /// Where to write the config file
         #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
         config: PathBuf,
+        /// Where the agent keeps its server records, which must be none
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
     },
     /// Connect to the broker and serve until stopped
     Run {
@@ -70,7 +73,7 @@ enum Command {
         #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
         config: PathBuf,
         /// Where the agent keeps its server records and server directories
-        #[arg(long, default_value = "/var/lib/gspawn")]
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
         state_dir: PathBuf,
         /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more. Replaces the registries of the config file.
         #[arg(long = "registry")]
@@ -105,6 +108,7 @@ async fn main() -> ExitCode {
             advertise_addr,
             keep_ended_hours,
             config,
+            state_dir,
         } => {
             let options = UpOptions {
                 broker,
@@ -116,6 +120,7 @@ async fn main() -> ExitCode {
                 advertise_addr,
                 keep_ended_hours,
                 config,
+                state_dir,
             };
             match up(&options).await {
                 Ok(done) => {

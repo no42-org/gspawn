@@ -101,6 +101,20 @@ pub struct Store {
 }
 
 impl Store {
+    /// Where the agent keeps its files unless told otherwise.
+    pub const DEFAULT_ROOT: &str = "/var/lib/gspawn";
+
+    /// Whether `root` holds a server record, readable or not. Creates nothing.
+    /// A missing directory holds none.
+    pub fn holds_records(root: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(root.join("meta")) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension() == Some("json".as_ref()))
+    }
+
     /// Creates `<root>/meta`, `<root>/secrets` and `<root>/servers` with mode 0700 when missing.
     /// A relative `root` starts at the current directory. Every path the store returns is
     /// absolute, because Docker mounts no relative path.
@@ -330,6 +344,32 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_missing_or_empty_state_directory_holds_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Store::holds_records(&dir.path().join("missing")));
+        assert!(!Store::holds_records(dir.path()));
+        Store::open(dir.path()).unwrap();
+        assert!(!Store::holds_records(dir.path()));
+    }
+
+    #[test]
+    fn a_record_file_counts_even_when_it_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("meta/m1.json"), "{").unwrap();
+        assert!(Store::holds_records(dir.path()));
+    }
+
+    #[test]
+    fn a_server_log_alone_is_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("meta/m1.log"), "hello").unwrap();
+        std::fs::write(dir.path().join("meta/m2.json.tmp"), "{}").unwrap();
+        assert!(!Store::holds_records(dir.path()));
     }
 
     #[test]

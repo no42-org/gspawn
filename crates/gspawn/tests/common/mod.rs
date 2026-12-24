@@ -276,6 +276,7 @@ impl AgentProcess {
             advertise_addr: None,
             keep_ended_hours: None,
             config: dir.path().join("agent.toml"),
+            state_dir: dir.path().join("state"),
         };
         let config = up(&options).await.unwrap();
         let mut agent = AgentProcess {

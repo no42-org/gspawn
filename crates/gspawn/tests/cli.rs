@@ -547,3 +547,28 @@ fn run_help_names_the_retention_time() {
     assert!(stdout.contains("--keep-ended-hours"), "{stdout}");
     assert!(stdout.contains("else 4"), "{stdout}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_a_state_directory_with_a_record_before_it_enrolls() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    std::fs::create_dir(dir.path().join("meta")).unwrap();
+    std::fs::write(dir.path().join("meta/m1.json"), "{}").unwrap();
+    let mut events = broker.events();
+    let out = up(&broker, "t0ken", &path)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(
+        stderr.contains(&format!(
+            "{}: the state directory holds servers of an earlier enrollment, run `gspawn down` first",
+            dir.path().display()
+        )),
+        "{stderr}"
+    );
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+}

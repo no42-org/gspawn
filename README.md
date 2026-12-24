@@ -295,7 +295,7 @@ To change a setting, edit the file and restart the service.
 | **`--advertise-addr <address>`** | The local address of the route to the broker | The address players use to reach this box. |
 | **`--keep-ended-hours <n>`** | `4` | How long an ended server stays listed and keeps its record and server directory, counted while the agent runs. `0` drops it within a minute. |
 
-`gspawn run` exits with status 2 when the config is missing or invalid, and when a `--registry` prefix is invalid.
+`gspawn run` exits with status 2 when the config is missing or invalid, and when a registry prefix of `--registry` or of the config file is invalid.
 `gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.
 `--max-servers` sets how many game servers run at once, one per core by default.
 It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.

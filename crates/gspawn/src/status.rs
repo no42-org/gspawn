@@ -101,6 +101,9 @@ impl StatusFile {
     }
 }
 
+/// Where the box shows its processes. Only Linux has it.
+pub(crate) const PROCESSES: &str = "/proc";
+
 /// Whether the process a status names is a running gspawn.
 /// On Linux the process must exist and be named `gspawn`. Elsewhere it must exist.
 pub fn agent_runs(status: &Status) -> bool {
@@ -115,17 +118,26 @@ pub fn agent_runs(status: &Status) -> bool {
         Ok(()) => true,
         Err(e) => e == rustix::io::Errno::PERM,
     };
-    exists && named_gspawn(status.pid)
+    // Without `/proc` the name cannot be known, so existing is enough.
+    let named_gspawn = || gspawn_subcommand(Path::new(PROCESSES), status.pid).is_some();
+    exists && (!cfg!(target_os = "linux") || named_gspawn())
 }
 
-#[cfg(target_os = "linux")]
-fn named_gspawn(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "gspawn")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn named_gspawn(_pid: u32) -> bool {
-    true
+/// The first argument of the process `pid` when it is named `gspawn`, such as `run`.
+/// Empty when it has none.
+/// `None` when the process is not named `gspawn`, or `processes` has no entry for it with
+/// the files `comm` and `cmdline`, as for a process that ended.
+/// `processes` is laid out as `/proc` is.
+pub(crate) fn gspawn_subcommand(processes: &Path, pid: u32) -> Option<Vec<u8>> {
+    let entry = processes.join(pid.to_string());
+    let comm = std::fs::read_to_string(entry.join("comm")).ok()?;
+    let cmdline = std::fs::read(entry.join("cmdline")).ok()?;
+    if comm.trim_end() != "gspawn" {
+        return None;
+    }
+    // NUL-separated, the program first.
+    let first = cmdline.split(|&b| b == 0).nth(1).unwrap_or_default();
+    Some(first.to_vec())
 }
 
 /// The text `gspawn status` prints: one fact per line, then one line per server.
@@ -315,6 +327,31 @@ servers     2
         gone.pid = child.id();
         child.wait().unwrap();
         assert!(!agent_runs(&gone));
+    }
+
+    #[test]
+    fn the_subcommand_is_read_from_a_gspawn_entry_only() {
+        let processes = tempfile::tempdir().unwrap();
+        let entry = |pid: u32, comm: &str, cmdline: &[u8]| {
+            let path = processes.path().join(pid.to_string());
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("comm"), comm).unwrap();
+            std::fs::write(path.join("cmdline"), cmdline).unwrap();
+        };
+        entry(
+            1,
+            "gspawn\n",
+            b"/usr/local/bin/gspawn\0run\0--config\0a.toml\0",
+        );
+        entry(2, "gspawn\n", b"gspawn\0status\0");
+        entry(3, "gspawn\n", b"");
+        entry(4, "sh\n", b"sh\0run\0");
+        let read = |pid| gspawn_subcommand(processes.path(), pid);
+        assert_eq!(read(1).as_deref(), Some(b"run".as_slice()));
+        assert_eq!(read(2).as_deref(), Some(b"status".as_slice()));
+        assert_eq!(read(3).as_deref(), Some(b"".as_slice()));
+        assert_eq!(read(4), None);
+        assert_eq!(read(5), None);
     }
 
     #[cfg(target_os = "linux")]

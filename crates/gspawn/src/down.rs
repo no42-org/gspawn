@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::containers::{ContainerError, Containers, Labelled};
 use crate::service::Service;
-use crate::status::{StatusFile, agent_runs};
+use crate::status::{PROCESSES, StatusFile, agent_runs, gspawn_subcommand};
 use crate::store::{Store, missing_is_ok};
 
 /// How long a killed container has to exit before `clean` tries to remove it.
@@ -93,7 +93,7 @@ pub async fn clean(
     containers: &impl Containers,
     service: Option<&Service>,
 ) -> Result<(), DownError> {
-    clean_seeing(options, containers, service, Path::new("/proc")).await
+    clean_seeing(options, containers, service, Path::new(PROCESSES)).await
 }
 
 /// `clean`, with the processes of the box read from `processes`, laid out as `/proc` is.
@@ -171,17 +171,9 @@ fn running_agent(state_dir: &Path, processes: &Path) -> Option<u32> {
         .flatten()
         .find_map(|entry| {
             let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            // A process that ended meanwhile has no files left and is skipped.
-            let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
-            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
-            (pid != this && is_agent_command(&comm, &cmdline)).then_some(pid)
+            let run = gspawn_subcommand(processes, pid)? == b"run";
+            (pid != this && run).then_some(pid)
         })
-}
-
-/// Whether a process with this `comm` and this command line, NUL-separated as in
-/// `/proc/<pid>/cmdline`, is `gspawn run`.
-fn is_agent_command(comm: &str, cmdline: &[u8]) -> bool {
-    comm.trim_end() == "gspawn" && cmdline.split(|&b| b == 0).nth(1) == Some(b"run".as_slice())
 }
 
 /// Removes a container. A running one is killed first and has `EXIT_WITHIN` to exit.
@@ -461,20 +453,6 @@ mod tests {
         assert_eq!(running_agent(&no_state, &processes), None);
         entry("4242", Some("gspawn\n"), Some(run));
         assert_eq!(running_agent(&no_state, &processes), Some(4242));
-    }
-
-    #[test]
-    fn only_gspawn_run_is_an_agent_command() {
-        let gspawn = "gspawn\n";
-        assert!(is_agent_command(
-            gspawn,
-            b"/usr/local/bin/gspawn\0run\0--config\0a.toml\0"
-        ));
-        assert!(is_agent_command(gspawn, b"gspawn\0run\0"));
-        assert!(!is_agent_command(gspawn, b"gspawn\0status\0"));
-        assert!(!is_agent_command(gspawn, b"gspawn\0down\0--yes\0"));
-        assert!(!is_agent_command(gspawn, b""));
-        assert!(!is_agent_command("sh\n", b"sh\0run\0"));
     }
 
     #[tokio::test]

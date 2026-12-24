@@ -58,6 +58,8 @@ pub trait LinkPeer: Send + Sync + 'static {
     /// The broker accepted the hello of a new connection with this welcome.
     /// Called once per connection, before any request of that connection is handled.
     fn welcomed(&self, welcome: Welcome);
+    /// The connection that `welcomed` announced has ended. Called once per `welcomed`.
+    fn disconnected(&self);
     /// The hello for a new connection and every event after it, taken in one step.
     /// No state change falls between the two, and none is in both.
     fn attach(&self) -> impl Future<Output = (Hello, broadcast::Receiver<Event>)> + Send;
@@ -152,6 +154,7 @@ async fn connect_and_serve(
     tracing::info!("connected to the broker");
     let welcomed_at = Instant::now();
     let reason = serve(socket, peer, events, keepalive).await;
+    peer.disconnected();
     Ended {
         welcomed_for: welcomed_at.elapsed(),
         reason,
@@ -379,6 +382,8 @@ mod tests {
         welcomes: std::sync::Mutex<Vec<Welcome>>,
         /// For each handled request, how many welcomes had arrived by then.
         welcomes_at_handle: std::sync::Mutex<Vec<usize>>,
+        /// How often the link said that a welcomed connection ended.
+        disconnects: std::sync::atomic::AtomicUsize,
     }
 
     impl Scripted {
@@ -401,6 +406,7 @@ mod tests {
                 gate: tokio::sync::Barrier::new(MAX_IN_FLIGHT + 1),
                 welcomes: Default::default(),
                 welcomes_at_handle: Default::default(),
+                disconnects: Default::default(),
             })
         }
     }
@@ -408,6 +414,10 @@ mod tests {
     impl LinkPeer for Scripted {
         fn welcomed(&self, welcome: Welcome) {
             self.welcomes.lock().unwrap().push(welcome);
+        }
+        fn disconnected(&self) {
+            self.disconnects
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
             (self.hello.clone(), self.events.subscribe())
@@ -739,6 +749,26 @@ mod tests {
             registry_logins: vec![],
         };
         assert_eq!(*peer.welcomes.lock().unwrap(), [welcome_of_login(), empty]);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_tells_the_peer_once() {
+        let (listener, config) = listen().await;
+        let peer = Scripted::new(16);
+        tokio::spawn(async move {
+            // The first connection ends before its welcome, the second after it.
+            drop(accept_hello(&listener).await);
+            let mut ws = accept_hello(&listener).await;
+            welcome(&mut ws).await;
+        });
+        let disconnects = || peer.disconnects.load(std::sync::atomic::Ordering::SeqCst);
+        let first = spawn_link(config.clone(), peer.clone());
+        tokio::time::timeout(WAIT, first).await.unwrap().unwrap();
+        assert_eq!(disconnects(), 0);
+        let second = spawn_link(config, peer.clone());
+        let ended = tokio::time::timeout(WAIT, second).await.unwrap().unwrap();
+        assert!(ended.welcomed_for > Duration::ZERO, "{}", ended.reason);
+        assert_eq!(disconnects(), 1);
     }
 
     #[tokio::test]

@@ -195,6 +195,10 @@ impl LinkPeer for Slow {
         self.agent.welcomed(welcome);
     }
 
+    fn disconnected(&self) {
+        self.agent.disconnected();
+    }
+
     async fn attach(
         &self,
     ) -> (

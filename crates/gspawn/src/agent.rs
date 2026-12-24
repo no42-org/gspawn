@@ -51,6 +51,8 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
         self.servers.welcomed(welcome.registry_logins);
     }
 
+    fn disconnected(&self) {}
+
     async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
         // Asked before the servers and the events, which are taken together.
         let packages = self.servers.packages().await;

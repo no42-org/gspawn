@@ -33,11 +33,14 @@ fn stderr(out: &Assert) -> String {
     String::from_utf8_lossy(&out.get_output().stderr).into_owned()
 }
 
+/// `gspawn up` with its state directory `state` beside `config`, never the box's own.
 fn up(broker: &DevBroker, token: &str, config: &Path) -> Command {
     let mut cmd = gspawn();
     cmd.args(["up", "--broker", &format!("http://{}", broker.addr())])
         .args(["--insecure", "--token", token, "--config"])
-        .arg(config);
+        .arg(config)
+        .arg("--state-dir")
+        .arg(config.with_file_name("state"));
     cmd
 }
 
@@ -95,6 +98,8 @@ async fn up_reads_the_token_from_the_environment() {
         .args(["up", "--broker", &format!("http://{}", broker.addr())])
         .args(["--insecure", "--config"])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .success();
     AgentConfig::load(&path).unwrap();
@@ -246,6 +251,8 @@ async fn insecure_still_verifies_the_certificate_of_an_https_broker() {
         ])
         .args(["--insecure", "--token", "t0ken", "--config"])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .failure()
         .code(1);
@@ -278,6 +285,8 @@ async fn up_stores_a_relative_ca_cert_as_an_absolute_path() {
         ])
         .args(["--ca-cert", "ca.pem", "--token", "t0ken", "--config"])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .success();
     let stored = AgentConfig::load(&path).unwrap().ca_cert.unwrap();
@@ -302,6 +311,8 @@ fn up_refuses_plain_http_without_insecure() {
             "--config",
         ])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .failure();
     assert!(stderr(&out).contains("--insecure"), "{}", stderr(&out));
@@ -553,19 +564,16 @@ async fn up_refuses_a_state_directory_with_a_record_before_it_enrolls() {
     let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.toml");
-    std::fs::create_dir(dir.path().join("meta")).unwrap();
-    std::fs::write(dir.path().join("meta/m1.json"), "{}").unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("meta")).unwrap();
+    std::fs::write(state.join("meta/m1.json"), "{}").unwrap();
     let mut events = broker.events();
-    let out = up(&broker, "t0ken", &path)
-        .arg("--state-dir")
-        .arg(dir.path())
-        .assert()
-        .code(1);
+    let out = up(&broker, "t0ken", &path).assert().code(1);
     let stderr = stderr(&out);
     assert!(
         stderr.contains(&format!(
             "{}: the state directory holds servers of an earlier enrollment, run `gspawn down` first",
-            dir.path().display()
+            state.display()
         )),
         "{stderr}"
     );

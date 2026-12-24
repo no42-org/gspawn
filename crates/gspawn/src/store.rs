@@ -288,11 +288,7 @@ fn write_file(
     owner: Option<(u32, u32)>,
 ) -> io::Result<PathBuf> {
     let path = dir.join(name);
-    // Beside the target, so the rename stays on one filesystem.
-    let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    let file = staged(dir, bytes, mode)?;
     if let Some((uid, gid)) = owner {
         std::os::unix::fs::fchown(file.as_file(), Some(uid), Some(gid))?;
     }
@@ -301,6 +297,17 @@ fn write_file(
     // The rename is durable only once the directory is synced.
     File::open(dir)?.sync_all()?;
     Ok(path)
+}
+
+/// A temporary file in `dir` that holds `bytes` and has `mode`.
+/// Its `persist` to a path in `dir` replaces the file there in one step.
+pub(crate) fn staged(dir: &Path, bytes: &[u8], mode: u32) -> io::Result<NamedTempFile> {
+    // Beside the target, so the rename stays on one filesystem.
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(file)
 }
 
 #[cfg(test)]

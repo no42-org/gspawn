@@ -140,14 +140,15 @@ async fn main() -> ExitCode {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
-            // A flag wins over the file. A `--registry` flag replaces the file's list.
-            let (prefixes, refusal) = if registry.is_empty() {
-                (
-                    config.registries.clone(),
-                    format!("{}: invalid registries", config_path.display()),
-                )
-            } else {
-                (registry, "invalid --registry".to_string())
+            let Settings {
+                prefixes,
+                prefixes_from,
+                advertise_addr,
+                keep_ended_hours,
+            } = Settings::merge(registry, advertise_addr, keep_ended_hours, &config);
+            let refusal = match prefixes_from {
+                Source::Flag => "invalid --registry".to_string(),
+                Source::File => format!("{}: invalid registries", config_path.display()),
             };
             if prefixes.is_empty() {
                 tracing::warn!(
@@ -159,13 +160,52 @@ async fn main() -> ExitCode {
                 Ok(registries) => registries,
                 Err(reason) => return fail(2, format!("{refusal}: {reason}")),
             };
-            let advertise_addr = advertise_addr.or_else(|| config.advertise_addr.clone());
-            let keep_ended_hours = keep_ended_hours.or(config.keep_ended_hours).unwrap_or(4);
             let keep_ended = Duration::from_secs(u64::from(keep_ended_hours) * 60 * 60);
             match run(config, &state_dir, registries, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(1, e),
             }
+        }
+    }
+}
+
+/// Where the registry prefixes of a run came from.
+#[derive(Debug, PartialEq)]
+enum Source {
+    Flag,
+    File,
+}
+
+/// The settings of `gspawn run` that the config file also holds.
+#[derive(Debug, PartialEq)]
+struct Settings {
+    prefixes: Vec<String>,
+    prefixes_from: Source,
+    /// `None` means the local address of the route to the broker.
+    advertise_addr: Option<String>,
+    keep_ended_hours: u32,
+}
+
+impl Settings {
+    /// A flag wins over the file. One or more `--registry` flags replace the file's
+    /// list as a whole. With neither flag nor file, the list is empty and the retention
+    /// time is 4 hours.
+    fn merge(
+        registry: Vec<String>,
+        advertise_addr: Option<String>,
+        keep_ended_hours: Option<u32>,
+        file: &AgentConfig,
+    ) -> Settings {
+        let (prefixes, prefixes_from) = if registry.is_empty() {
+            (file.registries.clone(), Source::File)
+        } else {
+            (registry, Source::Flag)
+        };
+        Settings {
+            prefixes,
+            prefixes_from,
+            advertise_addr: advertise_addr.or_else(|| file.advertise_addr.clone()),
+            keep_ended_hours: keep_ended_hours.or(file.keep_ended_hours).unwrap_or(4),
         }
     }
 }
@@ -244,4 +284,63 @@ async fn run(
         _ = sigterm.recv() => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(registries: &[&str], addr: Option<&str>, hours: Option<u32>) -> AgentConfig {
+        AgentConfig {
+            broker: BrokerUrl::parse("https://b.example", false).unwrap(),
+            agent_id: "a".into(),
+            credential: "c".into(),
+            ca_cert: None,
+            insecure: false,
+            max_servers: None,
+            registries: registries.iter().map(|r| r.to_string()).collect(),
+            advertise_addr: addr.map(String::from),
+            keep_ended_hours: hours,
+        }
+    }
+
+    #[test]
+    fn a_flag_wins_over_the_file() {
+        let f = file(&["ghcr.io/a"], Some("192.0.2.1"), Some(1));
+        let s = Settings::merge(
+            vec!["ghcr.io/b".into()],
+            Some("192.0.2.2".into()),
+            Some(2),
+            &f,
+        );
+        assert_eq!(s.prefixes, ["ghcr.io/b"]);
+        assert_eq!(s.prefixes_from, Source::Flag);
+        assert_eq!(s.advertise_addr.as_deref(), Some("192.0.2.2"));
+        assert_eq!(s.keep_ended_hours, 2);
+    }
+
+    #[test]
+    fn the_file_fills_what_no_flag_sets() {
+        let f = file(&["ghcr.io/a"], Some("192.0.2.1"), Some(1));
+        let s = Settings::merge(vec![], None, None, &f);
+        assert_eq!(s.prefixes, ["ghcr.io/a"]);
+        assert_eq!(s.prefixes_from, Source::File);
+        assert_eq!(s.advertise_addr.as_deref(), Some("192.0.2.1"));
+        assert_eq!(s.keep_ended_hours, 1);
+    }
+
+    #[test]
+    fn without_flag_and_file_the_defaults_apply() {
+        let s = Settings::merge(vec![], None, None, &file(&[], None, None));
+        assert!(s.prefixes.is_empty());
+        assert_eq!(s.advertise_addr, None);
+        assert_eq!(s.keep_ended_hours, 4);
+    }
+
+    #[test]
+    fn one_registry_flag_drops_every_prefix_of_the_file() {
+        let f = file(&["ghcr.io/a", "ghcr.io/b"], None, None);
+        let s = Settings::merge(vec!["ghcr.io/c".into()], None, None, &f);
+        assert_eq!(s.prefixes, ["ghcr.io/c"]);
+    }
 }

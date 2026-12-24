@@ -68,13 +68,16 @@ curl -fsSL https://github.com/no42-org/gspawn/releases/latest/download/install.s
 
 The script installs `/usr/local/bin/gspawn` and `/etc/systemd/system/gspawn.service`.
 It does not enable the service.
-Its last line is the `gspawn up` command to run next:
+Its last line is the `gspawn up` command to run next.
+Read the token into `GSPAWN_TOKEN` first:
 
 ```sh
-sudo GSPAWN_TOKEN=<token> gspawn up --broker <broker-url> --registry <prefix>
+read -r GSPAWN_TOKEN && export GSPAWN_TOKEN
+sudo --preserve-env=GSPAWN_TOKEN gspawn up --broker <broker-url> --registry <prefix>
 ```
 
-The token is in `GSPAWN_TOKEN`, so it stays out of `ps` output and your shell history.
+`read` takes the token from the terminal, so it stays out of `ps` output and your shell history.
+Do not write `sudo GSPAWN_TOKEN=<token> gspawn up`, because that puts the token on the command line of `sudo`.
 `gspawn up`, `gspawn status` and `gspawn down` need root with the default paths, because `/etc/gspawn` and `/var/lib/gspawn` have mode 0700.
 Without root they stop with an error that names the path.
 When they could not read it for lack of permission, the error ends with `run it with sudo`.
@@ -92,7 +95,7 @@ It checks the archive against the release's `SHA256SUMS` before it unpacks it.
 Set `GSPAWN_RELEASE_URL` to take the release files from a mirror on the LAN:
 
 ```sh
-curl -fsSL http://mirror.example.org/gspawn/install.sh | sudo GSPAWN_RELEASE_URL=http://mirror.example.org/gspawn sh
+curl -fsSL https://mirror.example.org/gspawn/install.sh | sudo GSPAWN_RELEASE_URL=https://mirror.example.org/gspawn sh
 ```
 
 Running the script again upgrades gspawn.

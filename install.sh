@@ -96,8 +96,8 @@ main() {
         systemctl restart gspawn
         echo "restarted the running gspawn service"
     fi
-    echo "installed gspawn $version, enroll the box with:"
-    echo "sudo GSPAWN_TOKEN=<token> gspawn up --broker <broker-url> --registry <prefix>"
+    echo "installed gspawn $version, enroll the box with the token in GSPAWN_TOKEN:"
+    echo "sudo --preserve-env=GSPAWN_TOKEN gspawn up --broker <broker-url> --registry <prefix>"
 }
 
 main "$@"

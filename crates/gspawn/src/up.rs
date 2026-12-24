@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{AgentConfig, BrokerUrl, ConfigError};
 use crate::enroll::{EnrollError, enroll};
 use crate::packages::Registries;
+use crate::status::{StatusFile, agent_runs};
 use crate::store::{Store, Unreadable};
 use crate::tls::{TlsError, Trust};
 
@@ -49,6 +50,8 @@ pub enum UpError {
     CaPath { path: PathBuf, reason: String },
     #[error("{}: the state directory holds servers of an earlier enrollment, run `gspawn down` first", .0.display())]
     StateInUse(PathBuf),
+    #[error("an agent still runs as process {0}, run `gspawn down` first")]
+    AgentRuns(u32),
 }
 
 /// The form of a CA certificate path that the config file can hold:
@@ -71,7 +74,8 @@ fn storable(path: &Path) -> Result<PathBuf, UpError> {
 /// An existing file is never replaced, so a second run cannot destroy a working credential.
 /// The token is sent only once the config path is known to be writable
 /// and every input known to be storable, so neither a bad path nor a bad option spends it.
-/// A state directory that holds a server record is refused, also before the token is sent.
+/// A state directory that holds a server record, or whose status file names a running agent,
+/// is refused, also before the token is sent.
 /// No config file is written when any step fails.
 /// A relative `ca_cert` is stored as an absolute path.
 pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
@@ -81,6 +85,12 @@ pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
     Registries::new(options.registries.clone()).map_err(UpError::Registry)?;
     if Store::holds_records(&options.state_dir)? {
         return Err(UpError::StateInUse(options.state_dir.clone()));
+    }
+    // An agent with no servers left holds no record, and would carry on under the old
+    // enrollment in the state directory of the new one.
+    let status = StatusFile::in_dir(&options.state_dir).read()?;
+    if let Some(status) = status.filter(agent_runs) {
+        return Err(UpError::AgentRuns(status.pid));
     }
     let reservation = AgentConfig::reserve(&options.config)?;
     let enrollment = enroll(&broker, &options.token, &trust).await?;

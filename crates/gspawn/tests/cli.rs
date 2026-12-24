@@ -625,6 +625,43 @@ async fn up_refuses_a_state_directory_with_a_record_before_it_enrolls() {
     assert!(nothing_enrolled(&mut events));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_while_an_agent_runs_on_its_state_directory() {
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    let file = agent.state_dir().join("status.json");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !file.exists() {
+        assert!(std::time::Instant::now() < deadline, "no status file");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let mut events = broker.events();
+    let out = up_into(&broker, "t0ken", &path, agent.state_dir())
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    let named = format!(
+        "gspawn: an agent still runs as process {}, run `gspawn down` first\n",
+        agent.pid()
+    );
+    assert_eq!(stderr, named);
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+    agent.terminate().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_is_not_stopped_by_a_stale_status_file() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    write_status_of(ended_pid(), &dir.path().join("state"));
+    up(&broker, "t0ken", &path).assert().success();
+    AgentConfig::load(&path).unwrap();
+}
+
 /// The ID of a process that has ended.
 fn ended_pid() -> u32 {
     let mut child = std::process::Command::new("true").spawn().unwrap();

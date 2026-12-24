@@ -86,6 +86,11 @@ impl StatusFile {
         serde_json::from_slice(&json).ok()
     }
 
+    /// Whether there is a file, also one that is no status.
+    pub fn exists(&self) -> bool {
+        self.path().symlink_metadata().is_ok()
+    }
+
     /// A missing file is not an error.
     pub fn remove(&self) -> io::Result<()> {
         missing_is_ok(std::fs::remove_file(self.path()))

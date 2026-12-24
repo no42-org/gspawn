@@ -36,6 +36,7 @@ images:
 		packages/openarena
 
 # Needs Docker with host networking, so Linux. See integration-linux for other hosts.
+# The tests run `gspawn down`, which removes every container on the Docker host that carries the gspawn agent label.
 integration: images
 	$(MAKE) integration-tests
 

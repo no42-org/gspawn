@@ -268,7 +268,7 @@ impl FakeContainers {
         self.lock().failed_removes = count;
     }
 
-    /// The next `count` calls of `list` fail as if the daemon were down.
+    /// The next `count` calls of `list` or `of_any_agent` fail as if the daemon were down.
     pub fn fail_lists(&self, count: usize) {
         self.lock().failed_lists = count;
     }
@@ -555,6 +555,18 @@ impl Containers for FakeContainers {
     }
 
     async fn list(&self, agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
+        self.labelled(Some(agent_id))
+    }
+
+    async fn of_any_agent(&self) -> Result<Vec<Labelled>, ContainerError> {
+        self.labelled(None)
+    }
+}
+
+impl FakeContainers {
+    /// The containers Docker knows of the agent `agent_id`, or of every agent for `None`.
+    /// Counts as a `List` call, and fails as `fail_lists` says.
+    fn labelled(&self, agent_id: Option<&str>) -> Result<Vec<Labelled>, ContainerError> {
         let mut state = self.lock();
         state.calls.push(Call::List);
         if state.failed_lists > 0 {
@@ -562,13 +574,14 @@ impl Containers for FakeContainers {
             return Err(ContainerError::Failed("the daemon is down".into()));
         }
         let state = &*state;
+        let of_agent = |id: &String| {
+            agent_id
+                .is_none_or(|agent_id| state.agents.get(id).map(String::as_str) == Some(agent_id))
+        };
         Ok(state
             .containers
             .iter()
-            .filter(|(id, status)| {
-                *status.borrow() != Status::Gone
-                    && state.agents.get(*id).map(String::as_str) == Some(agent_id)
-            })
+            .filter(|(id, status)| *status.borrow() != Status::Gone && of_agent(id))
             .map(|(id, status)| Labelled {
                 container_id: id.clone(),
                 server: state.labels.get(id).cloned().flatten(),

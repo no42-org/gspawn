@@ -93,6 +93,10 @@ impl fmt::Debug for Record {
 /// The most of a server log that `log_tail` reads, from its end, in bytes.
 const LOG_TAIL_WINDOW: u64 = 1 << 20;
 
+/// The directories `open` creates below the root. `meta` is last, so a `clear` that fails
+/// leaves the records, which tell `gspawn up` that the directory is in use.
+const STORE_DIRS: [&str; 3] = ["servers", "secrets", "meta"];
+
 /// The agent's files under the state directory.
 pub struct Store {
     meta: PathBuf,
@@ -113,6 +117,24 @@ impl Store {
         entries
             .flatten()
             .any(|entry| entry.path().extension() == Some("json".as_ref()))
+    }
+
+    /// Deletes every record, server log, secret and server directory below `root`.
+    /// Leaves `root` itself, and any file in it that the store did not make.
+    /// A missing directory is not an error. Follows no link, so a link a game left in its
+    /// server directory is removed itself and its target stays.
+    pub fn clear(root: &Path) -> io::Result<()> {
+        for dir in STORE_DIRS {
+            missing_is_ok(fs::remove_dir_all(root.join(dir)))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `clear` would delete anything. Creates nothing.
+    pub fn holds_anything(root: &Path) -> bool {
+        STORE_DIRS
+            .iter()
+            .any(|dir| root.join(dir).symlink_metadata().is_ok())
     }
 
     /// Creates `<root>/meta`, `<root>/secrets` and `<root>/servers` with mode 0700 when missing.
@@ -378,6 +400,64 @@ mod tests {
         std::fs::write(dir.path().join("meta/m1.log"), "hello").unwrap();
         std::fs::write(dir.path().join("meta/m2.json.tmp"), "{}").unwrap();
         assert!(!Store::holds_records(dir.path()));
+    }
+
+    #[test]
+    fn clear_deletes_records_logs_secrets_and_directories_and_keeps_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        std::fs::write(store.log_path("s-one"), "log").unwrap();
+        store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::fs::create_dir(server_dir.join("baseoa")).unwrap();
+        std::fs::write(server_dir.join("baseoa/qconsole.log"), "log").unwrap();
+        // A file the store did not make stays.
+        std::fs::write(dir.path().join("notes.txt"), "kept").unwrap();
+        Store::clear(dir.path()).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+    }
+
+    #[test]
+    fn clear_removes_a_link_and_not_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("passwd"), "keep").unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::os::unix::fs::symlink(outside.path(), server_dir.join("baseoa")).unwrap();
+        std::fs::remove_dir(dir.path().join("secrets")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("secrets")).unwrap();
+        Store::clear(dir.path()).unwrap();
+        assert!(!Store::holds_anything(dir.path()));
+        let read = std::fs::read_to_string(outside.path().join("passwd"));
+        assert_eq!(read.unwrap(), "keep");
+    }
+
+    #[test]
+    fn clear_of_a_missing_directory_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        Store::clear(&missing).unwrap();
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn holds_anything_is_false_for_a_cleared_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Store::holds_anything(&dir.path().join("missing")));
+        assert!(!Store::holds_anything(dir.path()));
+        // Empty directories count, because `clear` deletes them.
+        Store::open(dir.path()).unwrap();
+        assert!(Store::holds_anything(dir.path()));
+        Store::clear(dir.path()).unwrap();
+        assert!(!Store::holds_anything(dir.path()));
     }
 
     #[test]

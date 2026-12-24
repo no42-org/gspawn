@@ -701,3 +701,56 @@ fn status_of_an_agent_without_a_broker_exits_1() {
     let stdout = stdout(&out);
     assert!(stdout.contains("connecting"), "{stdout}");
 }
+
+/// `gspawn down` for the config file `config` and the state directory `state`, never the
+/// box's own.
+fn down(config: &Path, state: &Path) -> Command {
+    let mut cmd = gspawn();
+    cmd.args(["down", "--config"])
+        .arg(config)
+        .arg("--state-dir")
+        .arg(state);
+    cmd
+}
+
+#[test]
+fn down_without_yes_and_without_a_terminal_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    // assert_cmd gives stdin a pipe, so this one runs on its own to give it none.
+    let out = std::process::Command::new(gspawn().get_program())
+        .args(["down", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .envs(NO_DOCKER)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "gspawn: down needs --yes when it cannot ask\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(config.exists());
+}
+
+#[test]
+fn down_with_docker_down_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("meta")).unwrap();
+    std::fs::write(state.join("meta/m1.json"), "{}").unwrap();
+    let out = down(&config, &state)
+        .env("DOCKER_HOST", "unix:///nonexistent/docker.sock")
+        .arg("--yes")
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.starts_with("gspawn: "), "{stderr}");
+    assert!(stderr.contains("Nothing is removed"), "{stderr}");
+    assert!(config.exists());
+    assert!(state.join("meta/m1.json").exists());
+}

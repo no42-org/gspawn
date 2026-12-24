@@ -120,6 +120,9 @@ impl Containers for NoDocker {
     async fn list(&self, _agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
         Ok(Vec::new())
     }
+    async fn of_any_agent(&self) -> Result<Vec<Labelled>, ContainerError> {
+        Ok(Vec::new())
+    }
 }
 
 /// An in-process agent for `config`, with no trusted registry, no Docker and its state in
@@ -318,7 +321,7 @@ impl AgentProcess {
         let mut child = Command::new(env!("CARGO_BIN_EXE_gspawn"))
             .arg("run")
             .arg("--config")
-            .arg(self.dir.path().join("agent.toml"))
+            .arg(self.config_path())
             .arg("--state-dir")
             .arg(&self.state_dir)
             .args(["--registry", &self.registry])
@@ -352,7 +355,12 @@ impl AgentProcess {
 
     /// The config `gspawn up` wrote for this agent.
     pub fn config(&self) -> AgentConfig {
-        AgentConfig::load(&self.dir.path().join("agent.toml")).unwrap()
+        AgentConfig::load(&self.config_path()).unwrap()
+    }
+
+    /// Where `gspawn up` wrote the config of this agent.
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.path().join("agent.toml")
     }
 
     pub fn agent_id(&self) -> &str {

@@ -11,6 +11,7 @@ pub mod beneath;
 pub mod config;
 pub mod console;
 pub mod containers;
+pub mod down;
 pub mod enroll;
 mod hex;
 pub mod host;

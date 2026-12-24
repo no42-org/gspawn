@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
+use gspawn::down::{DownOptions, clean, look};
 use gspawn::host::HostFacts;
 use gspawn::link;
 use gspawn::packages::Registries;
@@ -92,6 +94,18 @@ enum Command {
     /// Tell whether the agent runs, whether it is connected and which servers it has
     Status {
         /// Where the agent keeps its server records and its status file
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
+    },
+    /// Take the box out of service: remove every game server container, the state and the config file
+    Down {
+        /// Do not ask before removing
+        #[arg(long)]
+        yes: bool,
+        /// The config file written by `gspawn up`
+        #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
+        config: PathBuf,
+        /// Where the agent keeps its server records and server directories
         #[arg(long, default_value = Store::DEFAULT_ROOT)]
         state_dir: PathBuf,
     },
@@ -210,6 +224,57 @@ async fn main() -> ExitCode {
                 Link::Connecting => ExitCode::FAILURE,
             }
         }
+        Command::Down {
+            yes,
+            config,
+            state_dir,
+        } => down(yes, DownOptions { config, state_dir }).await,
+    }
+}
+
+/// `gspawn down`: shows what it finds, asks unless `yes`, then removes it all.
+async fn down(yes: bool, options: DownOptions) -> ExitCode {
+    if !yes && !std::io::stdin().is_terminal() {
+        return fail(1, "down needs --yes when it cannot ask");
+    }
+    let docker = Docker::local();
+    let found = match look(&options, &docker).await {
+        Ok(found) => found,
+        Err(e) => return fail(1, e),
+    };
+    if found.is_nothing() {
+        println!("nothing to clean");
+        return ExitCode::SUCCESS;
+    }
+    println!("gspawn down removes:");
+    match found.containers.len() {
+        0 => {}
+        1 => println!("  1 game server container"),
+        n => println!("  {n} game server containers"),
+    }
+    if found.state {
+        println!("  the state in {}", options.state_dir.display());
+    }
+    if found.config {
+        println!("  the config file {}", options.config.display());
+    }
+    if !yes {
+        print!("Remove all of this? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !means_yes(&answer) {
+            println!("nothing changed");
+            return ExitCode::FAILURE;
+        }
+    }
+    let service = Service::managing(&options.config, &options.state_dir);
+    match clean(&options, &docker, service.as_ref()).await {
+        Ok(()) => {
+            println!("the box is clean");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, e),
     }
 }
 
@@ -278,6 +343,13 @@ async fn advertise_address(advertise_addr: Option<String>, broker: &BrokerUrl) -
             }
         }
     }
+}
+
+/// Whether an answer to `Remove all of this? [y/N]` is yes: `y` or `yes`, in any letter
+/// case and with any surrounding whitespace.
+fn means_yes(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
 }
 
 fn fail(status: u8, error: impl std::fmt::Display) -> ExitCode {
@@ -351,6 +423,16 @@ mod tests {
             registries: registries.iter().map(|r| r.to_string()).collect(),
             advertise_addr: addr.map(String::from),
             keep_ended_hours: hours,
+        }
+    }
+
+    #[test]
+    fn only_y_and_yes_mean_yes() {
+        for yes in ["y", "yes", "Y\n", " YES \n", "Yes"] {
+            assert!(means_yes(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "yess", "y es", "ja"] {
+            assert!(!means_yes(no), "{no:?}");
         }
     }
 

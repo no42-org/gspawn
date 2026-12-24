@@ -296,7 +296,8 @@ To change a setting, edit the file and restart the service.
 | **`--keep-ended-hours <n>`** | `4` | How long an ended server stays listed and keeps its record and server directory, counted while the agent runs. `0` drops it within a minute. |
 
 `gspawn run` exits with status 2 when the config is missing or invalid, and when a registry prefix of `--registry` or of the config file is invalid.
-`gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.
+`gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>`, `--config <path>` and `--state-dir <dir>`.
+It refuses a state directory that holds server records of an earlier enrollment.
 `--max-servers` sets how many game servers run at once, one per core by default.
 It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.
 It reads the token from `GSPAWN_TOKEN` when `--token` is absent.
@@ -340,6 +341,42 @@ It exits with status 0 when the agent runs and is connected.
 It exits with status 1 when the agent runs without a connection, and when it does not run at all.
 In that last case it prints `the agent is not running`.
 
+`gspawn down` takes the box out of service, so that a later `gspawn up` finds nothing of this enrollment.
+It removes every game server container on the box, whatever agent it belongs to.
+It also removes the server records, server logs, secrets and server directories in the state directory, and the config file.
+Pass `--config <path>` and `--state-dir <dir>` when the agent uses other paths than the defaults.
+
+It works in this order:
+
+1. It refuses any other file than a gspawn config at `--config`. A gspawn config is a TOML table with the key `agent_id`. Remove another file by hand.
+2. It stops and disables the systemd service, when both paths are the defaults and the unit file is installed.
+3. It refuses while an agent still runs, and names the agent's process ID. An agent counts when the status file in the state directory names it. On Linux, any process `gspawn run` on the box counts too.
+4. It kills each running container, waits up to 30 seconds for it to exit, and removes it.
+5. It empties the state directory.
+6. It deletes the config file.
+
+It prints what it will remove and asks `Remove all of this? [y/N]`.
+`--yes` skips the question.
+Without a terminal on stdin it needs `--yes`.
+It exits with status 0 when the box is clean, also when there was nothing to clean.
+On a failure it exits with status 1, and the message says what is left.
+Run it again to carry on.
+When Docker does not answer, it removes nothing.
+
+Run `gspawn down` on the host, not inside a container, because it cannot see an agent outside its own container.
+
+`gspawn down` sends no event to the broker.
+The broker sees only that the agent no longer connects.
+
+`gspawn down` leaves the program, the unit file and two empty directories.
+To remove gspawn from the box, delete them too:
+
+```sh
+rm /usr/local/bin/gspawn /etc/systemd/system/gspawn.service
+rmdir /etc/gspawn /var/lib/gspawn
+systemctl daemon-reload
+```
+
 Set `GSPAWN_LOG` to change the agent's log level.
 The default is `info`.
 
@@ -372,6 +409,7 @@ It needs no Docker.
 
 The integration tests start a real OpenArena server.
 They remove the containers they start.
+They also remove every container on the Docker host that carries the gspawn agent label, because they run `gspawn down`.
 
 ## License
 

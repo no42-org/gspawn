@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bollard::Docker;
@@ -741,6 +741,61 @@ async fn a_purged_server_is_gone() {
     };
     assert_eq!(server.spec.name, name);
     wait_for_state(&mut events, &name, ServerState::Ready, READY_WITHIN).await;
+}
+
+/// `gspawn down --yes` for the config file `config` and the state directory `state`.
+fn down(config: &Path, state: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_gspawn"))
+        .args(["down", "--yes", "--config"])
+        .arg(config)
+        .arg("--state-dir")
+        .arg(state)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn down_takes_the_box_out_of_service() {
+    let broker = start_broker().await;
+    let mut agent = agent(&broker, "info", &[]).await;
+    let name = spawn_ready(&broker, &agent, "k-down").await;
+    let container = container_of(&agent, &name);
+    let (config, state) = (agent.config_path(), agent.state_dir().to_owned());
+    let named = format!(
+        "an agent still runs as process {}, stop it first",
+        agent.pid()
+    );
+    // With the agent's own state directory the status file names it. With another one,
+    // where no status file is, the process list does.
+    let elsewhere = tempfile::tempdir().unwrap();
+    for state in [state.as_path(), elsewhere.path()] {
+        let refused = down(&config, state);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&named), "{stderr}");
+        assert!(config.exists());
+        assert!(running(&container).await, "the container still runs");
+    }
+
+    agent.terminate().await;
+    let cleaned = down(&config, &state);
+    let stdout = String::from_utf8_lossy(&cleaned.stdout);
+    let stderr = String::from_utf8_lossy(&cleaned.stderr);
+    assert_eq!(cleaned.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.ends_with("the box is clean\n"), "{stdout}");
+    let filters = HashMap::from([("label", vec![LABEL_AGENT.to_string()])]);
+    let options = ListContainersOptionsBuilder::new()
+        .all(true)
+        .filters(&filters)
+        .build();
+    let left = docker().list_containers(Some(options)).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(std::fs::read_dir(&state).unwrap().next().is_none());
+    assert!(!config.exists());
+
+    let again = down(&config, &state);
+    assert_eq!(again.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "nothing to clean\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

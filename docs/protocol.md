@@ -192,7 +192,7 @@ The agent lists only containers with its current ID.
 It still finds the container of each live server by the container ID in the server's record, and carries on with it.
 A running container with the old ID and no live record is not listed, not even as `unmanaged`.
 The exited container of an ended server with the old ID is removed like any other, because the agent asks for it by the container ID in the record.
-Stop the servers before you enroll again if you want none of these left behind.
+Run `gspawn down` before you enroll again if you want none of these left behind.
 
 A second connection from the same agent replaces the first.
 The broker ends the old one.

@@ -304,6 +304,13 @@ Prefer `GSPAWN_TOKEN` on a shared box.
 A `--token` argument shows up in `ps` output and in your shell history.
 The default config path is `/etc/gspawn/agent.toml`.
 
+`gspawn up` also starts the agent as a systemd service, when it can.
+It does so when `--config` and `--state-dir` are both the defaults and `/etc/systemd/system/gspawn.service` exists.
+The unit file is `packaging/gspawn.service`.
+It then runs `systemctl enable --now gspawn` and prints `enrolled as <id>, service started`.
+When the start fails, `gspawn up` still keeps the config file.
+It prints the reason and `gspawn: start it with: systemctl enable --now gspawn` to stderr, and exits with status 1.
+
 `gspawn-devbroker` listens on `127.0.0.1:8787`.
 Use `--listen <addr>` to change that.
 Use `--tls-cert <file> --tls-key <file>` to serve HTTPS.

@@ -1,0 +1,18 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+[Unit]
+Description=gspawn agent
+Documentation=https://github.com/no42-org/gspawn
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/gspawn run
+Restart=always
+RestartSec=5
+# Status 2 is a missing or invalid config. A restart would not fix it.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

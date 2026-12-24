@@ -17,6 +17,7 @@ use gspawn::host::HostFacts;
 use gspawn::link;
 use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
+use gspawn::service::Service;
 use gspawn::status::{Link, StatusFile, agent_runs, render};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
@@ -131,12 +132,28 @@ async fn main() -> ExitCode {
             };
             match up(&options).await {
                 Ok(done) => {
-                    println!(
+                    let written = format!(
                         "enrolled as {}, config written to {}",
                         done.agent_id,
                         options.config.display()
                     );
-                    ExitCode::SUCCESS
+                    let Some(service) = Service::managing(&options.config, &options.state_dir)
+                    else {
+                        println!("{written}");
+                        return ExitCode::SUCCESS;
+                    };
+                    match service.start() {
+                        Ok(()) => {
+                            println!("enrolled as {}, service started", done.agent_id);
+                            ExitCode::SUCCESS
+                        }
+                        Err(reason) => {
+                            println!("{written}");
+                            eprintln!("gspawn: enrolled, but the service did not start: {reason}");
+                            eprintln!("gspawn: start it with: {}", Service::START_BY_HAND);
+                            ExitCode::from(1)
+                        }
+                    }
                 }
                 Err(e) => fail(1, e),
             }

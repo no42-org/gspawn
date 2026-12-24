@@ -5,15 +5,23 @@
 
 //! The agent's state and how it answers the broker.
 
+use std::convert::Infallible;
+use std::time::Duration;
+
 use gspawn_protocol::{Call, Event, Hello, Outcome, PROTOCOL_VERSION, ReplyBody, Request, Welcome};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::config::AgentConfig;
 use crate::console::Consoles;
 use crate::containers::Containers;
 use crate::host::HostFacts;
 use crate::link::LinkPeer;
-use crate::servers::{LOG_TAIL_LINES, Servers};
+use crate::servers::{LOG_TAIL_LINES, Servers, unix_now};
+use crate::status::{Link, ServerLine, Status, StatusFile};
+
+/// The longest `keep_status` goes without building the status again. A server that the
+/// retention sweep or a purge drops sends no event, so only this brings the file up to date.
+const STATUS_EVERY: Duration = Duration::from_secs(60);
 
 /// The most servers the agent runs at once: the configured limit, else one per core.
 pub fn max_servers(config: &AgentConfig, host: &HostFacts) -> u32 {
@@ -24,7 +32,21 @@ pub fn max_servers(config: &AgentConfig, host: &HostFacts) -> u32 {
 pub struct Agent<C: Containers, K: Consoles> {
     /// The hello without packages and servers, which `attach` fills in.
     hello: Hello,
+    /// The broker's base URL. It holds no user name and no password.
+    broker: String,
+    /// `welcomed` and `disconnected` set it, `keep_status` waits on it.
+    link: watch::Sender<LinkState>,
     servers: Servers<C, K>,
+}
+
+/// The link as the status shows it.
+#[derive(Clone)]
+struct LinkState {
+    link: Link,
+    /// Unix seconds since `link` has its value.
+    since: u64,
+    /// The protocol version of the last welcome, when it named one.
+    protocol: Option<String>,
 }
 
 impl<C: Containers, K: Consoles> Agent<C, K> {
@@ -41,17 +63,77 @@ impl<C: Containers, K: Consoles> Agent<C, K> {
                 packages: vec![],
                 servers: vec![],
             },
+            broker: config.broker.to_string(),
+            link: watch::Sender::new(LinkState {
+                link: Link::Connecting,
+                since: unix_now(),
+                protocol: None,
+            }),
             servers,
+        }
+    }
+
+    /// Keeps `file` current: writes it now, after every change of the link, a welcome or a
+    /// server, and at least every 60 seconds when its content changed. Never returns.
+    /// A failed write is a warning.
+    pub async fn keep_status(&self, file: &StatusFile) -> Infallible {
+        // Both are taken before the first status, so no change after it goes unseen.
+        let mut link = self.link.subscribe();
+        let (_, mut events) = self.servers.attach();
+        let mut written: Option<Status> = None;
+        loop {
+            let status = self.status();
+            if written.as_ref() != Some(&status) {
+                match file.write(&status) {
+                    Ok(()) => written = Some(status),
+                    Err(e) => tracing::warn!(error = %e, "cannot write the status file"),
+                }
+            }
+            // Each status is built from the agent itself, so a receiver that lagged and
+            // skipped events misses nothing.
+            tokio::select! {
+                _ = link.changed() => {}
+                _ = events.recv() => {}
+                _ = tokio::time::sleep(STATUS_EVERY) => {}
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        let link = self.link.borrow().clone();
+        let servers = self.servers.attach().0;
+        Status {
+            pid: std::process::id(),
+            agent_id: self.hello.agent_id.clone(),
+            agent_version: self.hello.agent_version.clone(),
+            broker: self.broker.clone(),
+            link: link.link,
+            link_since: link.since,
+            protocol: link.protocol,
+            registries: self.servers.trusted_prefixes(),
+            login_hosts: self.servers.login_hosts(),
+            servers: servers.iter().map(ServerLine::from).collect(),
         }
     }
 }
 
 impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
     fn welcomed(&self, welcome: Welcome) {
+        // The logins first, so a status built for the new link shows their hosts.
         self.servers.welcomed(welcome.registry_logins);
+        self.link.send_replace(LinkState {
+            link: Link::Connected,
+            since: unix_now(),
+            protocol: welcome.protocol.map(|version| version.to_string()),
+        });
     }
 
-    fn disconnected(&self) {}
+    fn disconnected(&self) {
+        self.link.send_modify(|state| {
+            state.link = Link::Connecting;
+            state.since = unix_now();
+        });
+    }
 
     async fn attach(&self) -> (Hello, broadcast::Receiver<Event>) {
         // Asked before the servers and the events, which are taken together.
@@ -111,7 +193,9 @@ impl<C: Containers, K: Consoles> LinkPeer for Agent<C, K> {
 
 #[cfg(test)]
 mod tests {
-    use gspawn_protocol::{ErrorCode, RegistryLogin, ServerState, Spawn};
+    use std::sync::Arc;
+
+    use gspawn_protocol::{ErrorCode, ProtocolVersion, RegistryLogin, ServerState, Spawn};
 
     use super::*;
     use crate::config::BrokerUrl;
@@ -328,6 +412,123 @@ mod tests {
             matches!(&outcome, Outcome::Error(e) if e.code == ErrorCode::NotReady),
             "{outcome:?}"
         );
+    }
+
+    /// Runs `keep_status` of `agent` into `<root>/state/status.json` until the test ends.
+    fn keep_status(agent: &Arc<TestAgent>, root: &std::path::Path) -> StatusFile {
+        let agent = agent.clone();
+        let file = StatusFile::in_dir(&root.join("state"));
+        let target = StatusFile::in_dir(&root.join("state"));
+        tokio::spawn(async move { agent.keep_status(&target).await });
+        file
+    }
+
+    /// The status in `file` once `expected` holds for it. Panics after 5 seconds.
+    async fn status_when(file: &StatusFile, expected: impl Fn(&Status) -> bool) -> Status {
+        let found = async {
+            loop {
+                match file.read() {
+                    Some(status) if expected(&status) => return status,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(5), found).await {
+            Ok(status) => status,
+            Err(_) => panic!("the status file reads {:?}", file.read()),
+        }
+    }
+
+    /// A welcome of protocol 0.6 with a login for the trusted `registry.test`.
+    fn welcome_with_login() -> Welcome {
+        Welcome {
+            protocol: Some(ProtocolVersion { major: 0, minor: 6 }),
+            registry_logins: vec![RegistryLogin {
+                registry: "registry.test".into(),
+                username: "puller".into(),
+                password: "marker-password".into(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_starts_as_connecting() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Arc::new(agent(root.path()).await);
+        let file = keep_status(&agent, root.path());
+        let status = status_when(&file, |_| true).await;
+        let since = status.link_since;
+        assert!(since.abs_diff(unix_now()) < 60, "{since}");
+        let expected = Status {
+            pid: std::process::id(),
+            agent_id: "agent-1".into(),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            broker: "http://unused/".into(),
+            link: Link::Connecting,
+            link_since: since,
+            protocol: None,
+            registries: vec!["registry.test/games".into()],
+            login_hosts: vec![],
+            servers: vec![],
+        };
+        assert_eq!(status, expected);
+    }
+
+    #[tokio::test]
+    async fn a_welcome_makes_the_status_connected_with_its_protocol_and_login_hosts() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Arc::new(agent(root.path()).await);
+        let file = keep_status(&agent, root.path());
+        status_when(&file, |_| true).await;
+        agent.welcomed(welcome_with_login());
+        let status = status_when(&file, |s| s.link == Link::Connected).await;
+        assert_eq!(status.protocol.as_deref(), Some("0.6"));
+        assert_eq!(status.login_hosts, ["registry.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_makes_the_status_connecting_and_keeps_the_login_hosts() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Arc::new(agent(root.path()).await);
+        let file = keep_status(&agent, root.path());
+        agent.welcomed(welcome_with_login());
+        status_when(&file, |s| s.link == Link::Connected).await;
+        agent.disconnected();
+        let status = status_when(&file, |s| s.link == Link::Connecting).await;
+        assert_eq!(status.login_hosts, ["registry.test"]);
+        assert_eq!(status.protocol.as_deref(), Some("0.6"));
+    }
+
+    #[tokio::test]
+    async fn a_spawned_server_appears_in_the_status_with_its_port() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Arc::new(agent(root.path()).await);
+        let file = keep_status(&agent, root.path());
+        status_when(&file, |_| true).await;
+        spawn(&agent).await;
+        let status = status_when(&file, |s| s.servers.iter().any(|l| l.port.is_some())).await;
+        let (hello, _) = agent.attach().await;
+        let server = &hello.servers[0];
+        assert_eq!(status.servers.len(), 1);
+        let line = &status.servers[0];
+        assert_eq!(
+            (line.name.as_str(), line.package.as_str()),
+            ("match-7", "arena:1")
+        );
+        assert_eq!(line.port, server.status.port);
+    }
+
+    #[tokio::test]
+    async fn the_status_holds_no_password() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Arc::new(agent(root.path()).await);
+        let file = keep_status(&agent, root.path());
+        agent.welcomed(welcome_with_login());
+        status_when(&file, |s| s.link == Link::Connected).await;
+        let text = std::fs::read_to_string(root.path().join("state/status.json")).unwrap();
+        assert!(text.contains("registry.test"), "{text}");
+        assert!(!text.contains("marker-password"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
     }
 
     #[tokio::test]

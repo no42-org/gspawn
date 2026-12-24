@@ -67,6 +67,16 @@ impl Logins {
         self.current.send_replace(Some(Arc::new(kept)));
     }
 
+    /// The host of each login of the last welcome, sorted. Empty before the first welcome.
+    pub fn hosts(&self) -> Vec<String> {
+        let current = self.current.borrow();
+        let mut hosts: Vec<String> = (current.iter().flat_map(|list| list.iter()))
+            .map(|login| login.registry.clone())
+            .collect();
+        hosts.sort();
+        hosts
+    }
+
     /// The login to send with a pull of `image`, a name that starts with a registry host.
     /// `None` means the pull is anonymous.
     /// Waits until the first `welcomed` of this process.
@@ -163,6 +173,18 @@ mod tests {
         assert!(!waiting.is_finished());
         logins.welcomed(Vec::new());
         assert_eq!(waiting.await.unwrap(), None);
+    }
+
+    #[test]
+    fn hosts_are_those_of_the_kept_logins_sorted() {
+        let logins = logins();
+        assert!(logins.hosts().is_empty());
+        logins.welcomed(vec![
+            login("registry.test", "u", "p"),
+            login("untrusted.test", "u", "p"),
+            login("localhost:5099", "u", "p"),
+        ]);
+        assert_eq!(logins.hosts(), ["localhost:5099", "registry.test"]);
     }
 
     #[tokio::test(start_paused = true)]

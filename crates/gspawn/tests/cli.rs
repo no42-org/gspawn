@@ -338,6 +338,30 @@ async fn run_connects_and_ends_with_status_0_on_sigterm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_running_agent_writes_a_status_file_and_removes_it_on_sigterm() {
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    let path = agent.state_dir().join("status.json");
+    let connected = async {
+        loop {
+            let status: Option<serde_json::Value> = std::fs::read(&path)
+                .ok()
+                .and_then(|json| serde_json::from_slice(&json).ok());
+            match status {
+                Some(status) if status["link"] == "connected" => return status,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let status = tokio::time::timeout(WAIT, connected)
+        .await
+        .expect("the status file says connected");
+    assert_eq!(status["pid"], agent.pid());
+    agent.terminate().await;
+    assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_trace_log_never_shows_the_credential() {
     let broker = start_broker().await;
     let mut agent = AgentProcess::start_with_env(&broker, "trace", &NO_DOCKER).await;

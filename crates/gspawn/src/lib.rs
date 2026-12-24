@@ -19,6 +19,7 @@ pub mod logins;
 pub mod packages;
 mod printable;
 pub mod servers;
+pub mod status;
 pub mod store;
 pub mod tls;
 pub mod up;

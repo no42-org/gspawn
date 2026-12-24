@@ -17,6 +17,7 @@ use gspawn::host::HostFacts;
 use gspawn::link;
 use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
+use gspawn::status::StatusFile;
 use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
@@ -246,8 +247,9 @@ fn fail(status: u8, error: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(status)
 }
 
-/// Serves the link until Ctrl-C or SIGTERM. Then it returns and leaves every container
-/// running, so the next start picks the servers up again.
+/// Serves the link and keeps the status file current until Ctrl-C or SIGTERM. Then it
+/// removes the status file, returns and leaves every container running, so the next
+/// start picks the servers up again.
 async fn run(
     config: AgentConfig,
     state_dir: &Path,
@@ -283,10 +285,15 @@ async fn run(
     };
     let servers = Servers::open(options, registries, store, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));
+    let status = StatusFile::in_dir(state_dir);
     tokio::select! {
-        never = link::run(&config, &trust, agent) => match never {},
+        never = link::run(&config, &trust, agent.clone()) => match never {},
+        never = agent.keep_status(&status) => match never {},
         _ = sigint.recv() => {}
         _ = sigterm.recv() => {}
+    }
+    if let Err(e) = status.remove() {
+        tracing::warn!(error = %e, "cannot remove the status file");
     }
     Ok(())
 }

@@ -270,7 +270,8 @@ impl Store {
     }
 }
 
-fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
+/// `removed`, with a file that was not there counted as removed.
+pub(crate) fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
     match removed {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),

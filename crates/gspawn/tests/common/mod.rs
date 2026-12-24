@@ -341,6 +341,11 @@ impl AgentProcess {
         broker.request(&self.agent_id, Call::List).await.unwrap();
     }
 
+    /// The process ID of the running agent.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().expect("the agent runs").id()
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }

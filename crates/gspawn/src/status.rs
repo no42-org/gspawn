@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use gspawn_protocol::{Server, ServerState};
 use serde::{Deserialize, Serialize};
 
+use crate::packages::host_of;
 use crate::store::{Unreadable, missing_is_ok, present, staged};
 
 /// What `gspawn status` shows: the agent's own account of itself. Holds no secret.
@@ -155,7 +156,7 @@ pub fn render(status: &Status, now: u64) -> String {
         "none".to_string()
     } else {
         let named = |prefix: &String| {
-            let host = prefix.split('/').next().unwrap_or(prefix);
+            let host = host_of(prefix);
             match status.login_hosts.iter().any(|login| login == host) {
                 true => format!("{prefix} (login)"),
                 false => prefix.clone(),

@@ -403,9 +403,15 @@ Pass `--config <path>` and `--state-dir <dir>` when the agent uses other paths t
 
 It works in this order:
 
-1. It refuses any other file than a gspawn config at `--config`. A gspawn config is a TOML table with the key `agent_id`. Remove another file by hand. It also refuses a state directory that holds `servers` or `secrets` but no `meta`, because gspawn did not make it.
+1. It refuses any other file than a gspawn config at `--config`.
+   A gspawn config is a TOML table with the key `agent_id`.
+   Remove another file by hand.
+   It also refuses a state directory that holds `servers` or `secrets` but no `meta`, because gspawn did not make it.
 2. It stops and disables the systemd service, when both paths are the defaults and the unit file is installed.
-3. It refuses while an agent still runs, and names the agent's process ID. An agent counts when the status file in the state directory names it. On Linux, any process `gspawn run` on the box counts too.
+3. It refuses while an agent still runs, and names the agent's process ID.
+   An agent counts when the status file in the state directory names it.
+   On Linux, any process `gspawn run` on the box counts too.
+   The service of step 2 is stopped and disabled by then, and stays so.
 4. It kills each running container, waits up to 30 seconds for it to exit, and removes it.
 5. It removes the agent's files from the state directory.
 6. It deletes the config file.

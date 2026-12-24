@@ -39,7 +39,7 @@ check_box() {
     *) die "there is no gspawn build for $arch" ;;
     esac
     [ -d /run/systemd/system ] || die "systemd is not the running init"
-    for tool in tar sha256sum docker; do
+    for tool in tar sha256sum awk docker; do
         command -v "$tool" >/dev/null 2>&1 || die "$tool is missing"
     done
     if command -v curl >/dev/null 2>&1; then

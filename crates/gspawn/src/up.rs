@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{AgentConfig, BrokerUrl, ConfigError};
 use crate::enroll::{EnrollError, enroll};
+use crate::packages::Registries;
 use crate::tls::{TlsError, Trust};
 
 /// The inputs of `gspawn up`. There is no `Debug`, because `token` is a secret.
@@ -20,6 +21,10 @@ pub struct UpOptions {
     /// Allows a plain `http` broker URL.
     pub insecure: bool,
     pub max_servers: Option<u32>,
+    /// Image name prefixes to trust. Each is checked before the token is spent.
+    pub registries: Vec<String>,
+    pub advertise_addr: Option<String>,
+    pub keep_ended_hours: Option<u32>,
     /// Where the config is written.
     pub config: PathBuf,
 }
@@ -33,6 +38,8 @@ pub enum UpError {
     Tls(#[from] TlsError),
     #[error(transparent)]
     Enroll(#[from] EnrollError),
+    #[error("invalid --registry: {0}")]
+    Registry(String),
     #[error("cannot store the CA certificate path {}: {reason}", path.display())]
     CaPath { path: PathBuf, reason: String },
 }
@@ -63,6 +70,7 @@ pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
     let broker = BrokerUrl::parse(&options.broker, options.insecure)?;
     let ca_cert = options.ca_cert.as_deref().map(storable).transpose()?;
     let trust = Trust::new(options.ca_cert.as_deref())?;
+    Registries::new(options.registries.clone()).map_err(UpError::Registry)?;
     let reservation = AgentConfig::reserve(&options.config)?;
     let enrollment = enroll(&broker, &options.token, &trust).await?;
     let config = AgentConfig {
@@ -72,6 +80,9 @@ pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
         ca_cert,
         insecure: options.insecure,
         max_servers: options.max_servers,
+        registries: options.registries.clone(),
+        advertise_addr: options.advertise_addr.clone(),
+        keep_ended_hours: options.keep_ended_hours,
     };
     reservation.commit(&config)?;
     Ok(config)

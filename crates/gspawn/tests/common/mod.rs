@@ -272,6 +272,9 @@ impl AgentProcess {
             ca_cert: None,
             insecure: true,
             max_servers: None,
+            registries: vec![],
+            advertise_addr: None,
+            keep_ended_hours: None,
             config: dir.path().join("agent.toml"),
         };
         let config = up(&options).await.unwrap();

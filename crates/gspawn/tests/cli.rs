@@ -370,6 +370,11 @@ fn run_refuses_a_retention_time_that_is_no_number() {
 
 /// A valid config file in `dir` for a broker that is not there.
 fn valid_config(dir: &Path) -> std::path::PathBuf {
+    config_trusting(dir, &[])
+}
+
+/// `valid_config` with `registries` in the file.
+fn config_trusting(dir: &Path, registries: &[&str]) -> std::path::PathBuf {
     let path = dir.join("agent.toml");
     let config = AgentConfig {
         broker: gspawn::config::BrokerUrl::parse("http://127.0.0.1:1", true).unwrap(),
@@ -378,6 +383,9 @@ fn valid_config(dir: &Path) -> std::path::PathBuf {
         ca_cert: None,
         insecure: true,
         max_servers: None,
+        registries: registries.iter().map(|r| r.to_string()).collect(),
+        advertise_addr: None,
+        keep_ended_hours: None,
     };
     AgentConfig::reserve(&path)
         .unwrap()
@@ -426,6 +434,91 @@ fn run_without_a_registry_warns_that_no_spawn_can_succeed() {
     assert_eq!(stderr.lines().filter(warning).count(), 1, "{stderr}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn up_writes_the_registries_the_address_and_the_retention_time() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    up(&broker, "t0ken", &path)
+        .args(["--registry", "ghcr.io/no42-org"])
+        .args(["--registry", "registry.example.org/games"])
+        .args(["--advertise-addr", "192.0.2.7", "--keep-ended-hours", "12"])
+        .assert()
+        .success();
+    let config = AgentConfig::load(&path).unwrap();
+    assert_eq!(
+        config.registries,
+        ["ghcr.io/no42-org", "registry.example.org/games"]
+    );
+    assert_eq!(config.advertise_addr.as_deref(), Some("192.0.2.7"));
+    assert_eq!(config.keep_ended_hours, Some(12));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_a_bad_prefix_before_it_enrolls() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let mut events = broker.events();
+    let out = up(&broker, "t0ken", &path)
+        .args(["--registry", "games"])
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("invalid --registry"), "{stderr}");
+    assert!(stderr.contains("\"games\""), "{stderr}");
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[test]
+fn run_takes_the_registries_from_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_trusting(dir.path(), &["ghcr.io/no42-org"]);
+    // The agent keeps trying to reach the broker, so the timeout ends it.
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .timeout(Duration::from_secs(2))
+        .assert();
+    let stderr = stderr(&out);
+    assert!(!stderr.contains("no trusted registry is set"), "{stderr}");
+}
+
+#[test]
+fn run_refuses_a_bad_prefix_in_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_trusting(dir.path(), &["games"]);
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .assert()
+        .code(2);
+    let stderr = stderr(&out);
+    assert!(stderr.contains(config.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("registries"), "{stderr}");
+    assert!(stderr.contains("\"games\""), "{stderr}");
+}
+
+#[test]
+fn a_registry_flag_of_run_replaces_the_list_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_trusting(dir.path(), &["ghcr.io/no42-org"]);
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .args(["--registry", "games"])
+        .assert()
+        .code(2);
+    assert!(
+        stderr(&out).contains("invalid --registry"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn run_no_longer_takes_a_games_dir() {
     let out = gspawn()
@@ -452,5 +545,5 @@ fn run_help_names_the_retention_time() {
     let out = gspawn().args(["run", "--help"]).assert().success();
     let stdout = stdout(&out);
     assert!(stdout.contains("--keep-ended-hours"), "{stdout}");
-    assert!(stdout.contains("[default: 4]"), "{stdout}");
+    assert!(stdout.contains("else 4"), "{stdout}");
 }

@@ -281,7 +281,11 @@ After you stop the agent and start it again, it finds the running servers again 
 
 ### Options
 
-`gspawn run` takes these flags:
+`gspawn run` takes these flags.
+The last three are also flags of `gspawn up`, which writes them to the config file as `registries`, `advertise_addr` and `keep_ended_hours`.
+`gspawn run` reads them from the file, and a flag of `gspawn run` wins over the file.
+A `--registry` flag replaces the whole list of the file.
+To change a setting, edit the file and restart the service.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |

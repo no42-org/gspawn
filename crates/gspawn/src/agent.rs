@@ -137,6 +137,9 @@ mod tests {
             ca_cert: None,
             insecure: true,
             max_servers: Some(3),
+            registries: vec![],
+            advertise_addr: None,
+            keep_ended_hours: None,
         };
         let host = HostFacts {
             arch: "x86_64".into(),

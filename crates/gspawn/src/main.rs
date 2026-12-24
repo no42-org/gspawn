@@ -50,6 +50,16 @@ enum Command {
         /// Most game servers to run at once, default is the number of cores
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_servers: Option<u32>,
+        /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more.
+        #[arg(long = "registry")]
+        registry: Vec<String>,
+        /// The address players use to reach this box, default is the local address of
+        /// the route to the broker
+        #[arg(long)]
+        advertise_addr: Option<String>,
+        /// Hours of agent uptime an ended server stays listed and keeps its files, default is 4
+        #[arg(long)]
+        keep_ended_hours: Option<u32>,
         /// Where to write the config file
         #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
         config: PathBuf,
@@ -62,16 +72,17 @@ enum Command {
         /// Where the agent keeps its server records and server directories
         #[arg(long, default_value = "/var/lib/gspawn")]
         state_dir: PathBuf,
-        /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more.
+        /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more. Replaces the registries of the config file.
         #[arg(long = "registry")]
         registry: Vec<String>,
-        /// The address players use to reach this box, default is the local address of
-        /// the route to the broker
+        /// The address players use to reach this box, default is the address in the config
+        /// file, else the local address of the route to the broker
         #[arg(long)]
         advertise_addr: Option<String>,
-        /// Hours of agent uptime an ended server stays listed and keeps its files
-        #[arg(long, default_value_t = 4)]
-        keep_ended_hours: u32,
+        /// Hours of agent uptime an ended server stays listed and keeps its files, default is
+        /// the value in the config file, else 4
+        #[arg(long)]
+        keep_ended_hours: Option<u32>,
     },
 }
 
@@ -90,6 +101,9 @@ async fn main() -> ExitCode {
             ca_cert,
             insecure,
             max_servers,
+            registry,
+            advertise_addr,
+            keep_ended_hours,
             config,
         } => {
             let options = UpOptions {
@@ -98,6 +112,9 @@ async fn main() -> ExitCode {
                 ca_cert,
                 insecure,
                 max_servers,
+                registries: registry,
+                advertise_addr,
+                keep_ended_hours,
                 config,
             };
             match up(&options).await {
@@ -113,26 +130,37 @@ async fn main() -> ExitCode {
             }
         }
         Command::Run {
-            config,
+            config: config_path,
             state_dir,
             registry,
             advertise_addr,
             keep_ended_hours,
         } => {
-            let config = match AgentConfig::load(&config) {
+            let config = match AgentConfig::load(&config_path) {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
-            if registry.is_empty() {
+            // A flag wins over the file. A `--registry` flag replaces the file's list.
+            let (prefixes, refusal) = if registry.is_empty() {
+                (
+                    config.registries.clone(),
+                    format!("{}: invalid registries", config_path.display()),
+                )
+            } else {
+                (registry, "invalid --registry".to_string())
+            };
+            if prefixes.is_empty() {
                 tracing::warn!(
                     "no trusted registry is set, so no spawn can succeed. \
-                     Use --registry to set one"
+                     Use --registry, or set registries in the config file"
                 );
             }
-            let registries = match Registries::new(registry) {
+            let registries = match Registries::new(prefixes) {
                 Ok(registries) => registries,
-                Err(reason) => return fail(2, format!("invalid --registry: {reason}")),
+                Err(reason) => return fail(2, format!("{refusal}: {reason}")),
             };
+            let advertise_addr = advertise_addr.or_else(|| config.advertise_addr.clone());
+            let keep_ended_hours = keep_ended_hours.or(config.keep_ended_hours).unwrap_or(4);
             let keep_ended = Duration::from_secs(u64::from(keep_ended_hours) * 60 * 60);
             match run(config, &state_dir, registries, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,

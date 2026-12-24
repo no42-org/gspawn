@@ -314,6 +314,25 @@ Without `--tls-cert`, the login crosses the network in plain text, so use a logi
 Ticket numbers start at 1 with each start of the broker, so a second run writes over the files of an earlier run in the same directory.
 The upload URL names the scheme and the address the broker listens on, so listen on an address the agent can reach.
 
+`gspawn status` tells whether the agent runs, whether it is connected and which servers it has.
+It reads the status file the running agent keeps in the state directory.
+Pass `--state-dir <dir>` when the agent uses another directory than `/var/lib/gspawn`.
+
+```text
+agent id    agent-1
+version     0.1.0
+pid         4242
+broker      https://broker.example.org/
+link        connected for 3 m, protocol 0.6
+registries  registry.example.org/games (login), ghcr.io/no42-org
+servers     1
+  match-7  openarena:1  ready  27960
+```
+
+It exits with status 0 when the agent runs and is connected.
+It exits with status 1 when the agent runs without a connection, and when it does not run at all.
+In that last case it prints `the agent is not running`.
+
 Set `GSPAWN_LOG` to change the agent's log level.
 The default is `info`.
 

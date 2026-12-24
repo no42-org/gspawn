@@ -17,7 +17,7 @@ use gspawn::host::HostFacts;
 use gspawn::link;
 use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
-use gspawn::status::StatusFile;
+use gspawn::status::{Link, StatusFile, agent_runs, render};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
@@ -87,6 +87,12 @@ enum Command {
         /// the value in the config file, else 4
         #[arg(long)]
         keep_ended_hours: Option<u32>,
+    },
+    /// Tell whether the agent runs, whether it is connected and which servers it has
+    Status {
+        /// Where the agent keeps its server records and its status file
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
     },
 }
 
@@ -170,6 +176,21 @@ async fn main() -> ExitCode {
             match run(config, &state_dir, registries, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(1, e),
+            }
+        }
+        Command::Status { state_dir } => {
+            let status = StatusFile::in_dir(&state_dir).read().filter(agent_runs);
+            let Some(status) = status else {
+                println!("the agent is not running");
+                return ExitCode::FAILURE;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            print!("{}", render(&status, now));
+            match status.link {
+                Link::Connected => ExitCode::SUCCESS,
+                Link::Connecting => ExitCode::FAILURE,
             }
         }
     }

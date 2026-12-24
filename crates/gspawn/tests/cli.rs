@@ -604,3 +604,85 @@ async fn up_refuses_a_state_directory_with_a_record_before_it_enrolls() {
     assert!(!path.exists());
     assert!(nothing_enrolled(&mut events));
 }
+
+/// `gspawn status` for the state directory `state`.
+fn status(state: &Path) -> Command {
+    let mut cmd = gspawn();
+    cmd.args(["status", "--state-dir"]).arg(state);
+    cmd
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_of_a_connected_agent_exits_0() {
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    let out = status(agent.state_dir()).assert().code(0);
+    let stdout = stdout(&out);
+    assert!(stdout.contains("connected"), "{stdout}");
+    assert!(stdout.contains(agent.agent_id()), "{stdout}");
+    assert_eq!(stderr(&out), "");
+    agent.terminate().await;
+}
+
+#[test]
+fn status_without_a_status_file_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = status(dir.path()).assert().code(1);
+    assert_eq!(stdout(&out), "the agent is not running\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn status_with_a_stale_or_broken_file_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let stale = gspawn::status::Status {
+        pid,
+        agent_id: "agent-1".into(),
+        agent_version: "0.1.0".into(),
+        broker: "http://127.0.0.1:1/".into(),
+        link: gspawn::status::Link::Connected,
+        link_since: 0,
+        protocol: None,
+        registries: vec![],
+        login_hosts: vec![],
+        servers: vec![],
+    };
+    gspawn::status::StatusFile::in_dir(dir.path())
+        .write(&stale)
+        .unwrap();
+    let out = status(dir.path()).assert().code(1);
+    assert_eq!(stdout(&out), "the agent is not running\n");
+    std::fs::write(dir.path().join("status.json"), r#"{"pid":1,"agent"#).unwrap();
+    let out = status(dir.path()).assert().code(1);
+    assert_eq!(stdout(&out), "the agent is not running\n");
+}
+
+#[test]
+fn status_of_an_agent_without_a_broker_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    let state = dir.path().join("state");
+    let mut agent = std::process::Command::new(gspawn().get_program())
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(&state)
+        .envs(NO_DOCKER)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let file = state.join("status.json");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !file.exists() {
+        assert!(std::time::Instant::now() < deadline, "no status file");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = status(&state).assert().code(1);
+    agent.kill().unwrap();
+    agent.wait().unwrap();
+    let stdout = stdout(&out);
+    assert!(stdout.contains("connecting"), "{stdout}");
+}

@@ -96,6 +96,91 @@ impl StatusFile {
     }
 }
 
+/// Whether the process a status names is a running gspawn.
+/// On Linux the process must exist and be named `gspawn`. Elsewhere it must exist.
+pub fn agent_runs(status: &Status) -> bool {
+    let Some(pid) = i32::try_from(status.pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    // EPERM means the process exists and belongs to another user.
+    let exists = match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(e) => e == rustix::io::Errno::PERM,
+    };
+    exists && named_gspawn(status.pid)
+}
+
+#[cfg(target_os = "linux")]
+fn named_gspawn(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "gspawn")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn named_gspawn(_pid: u32) -> bool {
+    true
+}
+
+/// The text `gspawn status` prints: one fact per line, then one line per server.
+/// `now` is in Unix seconds.
+pub fn render(status: &Status, now: u64) -> String {
+    let age = duration(now.saturating_sub(status.link_since));
+    let link = match (status.link, &status.protocol) {
+        (Link::Connected, Some(protocol)) => format!("connected for {age}, protocol {protocol}"),
+        (Link::Connected, None) => format!("connected for {age}"),
+        (Link::Connecting, _) => format!("connecting for {age}"),
+    };
+    let registries = if status.registries.is_empty() {
+        "none".to_string()
+    } else {
+        let named = |prefix: &String| {
+            let host = prefix.split('/').next().unwrap_or(prefix);
+            match status.login_hosts.iter().any(|login| login == host) {
+                true => format!("{prefix} (login)"),
+                false => prefix.clone(),
+            }
+        };
+        status
+            .registries
+            .iter()
+            .map(named)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut text = String::new();
+    let mut fact = |label: &str, value: &dyn std::fmt::Display| {
+        text.push_str(&format!("{label:<12}{value}\n"));
+    };
+    fact("agent id", &status.agent_id);
+    fact("version", &status.agent_version);
+    fact("pid", &status.pid);
+    fact("broker", &status.broker);
+    fact("link", &link);
+    fact("registries", &registries);
+    fact("servers", &status.servers.len());
+    for server in &status.servers {
+        let state = serde_json::to_value(&server.state).expect("a state serialises");
+        let port = server.port.map_or("-".to_string(), |port| port.to_string());
+        let state = state.as_str().expect("a state is a string");
+        text.push_str(&format!(
+            "  {}  {}  {state}  {port}\n",
+            server.name, server.package
+        ));
+    }
+    text
+}
+
+/// Whole seconds below a minute, whole minutes below an hour, then whole hours.
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} m", seconds / 60),
+        _ => format!("{} h", seconds / 3600),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +256,67 @@ mod tests {
         assert_eq!(json["servers"][0]["state"], "ready");
         let connecting = serde_json::to_value(Link::Connecting).unwrap();
         assert_eq!(connecting, "connecting");
+    }
+
+    fn two_servers() -> Status {
+        let mut status = status();
+        status.registries.push("ghcr.io/no42-org".into());
+        status.servers.push(ServerLine {
+            name: "match-8".into(),
+            package: "openarena:2".into(),
+            state: ServerState::Starting,
+            port: None,
+        });
+        status
+    }
+
+    #[test]
+    fn render_shows_each_fact_and_each_server() {
+        let now = status().link_since + 180;
+        let text = "\
+agent id    agent-1
+version     0.1.0
+pid         4242
+broker      https://broker.example.org/
+link        connected for 3 m, protocol 0.6
+registries  registry.example.org/games (login), ghcr.io/no42-org
+servers     2
+  match-7  openarena:1  ready  27960
+  match-8  openarena:2  starting  -
+";
+        assert_eq!(render(&two_servers(), now), text);
+    }
+
+    #[test]
+    fn durations_read_as_seconds_minutes_and_hours() {
+        assert_eq!(duration(59), "59 s");
+        assert_eq!(duration(60), "1 m");
+        assert_eq!(duration(3599), "59 m");
+        assert_eq!(duration(7200), "2 h");
+    }
+
+    #[test]
+    fn a_connecting_link_names_no_protocol() {
+        let mut connecting = status();
+        connecting.link = Link::Connecting;
+        let text = render(&connecting, connecting.link_since + 12);
+        assert!(text.contains("link        connecting for 12 s\n"), "{text}");
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_does_not_run() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut gone = status();
+        gone.pid = child.id();
+        child.wait().unwrap();
+        assert!(!agent_runs(&gone));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_process_is_no_gspawn_on_linux() {
+        let mut other = status();
+        other.pid = std::process::id();
+        assert!(!agent_runs(&other));
     }
 }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
-use gspawn::down::{DownOptions, clean, look};
+use gspawn::down::{DownOptions, Found, Outcome, down};
 use gspawn::host::HostFacts;
 use gspawn::link;
 use gspawn::packages::Registries;
@@ -231,49 +231,41 @@ async fn main() -> ExitCode {
             yes,
             config,
             state_dir,
-        } => down(yes, DownOptions { config, state_dir }).await,
+        } => down_command(yes, DownOptions { config, state_dir }).await,
     }
 }
 
 /// `gspawn down`: shows what it finds, asks unless `yes`, then removes it all.
-async fn down(yes: bool, options: DownOptions) -> ExitCode {
+async fn down_command(yes: bool, options: DownOptions) -> ExitCode {
     if !yes && !std::io::stdin().is_terminal() {
         return fail(1, "down needs --yes when it cannot ask");
     }
-    let docker = Docker::local();
-    let found = match look(&options, &docker).await {
-        Ok(found) => found,
-        Err(e) => return fail(1, e),
-    };
-    if found.is_nothing() {
-        println!("nothing to clean");
-        return ExitCode::SUCCESS;
-    }
-    println!("gspawn down removes:");
-    match found.containers.len() {
-        0 => {}
-        1 => println!("  1 game server container"),
-        n => println!("  {n} game server containers"),
-    }
-    if found.state {
-        println!("  the state in {}", options.state_dir.display());
-    }
-    if found.config {
-        println!("  the config file {}", options.config.display());
-    }
-    if !yes {
-        print!("Remove all of this? [y/N] ");
-        let _ = std::io::stdout().flush();
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        if !means_yes(&answer) {
-            println!("nothing changed");
-            return ExitCode::FAILURE;
-        }
-    }
     let service = Service::managing(&options.config, &options.state_dir);
-    match clean(&options, &docker, service.as_ref()).await {
-        Ok(()) => {
+    let agreed = |found: &Found| {
+        println!("gspawn down removes:");
+        match found.containers.len() {
+            0 => {}
+            1 => println!("  1 game server container"),
+            n => println!("  {n} game server containers"),
+        }
+        if found.state {
+            println!("  the state in {}", options.state_dir.display());
+        }
+        if found.config {
+            println!("  the config file {}", options.config.display());
+        }
+        yes || says_yes(&mut std::io::stdin().lock())
+    };
+    match down(&options, &Docker::local(), service.as_ref(), agreed).await {
+        Ok(Outcome::Nothing) => {
+            println!("nothing to clean");
+            ExitCode::SUCCESS
+        }
+        Ok(Outcome::Declined) => {
+            println!("nothing changed");
+            ExitCode::FAILURE
+        }
+        Ok(Outcome::Clean) => {
             println!("the box is clean");
             ExitCode::SUCCESS
         }
@@ -348,9 +340,14 @@ async fn advertise_address(advertise_addr: Option<String>, broker: &BrokerUrl) -
     }
 }
 
-/// Whether an answer to `Remove all of this? [y/N]` is yes: `y` or `yes`, in any letter
-/// case and with any surrounding whitespace.
-fn means_yes(answer: &str) -> bool {
+/// Asks `Remove all of this? [y/N]` and reads one line of `input` as the answer.
+/// Yes is `y` or `yes`, in any letter case and with any surrounding whitespace.
+/// Anything else is no, an input that ends or fails included.
+fn says_yes(input: &mut impl BufRead) -> bool {
+    print!("Remove all of this? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = input.read_line(&mut answer);
     let answer = answer.trim();
     answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
 }
@@ -431,11 +428,11 @@ mod tests {
 
     #[test]
     fn only_y_and_yes_mean_yes() {
-        for yes in ["y", "yes", "Y\n", " YES \n", "Yes"] {
-            assert!(means_yes(yes), "{yes:?}");
+        for yes in ["y", "yes", "Y\n", " YES \n", "Yes", "y\nn\n"] {
+            assert!(says_yes(&mut yes.as_bytes()), "{yes:?}");
         }
-        for no in ["", "\n", "n", "no", "yess", "y es", "ja"] {
-            assert!(!means_yes(no), "{no:?}");
+        for no in ["", "\n", "n", "no", "yess", "y es", "ja", "n\ny\n"] {
+            assert!(!says_yes(&mut no.as_bytes()), "{no:?}");
         }
     }
 

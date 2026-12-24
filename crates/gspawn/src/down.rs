@@ -35,7 +35,7 @@ pub struct Found {
 }
 
 impl Found {
-    pub fn is_nothing(&self) -> bool {
+    fn is_nothing(&self) -> bool {
         self.containers.is_empty() && !self.config && !self.state
     }
 }
@@ -75,11 +75,53 @@ pub enum DownError {
     Config { path: PathBuf, source: io::Error },
 }
 
+/// How a `down` ended that met no error.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// The box held nothing of gspawn's.
+    Nothing,
+    /// The person did not agree, and nothing changed.
+    Declined,
+    /// Everything is removed.
+    Clean,
+}
+
+/// `gspawn down`: looks at the box, lets `agreed` decide on what it found, and then takes the
+/// box out of service. `agreed` is not asked when the box holds nothing of gspawn's.
+/// Removes nothing before `agreed` returns true.
+pub async fn down(
+    options: &DownOptions,
+    containers: &impl Containers,
+    service: Option<&Service>,
+    agreed: impl FnOnce(&Found) -> bool,
+) -> Result<Outcome, DownError> {
+    down_seeing(options, containers, service, Path::new(PROCESSES), agreed).await
+}
+
+/// `down`, with the processes of the box read from `processes`, laid out as `/proc` is.
+async fn down_seeing(
+    options: &DownOptions,
+    containers: &impl Containers,
+    service: Option<&Service>,
+    processes: &Path,
+    agreed: impl FnOnce(&Found) -> bool,
+) -> Result<Outcome, DownError> {
+    let found = look(options, containers).await?;
+    if found.is_nothing() {
+        return Ok(Outcome::Nothing);
+    }
+    if !agreed(&found) {
+        return Ok(Outcome::Declined);
+    }
+    clean(options, containers, service, processes).await?;
+    Ok(Outcome::Clean)
+}
+
 /// Looks at the box and changes nothing, so a person can see what `clean` would remove.
 /// Only a snapshot: the box may change before `clean` runs. Fails when Docker does not answer,
 /// when a path cannot be read, when the config file is no gspawn config, and when the state
 /// directory is not gspawn's.
-pub async fn look(options: &DownOptions, containers: &impl Containers) -> Result<Found, DownError> {
+async fn look(options: &DownOptions, containers: &impl Containers) -> Result<Found, DownError> {
     Ok(Found {
         containers: containers.of_any_agent().await.map_err(DownError::Docker)?,
         config: config_exists(&options.config)?,
@@ -93,16 +135,8 @@ pub async fn look(options: &DownOptions, containers: &impl Containers) -> Result
 /// runs, remove the containers, empty the state directory, delete the config file.
 /// Acts on what is on the box when it runs: it lists the containers itself, once no agent
 /// runs that could start another. A second call carries on where a failed one stopped.
-pub async fn clean(
-    options: &DownOptions,
-    containers: &impl Containers,
-    service: Option<&Service>,
-) -> Result<(), DownError> {
-    clean_seeing(options, containers, service, Path::new(PROCESSES)).await
-}
-
-/// `clean`, with the processes of the box read from `processes`, laid out as `/proc` is.
-async fn clean_seeing(
+/// Reads the processes of the box from `processes`, laid out as `/proc` is.
+async fn clean(
     options: &DownOptions,
     containers: &impl Containers,
     service: Option<&Service>,
@@ -233,7 +267,7 @@ mod tests {
         containers: &FakeContainers,
     ) -> Result<(), DownError> {
         let no_processes = tempfile::tempdir().unwrap();
-        clean_seeing(options, containers, None, no_processes.path()).await
+        clean(options, containers, None, no_processes.path()).await
     }
 
     /// Whether `dir` exists and holds nothing.
@@ -333,6 +367,60 @@ mod tests {
         assert!(fake.of_any_agent().await.unwrap().is_empty());
         assert!(is_empty(&options.state_dir));
         assert!(!options.config.exists());
+    }
+
+    /// `down` without a service, blind to the processes of this machine, as `clean_alone` is.
+    async fn down_alone(
+        options: &DownOptions,
+        containers: &FakeContainers,
+        agreed: impl FnOnce(&Found) -> bool,
+    ) -> Result<Outcome, DownError> {
+        let no_processes = tempfile::tempdir().unwrap();
+        down_seeing(options, containers, None, no_processes.path(), agreed).await
+    }
+
+    #[tokio::test]
+    async fn down_changes_nothing_when_the_person_declines() {
+        let (_dir, options) = a_box();
+        let fake = FakeContainers::new();
+        let server = fake.place(Some("s-one"));
+        let declined = |found: &Found| {
+            assert_eq!(found.containers.len(), 1);
+            assert!(found.config && found.state);
+            false
+        };
+        let outcome = down_alone(&options, &fake, declined).await.unwrap();
+        assert_eq!(outcome, Outcome::Declined);
+        assert_eq!(fake.calls(), [Call::List]);
+        assert_eq!(fake.of_any_agent().await.unwrap()[0].container_id, server);
+        assert!(options.config.exists());
+        assert!(options.state_dir.join("meta/s-one.json").exists());
+    }
+
+    #[tokio::test]
+    async fn down_cleans_the_box_when_the_person_agrees() {
+        let (_dir, options) = a_box();
+        let fake = FakeContainers::new();
+        fake.place(Some("s-one"));
+        let outcome = down_alone(&options, &fake, |_| true).await.unwrap();
+        assert_eq!(outcome, Outcome::Clean);
+        assert!(fake.of_any_agent().await.unwrap().is_empty());
+        assert!(is_empty(&options.state_dir));
+        assert!(!options.config.exists());
+    }
+
+    #[tokio::test]
+    async fn down_does_not_ask_about_a_box_that_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let nothing = DownOptions {
+            config: dir.path().join("agent.toml"),
+            state_dir: dir.path().join("state"),
+        };
+        let never = |_: &Found| panic!("asked about nothing");
+        let outcome = down_alone(&nothing, &FakeContainers::new(), never)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Nothing);
     }
 
     #[tokio::test]

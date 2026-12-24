@@ -210,7 +210,10 @@ async fn main() -> ExitCode {
             }
         }
         Command::Status { state_dir } => {
-            let status = StatusFile::in_dir(&state_dir).read().filter(agent_runs);
+            let status = match StatusFile::in_dir(&state_dir).read() {
+                Ok(status) => status.filter(agent_runs),
+                Err(e) => return fail(1, e),
+            };
             let Some(status) = status else {
                 println!("the agent is not running");
                 return ExitCode::FAILURE;

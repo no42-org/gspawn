@@ -427,7 +427,7 @@ mod tests {
     async fn status_when(file: &StatusFile, expected: impl Fn(&Status) -> bool) -> Status {
         let found = async {
             loop {
-                match file.read() {
+                match file.read().unwrap() {
                     Some(status) if expected(&status) => return status,
                     _ => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
@@ -435,7 +435,7 @@ mod tests {
         };
         match tokio::time::timeout(Duration::from_secs(5), found).await {
             Ok(status) => status,
-            Err(_) => panic!("the status file reads {:?}", file.read()),
+            Err(_) => panic!("the status file reads {:?}", file.read().unwrap()),
         }
     }
 

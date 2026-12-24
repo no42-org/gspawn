@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use gspawn_protocol::{Server, ServerState};
 use serde::{Deserialize, Serialize};
 
-use crate::store::{missing_is_ok, staged};
+use crate::store::{Unreadable, missing_is_ok, present, staged};
 
 /// What `gspawn status` shows: the agent's own account of itself. Holds no secret.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,15 +80,17 @@ impl StatusFile {
         Ok(())
     }
 
-    /// `None` when the file is missing or is no status.
-    pub fn read(&self) -> Option<Status> {
-        let json = std::fs::read(self.path()).ok()?;
-        serde_json::from_slice(&json).ok()
+    /// `None` when the file is missing or is no status, such as one cut short.
+    pub fn read(&self) -> Result<Option<Status>, Unreadable> {
+        let path = self.path();
+        let json = present(&path, std::fs::read(&path))?;
+        Ok(json.and_then(|json| serde_json::from_slice(&json).ok()))
     }
 
     /// Whether there is a file, also one that is no status.
-    pub fn exists(&self) -> bool {
-        self.path().symlink_metadata().is_ok()
+    pub fn exists(&self) -> Result<bool, Unreadable> {
+        let path = self.path();
+        Ok(present(&path, path.symlink_metadata())?.is_some())
     }
 
     /// A missing file is not an error.
@@ -201,6 +203,7 @@ fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dirs::while_unreadable;
     use std::os::unix::fs::PermissionsExt;
 
     fn status() -> Status {
@@ -228,11 +231,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = StatusFile::in_dir(dir.path());
         file.write(&status()).unwrap();
-        assert_eq!(file.read(), Some(status()));
+        assert_eq!(file.read().unwrap(), Some(status()));
         let mut later = status();
         later.link = Link::Connecting;
         file.write(&later).unwrap();
-        assert_eq!(file.read(), Some(later));
+        assert_eq!(file.read().unwrap(), Some(later));
     }
 
     #[test]
@@ -250,9 +253,29 @@ mod tests {
     fn a_missing_or_cut_short_file_reads_as_none() {
         let dir = tempfile::tempdir().unwrap();
         let file = StatusFile::in_dir(dir.path());
-        assert_eq!(file.read(), None);
+        assert_eq!(file.read().unwrap(), None);
         std::fs::write(dir.path().join("status.json"), r#"{"pid":1,"agent"#).unwrap();
-        assert_eq!(file.read(), None);
+        assert_eq!(file.read().unwrap(), None);
+    }
+
+    #[test]
+    fn a_status_file_that_cannot_be_read_is_an_error_that_asks_for_sudo() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let file = StatusFile::in_dir(&state);
+        file.write(&status()).unwrap();
+        let Some((read, exists)) = while_unreadable(&state, || (file.read(), file.exists())) else {
+            return;
+        };
+        let named = format!("cannot read {}: ", state.join("status.json").display());
+        for text in [
+            read.unwrap_err().to_string(),
+            exists.unwrap_err().to_string(),
+        ] {
+            assert!(text.starts_with(&named), "{text}");
+            assert!(text.ends_with(", run it with sudo"), "{text}");
+        }
     }
 
     #[test]

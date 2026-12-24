@@ -648,6 +648,28 @@ fn status_without_a_status_file_exits_1() {
 }
 
 #[test]
+fn status_of_a_state_directory_it_cannot_read_exits_1_and_asks_for_sudo() {
+    // Root reads everything, so the test proves nothing there.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let mode = |mode| std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode));
+    mode(0o000).unwrap();
+    let out = status(&state).assert();
+    // Before the assertions, so the temporary directory can be removed.
+    mode(0o700).unwrap();
+    let out = out.code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.starts_with("gspawn: "), "{stderr}");
+    assert!(stderr.contains(state.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("run it with sudo"), "{stderr}");
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
 fn status_with_a_stale_or_broken_file_exits_1() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new("true").spawn().unwrap();

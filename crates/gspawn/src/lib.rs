@@ -28,4 +28,6 @@ pub mod up;
 pub mod uploads;
 
 #[cfg(test)]
+mod test_dirs;
+#[cfg(test)]
 mod test_logs;

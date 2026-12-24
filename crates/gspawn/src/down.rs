@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::containers::{ContainerError, Containers, Labelled};
 use crate::service::Service;
 use crate::status::{PROCESSES, StatusFile, agent_runs, gspawn_subcommand};
-use crate::store::{Store, missing_is_ok};
+use crate::store::{Store, Unreadable, missing_is_ok, present};
 
 /// How long a killed container has to exit before `clean` tries to remove it.
 const EXIT_WITHIN: Duration = Duration::from_secs(30);
@@ -45,6 +45,8 @@ impl Found {
 pub enum DownError {
     #[error("cannot list the containers: {0}. Nothing is removed")]
     Docker(ContainerError),
+    #[error(transparent)]
+    Unreadable(#[from] Unreadable),
     #[error("{}: not a gspawn config, remove it by hand", .0.display())]
     NotAConfig(PathBuf),
     #[error("an agent still runs as process {0}, stop it first")]
@@ -73,13 +75,13 @@ pub enum DownError {
 
 /// Looks at the box and changes nothing, so a person can see what `clean` would remove.
 /// Only a snapshot: the box may change before `clean` runs. Fails when Docker does not answer,
-/// and when the config file is no gspawn config.
+/// when a path cannot be read, and when the config file is no gspawn config.
 pub async fn look(options: &DownOptions, containers: &impl Containers) -> Result<Found, DownError> {
     Ok(Found {
         containers: containers.of_any_agent().await.map_err(DownError::Docker)?,
         config: config_exists(&options.config)?,
-        state: Store::holds_anything(&options.state_dir)
-            || StatusFile::in_dir(&options.state_dir).exists(),
+        state: Store::holds_anything(&options.state_dir)?
+            || StatusFile::in_dir(&options.state_dir).exists()?,
     })
 }
 
@@ -108,7 +110,7 @@ async fn clean_seeing(
         service.stop().map_err(DownError::Service)?;
     }
     // An agent that still runs would start its servers again and write new records.
-    if let Some(pid) = running_agent(&options.state_dir, processes) {
+    if let Some(pid) = running_agent(&options.state_dir, processes)? {
         return Err(DownError::AgentRuns(pid));
     }
     // Listed only now, because from here on nothing starts a container.
@@ -137,14 +139,19 @@ async fn clean_seeing(
 }
 
 /// Whether the config file at `path` exists. Fails with `NotAConfig` for a file that is no
-/// gspawn config, so `down` never deletes a file `--config` names by mistake.
+/// gspawn config, so `down` never deletes a file `--config` names by mistake, and with
+/// `Unreadable` for a path it cannot read, such as a directory.
 /// A gspawn config is a TOML table with the key `agent_id`. Its other keys do not matter.
 fn config_exists(path: &Path) -> Result<bool, DownError> {
     // A link counts, as it does for `gspawn up`, which refuses to write over one.
-    if path.symlink_metadata().is_err() {
+    if present(path, path.symlink_metadata())?.is_none() {
         return Ok(false);
     }
-    let ours = std::fs::read_to_string(path)
+    let bytes = std::fs::read(path).map_err(|source| Unreadable {
+        path: path.to_owned(),
+        source,
+    })?;
+    let ours = String::from_utf8(bytes)
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
         .is_some_and(|table| table.contains_key("agent_id"));
@@ -160,20 +167,20 @@ fn config_exists(path: &Path) -> Result<bool, DownError> {
 /// The second check reads `processes`, which is `/proc` on the box: one directory per process
 /// ID, with the files `comm` and `cmdline`. An entry that is no number or lacks a file is
 /// skipped. A missing `processes` finds nothing, so on a system without `/proc` only the
-/// status file guards.
-fn running_agent(state_dir: &Path, processes: &Path) -> Option<u32> {
-    if let Some(status) = StatusFile::in_dir(state_dir).read().filter(agent_runs) {
-        return Some(status.pid);
+/// status file guards. Fails when the status file is there and cannot be read.
+fn running_agent(state_dir: &Path, processes: &Path) -> Result<Option<u32>, Unreadable> {
+    if let Some(status) = StatusFile::in_dir(state_dir).read()?.filter(agent_runs) {
+        return Ok(Some(status.pid));
     }
     let this = std::process::id();
-    std::fs::read_dir(processes)
-        .ok()?
-        .flatten()
-        .find_map(|entry| {
-            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            let run = gspawn_subcommand(processes, pid)? == b"run";
-            (pid != this && run).then_some(pid)
-        })
+    let Ok(entries) = std::fs::read_dir(processes) else {
+        return Ok(None);
+    };
+    Ok(entries.flatten().find_map(|entry| {
+        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+        let run = gspawn_subcommand(processes, pid)? == b"run";
+        (pid != this && run).then_some(pid)
+    }))
 }
 
 /// Removes a container. A running one is killed first and has `EXIT_WITHIN` to exit.
@@ -193,6 +200,7 @@ mod tests {
     use super::*;
     use crate::servers::fakes::{Call, FakeContainers};
     use crate::status::{Link, Status};
+    use crate::test_dirs::while_unreadable;
     use tempfile::TempDir;
 
     /// A box with a config file and a state directory with one server's files.
@@ -263,7 +271,7 @@ mod tests {
         assert!(matches!(refused, DownError::Docker(_)), "{refused}");
         assert_eq!(fake.calls(), [Call::List]);
         assert!(options.config.exists());
-        assert!(Store::holds_anything(&options.state_dir));
+        assert!(Store::holds_anything(&options.state_dir).unwrap());
     }
 
     #[tokio::test]
@@ -299,7 +307,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(options.config.exists());
-            assert!(Store::holds_anything(&options.state_dir));
+            assert!(Store::holds_anything(&options.state_dir).unwrap());
             fake.hold_remove(false);
         };
         // Bounded, so a `clean` that fails before it removes anything fails the test.
@@ -351,9 +359,9 @@ mod tests {
         );
         // Refused before it even lists the containers.
         assert_eq!(fake.calls(), []);
-        assert!(status.read().is_some());
+        assert!(status.read().unwrap().is_some());
         assert!(options.config.exists());
-        assert!(Store::holds_anything(&options.state_dir));
+        assert!(Store::holds_anything(&options.state_dir).unwrap());
     }
 
     #[tokio::test]
@@ -365,7 +373,7 @@ mod tests {
         let failed = clean_alone(&options, &fake).await.unwrap_err();
         assert!(matches!(failed, DownError::Container { .. }), "{failed}");
         assert!(options.config.exists());
-        assert!(Store::holds_anything(&options.state_dir));
+        assert!(Store::holds_anything(&options.state_dir).unwrap());
 
         clean_alone(&options, &fake).await.unwrap();
         assert!(fake.of_any_agent().await.unwrap().is_empty());
@@ -401,6 +409,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_config_that_cannot_be_read_is_no_refusal_of_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let config = locked.join("agent.toml");
+        std::fs::write(&config, "agent_id = \"agent-1\"\n").unwrap();
+        if let Some(refused) = while_unreadable(&locked, || config_exists(&config)) {
+            let text = refused.unwrap_err().to_string();
+            let named = format!("cannot read {}: ", config.display());
+            assert!(text.starts_with(&named), "{text}");
+            assert!(text.ends_with(", run it with sudo"), "{text}");
+        }
+        // A directory is read and fails, and its content is not judged.
+        let refused = config_exists(&locked).unwrap_err();
+        assert!(matches!(refused, DownError::Unreadable(_)), "{refused}");
+        assert!(!refused.to_string().contains("sudo"), "{refused}");
+    }
+
     #[tokio::test]
     async fn look_accepts_a_config_with_unknown_keys() {
         let (_dir, options) = a_box();
@@ -431,7 +458,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let no_state = dir.path().join("state");
         let processes = dir.path().join("proc");
-        assert_eq!(running_agent(&no_state, &processes), None);
+        assert_eq!(running_agent(&no_state, &processes).unwrap(), None);
         let entry = |name: &str, comm: Option<&str>, cmdline: Option<&[u8]>| {
             let path = processes.join(name);
             std::fs::create_dir_all(&path).unwrap();
@@ -450,9 +477,9 @@ mod tests {
         entry("102", Some("gspawn\n"), None);
         entry("103", None, Some(run));
         std::fs::write(processes.join("104"), "a file, not a directory").unwrap();
-        assert_eq!(running_agent(&no_state, &processes), None);
+        assert_eq!(running_agent(&no_state, &processes).unwrap(), None);
         entry("4242", Some("gspawn\n"), Some(run));
-        assert_eq!(running_agent(&no_state, &processes), Some(4242));
+        assert_eq!(running_agent(&no_state, &processes).unwrap(), Some(4242));
     }
 
     #[tokio::test]

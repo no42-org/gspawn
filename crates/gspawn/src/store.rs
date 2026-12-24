@@ -110,13 +110,14 @@ impl Store {
 
     /// Whether `root` holds a server record, readable or not. Creates nothing.
     /// A missing directory holds none.
-    pub fn holds_records(root: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(root.join("meta")) else {
-            return false;
+    pub fn holds_records(root: &Path) -> Result<bool, Unreadable> {
+        let meta = root.join("meta");
+        let Some(entries) = present(&meta, fs::read_dir(&meta))? else {
+            return Ok(false);
         };
-        entries
+        Ok(entries
             .flatten()
-            .any(|entry| entry.path().extension() == Some("json".as_ref()))
+            .any(|entry| entry.path().extension() == Some("json".as_ref())))
     }
 
     /// Deletes every record, server log, secret and server directory below `root`.
@@ -131,10 +132,14 @@ impl Store {
     }
 
     /// Whether `clear` would delete anything. Creates nothing.
-    pub fn holds_anything(root: &Path) -> bool {
-        STORE_DIRS
-            .iter()
-            .any(|dir| root.join(dir).symlink_metadata().is_ok())
+    pub fn holds_anything(root: &Path) -> Result<bool, Unreadable> {
+        for dir in STORE_DIRS {
+            let path = root.join(dir);
+            if present(&path, path.symlink_metadata())?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Creates `<root>/meta`, `<root>/secrets` and `<root>/servers` with mode 0700 when missing.
@@ -292,6 +297,36 @@ impl Store {
     }
 }
 
+/// A path that is there, or may be, and cannot be read.
+/// Display names the path and the cause, and asks for root when the cause is a missing
+/// permission, because the default paths belong to root.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read {}: {source}{}", path.display(), sudo_hint(source))]
+pub struct Unreadable {
+    pub path: PathBuf,
+    pub source: io::Error,
+}
+
+fn sudo_hint(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => ", run it with sudo",
+        _ => "",
+    }
+}
+
+/// What a read of `path` gave, with a missing path as `None`.
+/// Only a missing path is absence, so a path that cannot be read is never taken for one.
+pub(crate) fn present<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>, Unreadable> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Unreadable {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
 /// `removed`, with a file that was not there counted as removed.
 pub(crate) fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
     match removed {
@@ -336,6 +371,7 @@ pub(crate) fn staged(dir: &Path, bytes: &[u8], mode: u32) -> io::Result<NamedTem
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dirs::while_unreadable;
     use gspawn_protocol::{ServerSpec, ServerState, ServerStatus};
 
     fn record(name: &str) -> Record {
@@ -379,10 +415,10 @@ mod tests {
     #[test]
     fn a_missing_or_empty_state_directory_holds_no_record() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!Store::holds_records(&dir.path().join("missing")));
-        assert!(!Store::holds_records(dir.path()));
+        assert!(!Store::holds_records(&dir.path().join("missing")).unwrap());
+        assert!(!Store::holds_records(dir.path()).unwrap());
         Store::open(dir.path()).unwrap();
-        assert!(!Store::holds_records(dir.path()));
+        assert!(!Store::holds_records(dir.path()).unwrap());
     }
 
     #[test]
@@ -390,7 +426,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         Store::open(dir.path()).unwrap();
         std::fs::write(dir.path().join("meta/m1.json"), "{").unwrap();
-        assert!(Store::holds_records(dir.path()));
+        assert!(Store::holds_records(dir.path()).unwrap());
     }
 
     #[test]
@@ -399,7 +435,7 @@ mod tests {
         Store::open(dir.path()).unwrap();
         std::fs::write(dir.path().join("meta/m1.log"), "hello").unwrap();
         std::fs::write(dir.path().join("meta/m2.json.tmp"), "{}").unwrap();
-        assert!(!Store::holds_records(dir.path()));
+        assert!(!Store::holds_records(dir.path()).unwrap());
     }
 
     #[test]
@@ -435,7 +471,7 @@ mod tests {
         std::fs::remove_dir(dir.path().join("secrets")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("secrets")).unwrap();
         Store::clear(dir.path()).unwrap();
-        assert!(!Store::holds_anything(dir.path()));
+        assert!(!Store::holds_anything(dir.path()).unwrap());
         let read = std::fs::read_to_string(outside.path().join("passwd"));
         assert_eq!(read.unwrap(), "keep");
     }
@@ -449,15 +485,32 @@ mod tests {
     }
 
     #[test]
+    fn a_state_directory_that_cannot_be_read_is_an_error_that_asks_for_sudo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        Store::open(&root).unwrap();
+        let read = || (Store::holds_records(&root), Store::holds_anything(&root));
+        let Some((records, anything)) = while_unreadable(&root, read) else {
+            return;
+        };
+        for error in [records.unwrap_err(), anything.unwrap_err()] {
+            let text = error.to_string();
+            let named = format!("cannot read {}/", root.display());
+            assert!(text.starts_with(&named), "{text}");
+            assert!(text.ends_with(", run it with sudo"), "{text}");
+        }
+    }
+
+    #[test]
     fn holds_anything_is_false_for_a_cleared_directory() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!Store::holds_anything(&dir.path().join("missing")));
-        assert!(!Store::holds_anything(dir.path()));
+        assert!(!Store::holds_anything(&dir.path().join("missing")).unwrap());
+        assert!(!Store::holds_anything(dir.path()).unwrap());
         // Empty directories count, because `clear` deletes them.
         Store::open(dir.path()).unwrap();
-        assert!(Store::holds_anything(dir.path()));
+        assert!(Store::holds_anything(dir.path()).unwrap());
         Store::clear(dir.path()).unwrap();
-        assert!(!Store::holds_anything(dir.path()));
+        assert!(!Store::holds_anything(dir.path()).unwrap());
     }
 
     #[test]

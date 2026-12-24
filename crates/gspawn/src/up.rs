@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{AgentConfig, BrokerUrl, ConfigError};
 use crate::enroll::{EnrollError, enroll};
 use crate::packages::Registries;
-use crate::store::Store;
+use crate::store::{Store, Unreadable};
 use crate::tls::{TlsError, Trust};
 
 /// The inputs of `gspawn up`. There is no `Debug`, because `token` is a secret.
@@ -41,6 +41,8 @@ pub enum UpError {
     Tls(#[from] TlsError),
     #[error(transparent)]
     Enroll(#[from] EnrollError),
+    #[error(transparent)]
+    Unreadable(#[from] Unreadable),
     #[error("invalid --registry: {0}")]
     Registry(String),
     #[error("cannot store the CA certificate path {}: {reason}", path.display())]
@@ -77,7 +79,7 @@ pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
     let ca_cert = options.ca_cert.as_deref().map(storable).transpose()?;
     let trust = Trust::new(options.ca_cert.as_deref())?;
     Registries::new(options.registries.clone()).map_err(UpError::Registry)?;
-    if Store::holds_records(&options.state_dir) {
+    if Store::holds_records(&options.state_dir)? {
         return Err(UpError::StateInUse(options.state_dir.clone()));
     }
     let reservation = AgentConfig::reserve(&options.config)?;

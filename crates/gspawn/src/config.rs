@@ -298,7 +298,7 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error(
-        "{}: a config file already exists, remove it to enroll again",
+        "{}: a config file already exists, run `gspawn down` to enroll again",
         .0.display()
     )]
     Exists(PathBuf),

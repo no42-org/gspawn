@@ -140,6 +140,21 @@ async fn up_refuses_to_replace_an_existing_config() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn up_names_gspawn_down_when_a_config_exists() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    std::fs::write(&path, "kept").unwrap();
+    let out = up(&broker, "t0ken", &path).assert().code(1);
+    let stderr = stderr(&out);
+    let named = format!(
+        "{}: a config file already exists, run `gspawn down` to enroll again",
+        path.display()
+    );
+    assert!(stderr.contains(&named), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn up_creates_a_missing_config_directory_with_mode_0700() {
     let broker = start_broker().await;
     let dir = tempfile::tempdir().unwrap();

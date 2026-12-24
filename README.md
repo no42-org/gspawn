@@ -6,10 +6,11 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 6 of 6, and it is under way.
+This is milestone 6 of 6.
 Milestone 6 is registry login, bootstrap and release.
-Registry login and bootstrap are done.
-Release is next.
+It is done apart from the first release.
+The release workflow is in place, and [RELEASING.md](RELEASING.md) describes it.
+No release has been published yet.
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
 
@@ -49,15 +50,6 @@ The wire format is in [docs/protocol.md](docs/protocol.md).
 The schema is [docs/protocol.schema.json](docs/protocol.schema.json).
 Packages are in [docs/packages.md](docs/packages.md).
 
-## Build
-
-`rust-toolchain.toml` pins the toolchain, and `rustup` installs it on the first build.
-The code also builds on Rust 1.88, which `make msrv` checks.
-
-```sh
-cargo build --workspace
-```
-
 ## Install
 
 Install gspawn on a Linux box as a systemd service:
@@ -82,48 +74,65 @@ Do not write `sudo GSPAWN_TOKEN=<token> gspawn up`, because that puts the token 
 Without root they stop with an error that names the path.
 When they could not read it for lack of permission, the error ends with `run it with sudo`.
 
-It checks the box first and installs nothing when a check fails:
+The script checks the box first and installs nothing when a check fails:
 
 - it runs as root
 - the box runs Linux on `x86_64` or `aarch64`
 - systemd is the running init
-- `tar`, `sha256sum`, and `curl` or `wget` are there
+- `tar`, `sha256sum`, `awk`, and `curl` or `wget` are there
 - Docker runs as the root daemon, not rootless and not Docker Desktop
 
 It checks the archive against the release's `SHA256SUMS` before it unpacks it.
 
-Set `GSPAWN_RELEASE_URL` to take the release files from a mirror on the LAN:
+To install from a mirror on the LAN, copy the four files of a release into one directory of a web server with HTTPS.
+The four files are the two archives, `install.sh` and `SHA256SUMS`.
+Point `GSPAWN_RELEASE_URL` at that directory:
 
 ```sh
 curl -fsSL https://mirror.example.org/gspawn/install.sh | sudo GSPAWN_RELEASE_URL=https://mirror.example.org/gspawn sh
 ```
 
+The script takes the archive and `SHA256SUMS` from there.
+It installs the version it carries, so one directory holds one release.
+
 Running the script again upgrades gspawn.
 It restarts the service when the service runs.
 
-Verify where an archive was built with the GitHub CLI:
+Verify where an archive was built with the GitHub CLI.
+Download the archive from the release first, because the check reads the file on disk:
 
 ```sh
 gh attestation verify gspawn-<version>-<arch>-unknown-linux-musl.tar.gz --repo no42-org/gspawn
 ```
 
-This works from the first release on.
+The install line and this check work from the first release on.
+[RELEASING.md](RELEASING.md) says how a release is made.
+
+## Build
+
+Build gspawn from a checkout to work on it.
+A box that only runs game servers needs no build, see [Install](#install).
+`rust-toolchain.toml` pins the toolchain, and `rustup` installs it on the first build.
+The code also builds on Rust 1.88, which `make msrv` checks.
+
+```sh
+cargo build --workspace
+```
+
+`make dist` builds the release files in `dist/`, see [Makefile targets](#makefile-targets).
 
 ## Run a game server
 
-You need a Linux box with Docker and a user that can use the Docker socket.
+This runs one game server on a box with gspawn installed, under the dev broker.
+The box needs Linux, systemd and Docker as the root daemon.
 Docker Desktop does not work for playing.
 Host networking there belongs to a virtual machine, so the server's port never reaches the machine's own network.
 On a Mac or Windows machine you can still run the tests, see [Makefile targets](#makefile-targets).
 
-1. Build the OpenArena image and the agent.
+1. Install gspawn on the box, as [Install](#install) says.
 
-   ```sh
-   make images
-   cargo build --workspace
-   ```
-
-2. Start the dev broker in a first terminal.
+2. Start the dev broker from a checkout of this repository.
+   Run it in a second terminal on the box, or on another machine.
    `t0ken` is a placeholder for the enrollment token.
    The dev broker accepts the same token for every enrollment until it stops.
    A real broker issues a token that works once.
@@ -139,57 +148,81 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    listening on 127.0.0.1:8787, type help for commands
    ```
 
-3. Enroll the agent in a second terminal.
-   This writes the config file.
+   On another machine, add `--listen <address>:8787` with an address of that machine the box can reach.
+   The broker puts that address into the upload URL, so do not listen on `0.0.0.0`.
+
+3. Enroll the box in the first terminal.
+   `read` waits for the token, so type `t0ken` and press Enter.
+
+   ```sh
+   read -r GSPAWN_TOKEN && export GSPAWN_TOKEN
+   sudo --preserve-env=GSPAWN_TOKEN gspawn up --broker http://127.0.0.1:8787 --insecure --registry ghcr.io/no42-org
+   ```
+
+   With the broker on another machine, put its address into `--broker`.
+   `--insecure` allows the plain `http` URL of the dev broker.
+   Over `http` to another machine the token travels in plain text, which is fine for the placeholder only.
+   `--registry` names the prefix the box trusts.
+
+   `gspawn up` writes the config file `/etc/gspawn/agent.toml`.
    It refuses to replace a file that exists.
    It creates the file's directory with mode 0700 when it is missing.
    It checks that it can write the file before it sends the token, so a bad path does not use the token up.
+   Then it starts the `gspawn` service.
 
-   ```sh
-   cargo run -p gspawn -- up --broker http://127.0.0.1:8787 --insecure --token t0ken --config /tmp/gspawn-agent.toml --state-dir /tmp/gspawn-state
-   ```
-
-   Expected output in the second terminal:
+   Expected output in the first terminal:
 
    ```text
-   enrolled as agent-1, config written to /tmp/gspawn-agent.toml
+   enrolled as agent-1, service started
    ```
 
-   The first terminal prints `enrolled agent-1`.
+   The broker terminal prints `enrolled agent-1`, and then this line when the service connects:
 
-4. Write the server's config file.
+   ```text
+   connected agent-1 (agent 0.1.0, protocol 0.6, x86_64, 2 cores, 4112908288 bytes of memory)
+   ```
+
+4. Check the agent in the first terminal.
+
+   ```sh
+   sudo gspawn status
+   ```
+
+   Expected output, with the numbers of your box:
+
+   ```text
+   agent id    agent-1
+   version     0.1.0
+   pid         4242
+   broker      http://127.0.0.1:8787/
+   link        connected for 12 s, protocol 0.6
+   registries  ghcr.io/no42-org
+   servers     0
+   ```
+
+5. Write the server's config file on the broker's machine.
    The broker sends its text with `spawn`.
 
    ```sh
    printf 'set sv_hostname "gspawn demo"\nmap oa_dm1\n' > /tmp/oa.cfg
    ```
 
-5. Run the agent in the second terminal.
-   It stops on Ctrl-C or SIGTERM and leaves the game servers running.
-
-   ```sh
-   cargo run -p gspawn -- run --config /tmp/gspawn-agent.toml --state-dir /tmp/gspawn-state --registry ghcr.io/no42-org
-   ```
-
-   `--registry` names the prefix the agent trusts.
-   `make images` put `ghcr.io/no42-org/gspawn-openarena:1` on the box, so the agent pulls nothing.
-
-   Expected output in the broker terminal:
-
-   ```text
-   connected agent-1 (agent 0.1.0, protocol 0.6, x86_64, 2 cores, 4112908288 bytes of memory)
-   ```
-
 6. Spawn a server.
    The broker picks the server's name, here `demo`.
-   Type at the broker's prompt in the first terminal.
+   Type at the broker's prompt in the second terminal.
 
    ```text
    spawn agent-1 demo gspawn-openarena:1 /tmp/oa.cfg
    ```
 
+   The agent pulls `ghcr.io/no42-org/gspawn-openarena:1` while the server is `fetching`.
+   The image is in the registry once the `package` workflow has run and the package is public.
+   Until then, `make images` in a checkout on the box builds it there.
+   The image in the registry is for `x86_64` only.
+   On an `aarch64` box, build it with `make images` before you spawn, and the agent pulls nothing.
+
    Expected output.
-   The server is ready after a few seconds.
+   The server is ready a few seconds after the pull.
    The server has no port while it is `fetching`.
 
    ```text
@@ -219,8 +252,8 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    The broker prints each reply twice, once as indented JSON and once as a `reply from` line.
    The examples show the first form.
    The reply and the first events can arrive in either order.
-   The address is the local address of the route to the broker.
-   Pass `--advertise-addr <address>` to `gspawn run` to give players another one.
+   The address is the local address of the route to the broker, so `127.0.0.1` with the broker on the box.
+   Pass `--advertise-addr <address>` to `gspawn up` to give players another one.
    Send the same `spawn` again and the agent answers with the server as it is now.
    Send the name with another config and it answers `name_conflict`.
 
@@ -303,17 +336,28 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
 11. Check that no container is left.
 
     ```sh
-    docker ps -a --filter label=org.no42.gspawn.agent --format '{{.ID}}'
+    sudo docker ps -a --filter label=org.no42.gspawn.agent --format '{{.ID}}'
     ```
 
     Expected output: nothing.
 
+12. Take the box out of service.
+
+    ```sh
+    sudo gspawn down
+    ```
+
+    It stops and disables the service, and removes the config file and the agent's files.
+    It asks `Remove all of this? [y/N]` first.
+    The broker terminal prints `disconnected agent-1`.
+    gspawn stays installed, so `gspawn up` can enroll the box again.
+
 The dev broker keeps credentials in memory only.
 After you restart it, the agent reconnects and the broker closes it with `unauthorized`.
-Stop the agent, then enroll again with a new config path and a new state directory.
+Run `sudo gspawn down`, then enroll again.
 
-The agent keeps one record per server in `--state-dir`, and the game servers' files.
-After you stop the agent and start it again, it finds the running servers again and the broker sees them in the next `hello`.
+The agent keeps one record per server in `/var/lib/gspawn`, and the game servers' files.
+After `sudo systemctl restart gspawn`, it finds the running servers again and the broker sees them in the next `hello`.
 
 ### Broker prompt
 

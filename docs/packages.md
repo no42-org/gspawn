@@ -10,6 +10,7 @@ This page is for people who build packages.
 
 The box owner trusts every image below a trusted prefix.
 `gspawn run --registry <prefix>` sets a prefix, and the flag repeats.
+On an installed agent the service starts `gspawn run` without flags, so the owner names the prefixes with `gspawn up --registry <prefix>`.
 Whoever can push below a prefix decides what runs on the box.
 The container uses host networking and runs as the user the definition names.
 

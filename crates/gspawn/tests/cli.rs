@@ -33,11 +33,19 @@ fn stderr(out: &Assert) -> String {
     String::from_utf8_lossy(&out.get_output().stderr).into_owned()
 }
 
+/// `gspawn up` with its state directory `state` beside `config`, never the box's own.
 fn up(broker: &DevBroker, token: &str, config: &Path) -> Command {
+    up_into(broker, token, config, &config.with_file_name("state"))
+}
+
+/// `gspawn up` with the state directory `state`.
+fn up_into(broker: &DevBroker, token: &str, config: &Path, state: &Path) -> Command {
     let mut cmd = gspawn();
     cmd.args(["up", "--broker", &format!("http://{}", broker.addr())])
         .args(["--insecure", "--token", token, "--config"])
-        .arg(config);
+        .arg(config)
+        .arg("--state-dir")
+        .arg(state);
     cmd
 }
 
@@ -95,6 +103,8 @@ async fn up_reads_the_token_from_the_environment() {
         .args(["up", "--broker", &format!("http://{}", broker.addr())])
         .args(["--insecure", "--config"])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .success();
     AgentConfig::load(&path).unwrap();
@@ -132,6 +142,21 @@ async fn up_refuses_to_replace_an_existing_config() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(broker.agents().len(), 0);
     assert!(nothing_enrolled(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_names_gspawn_down_when_a_config_exists() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    std::fs::write(&path, "kept").unwrap();
+    let out = up(&broker, "t0ken", &path).assert().code(1);
+    let stderr = stderr(&out);
+    let named = format!(
+        "{}: a config file already exists, run `gspawn down` to enroll again",
+        path.display()
+    );
+    assert!(stderr.contains(&named), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -246,6 +271,8 @@ async fn insecure_still_verifies_the_certificate_of_an_https_broker() {
         ])
         .args(["--insecure", "--token", "t0ken", "--config"])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .failure()
         .code(1);
@@ -278,6 +305,8 @@ async fn up_stores_a_relative_ca_cert_as_an_absolute_path() {
         ])
         .args(["--ca-cert", "ca.pem", "--token", "t0ken", "--config"])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .success();
     let stored = AgentConfig::load(&path).unwrap().ca_cert.unwrap();
@@ -302,6 +331,8 @@ fn up_refuses_plain_http_without_insecure() {
             "--config",
         ])
         .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .assert()
         .failure();
     assert!(stderr(&out).contains("--insecure"), "{}", stderr(&out));
@@ -324,6 +355,30 @@ async fn run_connects_and_ends_with_status_0_on_sigterm() {
     let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
     // `terminate` checks the exit status.
     agent.terminate().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_agent_writes_a_status_file_and_removes_it_on_sigterm() {
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    let path = agent.state_dir().join("status.json");
+    let connected = async {
+        loop {
+            let status: Option<serde_json::Value> = std::fs::read(&path)
+                .ok()
+                .and_then(|json| serde_json::from_slice(&json).ok());
+            match status {
+                Some(status) if status["link"] == "connected" => return status,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let status = tokio::time::timeout(WAIT, connected)
+        .await
+        .expect("the status file says connected");
+    assert_eq!(status["pid"], agent.pid());
+    agent.terminate().await;
+    assert!(!path.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -370,6 +425,11 @@ fn run_refuses_a_retention_time_that_is_no_number() {
 
 /// A valid config file in `dir` for a broker that is not there.
 fn valid_config(dir: &Path) -> std::path::PathBuf {
+    config_trusting(dir, &[])
+}
+
+/// `valid_config` with `registries` in the file.
+fn config_trusting(dir: &Path, registries: &[&str]) -> std::path::PathBuf {
     let path = dir.join("agent.toml");
     let config = AgentConfig {
         broker: gspawn::config::BrokerUrl::parse("http://127.0.0.1:1", true).unwrap(),
@@ -378,6 +438,9 @@ fn valid_config(dir: &Path) -> std::path::PathBuf {
         ca_cert: None,
         insecure: true,
         max_servers: None,
+        registries: registries.iter().map(|r| r.to_string()).collect(),
+        advertise_addr: None,
+        keep_ended_hours: None,
     };
     AgentConfig::reserve(&path)
         .unwrap()
@@ -426,6 +489,91 @@ fn run_without_a_registry_warns_that_no_spawn_can_succeed() {
     assert_eq!(stderr.lines().filter(warning).count(), 1, "{stderr}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn up_writes_the_registries_the_address_and_the_retention_time() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    up(&broker, "t0ken", &path)
+        .args(["--registry", "ghcr.io/no42-org"])
+        .args(["--registry", "registry.example.org/games"])
+        .args(["--advertise-addr", "192.0.2.7", "--keep-ended-hours", "12"])
+        .assert()
+        .success();
+    let config = AgentConfig::load(&path).unwrap();
+    assert_eq!(
+        config.registries,
+        ["ghcr.io/no42-org", "registry.example.org/games"]
+    );
+    assert_eq!(config.advertise_addr.as_deref(), Some("192.0.2.7"));
+    assert_eq!(config.keep_ended_hours, Some(12));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_a_bad_prefix_before_it_enrolls() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let mut events = broker.events();
+    let out = up(&broker, "t0ken", &path)
+        .args(["--registry", "games"])
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("invalid --registry"), "{stderr}");
+    assert!(stderr.contains("\"games\""), "{stderr}");
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[test]
+fn run_takes_the_registries_from_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_trusting(dir.path(), &["ghcr.io/no42-org"]);
+    // The agent keeps trying to reach the broker, so the timeout ends it.
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .timeout(Duration::from_secs(2))
+        .assert();
+    let stderr = stderr(&out);
+    assert!(!stderr.contains("no trusted registry is set"), "{stderr}");
+}
+
+#[test]
+fn run_refuses_a_bad_prefix_in_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_trusting(dir.path(), &["games"]);
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .assert()
+        .code(2);
+    let stderr = stderr(&out);
+    assert!(stderr.contains(config.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("registries"), "{stderr}");
+    assert!(stderr.contains("\"games\""), "{stderr}");
+}
+
+#[test]
+fn a_registry_flag_of_run_replaces_the_list_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_trusting(dir.path(), &["ghcr.io/no42-org"]);
+    let out = gspawn()
+        .args(["run", "--config"])
+        .arg(&config)
+        .args(["--registry", "games"])
+        .assert()
+        .code(2);
+    assert!(
+        stderr(&out).contains("invalid --registry"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn run_no_longer_takes_a_games_dir() {
     let out = gspawn()
@@ -452,5 +600,241 @@ fn run_help_names_the_retention_time() {
     let out = gspawn().args(["run", "--help"]).assert().success();
     let stdout = stdout(&out);
     assert!(stdout.contains("--keep-ended-hours"), "{stdout}");
-    assert!(stdout.contains("[default: 4]"), "{stdout}");
+    assert!(stdout.contains("else 4"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_a_state_directory_with_a_record_before_it_enrolls() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("meta")).unwrap();
+    std::fs::write(state.join("meta/m1.json"), "{}").unwrap();
+    let mut events = broker.events();
+    let out = up(&broker, "t0ken", &path).assert().code(1);
+    let stderr = stderr(&out);
+    assert!(
+        stderr.contains(&format!(
+            "{}: the state directory holds servers of an earlier enrollment, run `gspawn down` first",
+            state.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_refuses_while_an_agent_runs_on_its_state_directory() {
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    let file = agent.state_dir().join("status.json");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !file.exists() {
+        assert!(std::time::Instant::now() < deadline, "no status file");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let mut events = broker.events();
+    let out = up_into(&broker, "t0ken", &path, agent.state_dir())
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    let named = format!(
+        "gspawn: an agent still runs as process {}, run `gspawn down` first\n",
+        agent.pid()
+    );
+    assert_eq!(stderr, named);
+    assert!(!path.exists());
+    assert!(nothing_enrolled(&mut events));
+    agent.terminate().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_is_not_stopped_by_a_stale_status_file() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    write_status_of(ended_pid(), &dir.path().join("state"));
+    up(&broker, "t0ken", &path).assert().success();
+    AgentConfig::load(&path).unwrap();
+}
+
+/// The ID of a process that has ended.
+fn ended_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+/// Writes a status of the process `pid` into the state directory `state`, which it creates.
+fn write_status_of(pid: u32, state: &Path) {
+    std::fs::create_dir_all(state).unwrap();
+    let status = gspawn::status::Status {
+        pid,
+        agent_id: "agent-1".into(),
+        agent_version: "0.1.0".into(),
+        broker: "http://127.0.0.1:1/".into(),
+        link: gspawn::status::Link::Connected,
+        link_since: 0,
+        protocol: None,
+        registries: vec![],
+        login_hosts: vec![],
+        servers: vec![],
+    };
+    gspawn::status::StatusFile::in_dir(state)
+        .write(&status)
+        .unwrap();
+}
+
+/// `gspawn status` for the state directory `state`.
+fn status(state: &Path) -> Command {
+    let mut cmd = gspawn();
+    cmd.args(["status", "--state-dir"]).arg(state);
+    cmd
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_of_a_connected_agent_exits_0() {
+    let broker = start_broker().await;
+    let mut agent = AgentProcess::start_with_env(&broker, "info", &NO_DOCKER).await;
+    let out = status(agent.state_dir()).assert().code(0);
+    let stdout = stdout(&out);
+    assert!(stdout.contains("connected"), "{stdout}");
+    assert!(stdout.contains(agent.agent_id()), "{stdout}");
+    assert_eq!(stderr(&out), "");
+    agent.terminate().await;
+}
+
+#[test]
+fn status_without_a_status_file_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = status(dir.path()).assert().code(1);
+    assert_eq!(stdout(&out), "the agent is not running\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn status_of_a_state_directory_it_cannot_read_exits_1_and_asks_for_sudo() {
+    // Root reads everything, so the test proves nothing there.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let mode = |mode| std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode));
+    mode(0o000).unwrap();
+    let out = status(&state).assert();
+    // Before the assertions, so the temporary directory can be removed.
+    mode(0o700).unwrap();
+    let out = out.code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.starts_with("gspawn: "), "{stderr}");
+    assert!(stderr.contains(state.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("run it with sudo"), "{stderr}");
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn status_with_a_stale_or_broken_file_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    write_status_of(ended_pid(), dir.path());
+    let out = status(dir.path()).assert().code(1);
+    assert_eq!(stdout(&out), "the agent is not running\n");
+    std::fs::write(dir.path().join("status.json"), r#"{"pid":1,"agent"#).unwrap();
+    let out = status(dir.path()).assert().code(1);
+    assert_eq!(stdout(&out), "the agent is not running\n");
+}
+
+/// A child process that is killed when dropped, so a failed assertion leaves none running.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn status_of_an_agent_without_a_broker_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    let state = dir.path().join("state");
+    let spawned = std::process::Command::new(gspawn().get_program())
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(&state)
+        .envs(NO_DOCKER)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _agent = KilledOnDrop(spawned);
+    let file = state.join("status.json");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !file.exists() {
+        assert!(std::time::Instant::now() < deadline, "no status file");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = status(&state).assert().code(1);
+    let stdout = stdout(&out);
+    assert!(stdout.contains("connecting"), "{stdout}");
+}
+
+/// `gspawn down` for the config file `config` and the state directory `state`, never the
+/// box's own.
+fn down(config: &Path, state: &Path) -> Command {
+    let mut cmd = gspawn();
+    cmd.args(["down", "--config"])
+        .arg(config)
+        .arg("--state-dir")
+        .arg(state);
+    cmd
+}
+
+#[test]
+fn down_without_yes_and_without_a_terminal_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    // assert_cmd gives stdin a pipe, so this one runs on its own to give it none.
+    let out = std::process::Command::new(gspawn().get_program())
+        .args(["down", "--config"])
+        .arg(&config)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .envs(NO_DOCKER)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "gspawn: down needs --yes when it cannot ask\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(config.exists());
+}
+
+#[test]
+fn down_with_docker_down_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = valid_config(dir.path());
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("meta")).unwrap();
+    std::fs::write(state.join("meta/m1.json"), "{}").unwrap();
+    let out = down(&config, &state)
+        .env("DOCKER_HOST", "unix:///nonexistent/docker.sock")
+        .arg("--yes")
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.starts_with("gspawn: "), "{stderr}");
+    assert!(stderr.contains("Nothing is removed"), "{stderr}");
+    assert!(config.exists());
+    assert!(state.join("meta/m1.json").exists());
 }

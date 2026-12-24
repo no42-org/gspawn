@@ -8,8 +8,8 @@ This repository also holds the wire protocol and a small broker for development.
 
 This is milestone 6 of 6, and it is under way.
 Milestone 6 is registry login, bootstrap and release.
-Registry login is done.
-Bootstrap and release follow.
+Registry login and bootstrap are done.
+Release is next.
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
 
@@ -29,6 +29,7 @@ The agent does this today:
 - keeps an ended server for a retention time, or until the broker purges it
 - lists the files an ended server left, with size and SHA-256: what the globs of its package's `artifacts` match, and its server log
 - uploads one of those files to a URL the broker names, with HTTP PUT, and reports the size and SHA-256 it sent
+- installs as a systemd service with `install.sh`, enrolls and starts the service with `gspawn up`, reports how it is with `gspawn status`, and takes the box out of service with `gspawn down`
 
 A package is a Docker image that carries its definition as a label.
 A server name is 1 to 63 characters from `a-z`, `0-9` and `-`.
@@ -56,6 +57,57 @@ The code also builds on Rust 1.88, which `make msrv` checks.
 ```sh
 cargo build --workspace
 ```
+
+## Install
+
+Install gspawn on a Linux box as a systemd service:
+
+```sh
+curl -fsSL https://github.com/no42-org/gspawn/releases/latest/download/install.sh | sudo sh
+```
+
+The script installs `/usr/local/bin/gspawn` and `/etc/systemd/system/gspawn.service`.
+It does not enable the service.
+Its last line is the `gspawn up` command to run next.
+Read the token into `GSPAWN_TOKEN` first:
+
+```sh
+read -r GSPAWN_TOKEN && export GSPAWN_TOKEN
+sudo --preserve-env=GSPAWN_TOKEN gspawn up --broker <broker-url> --registry <prefix>
+```
+
+`read` takes the token from the terminal, so it stays out of `ps` output and your shell history.
+Do not write `sudo GSPAWN_TOKEN=<token> gspawn up`, because that puts the token on the command line of `sudo`.
+`gspawn up`, `gspawn status` and `gspawn down` need root with the default paths, because `/etc/gspawn` and `/var/lib/gspawn` have mode 0700.
+Without root they stop with an error that names the path.
+When they could not read it for lack of permission, the error ends with `run it with sudo`.
+
+It checks the box first and installs nothing when a check fails:
+
+- it runs as root
+- the box runs Linux on `x86_64` or `aarch64`
+- systemd is the running init
+- `tar`, `sha256sum`, and `curl` or `wget` are there
+- Docker runs as the root daemon, not rootless and not Docker Desktop
+
+It checks the archive against the release's `SHA256SUMS` before it unpacks it.
+
+Set `GSPAWN_RELEASE_URL` to take the release files from a mirror on the LAN:
+
+```sh
+curl -fsSL https://mirror.example.org/gspawn/install.sh | sudo GSPAWN_RELEASE_URL=https://mirror.example.org/gspawn sh
+```
+
+Running the script again upgrades gspawn.
+It restarts the service when the service runs.
+
+Verify where an archive was built with the GitHub CLI:
+
+```sh
+gh attestation verify gspawn-<version>-<arch>-unknown-linux-musl.tar.gz --repo no42-org/gspawn
+```
+
+This works from the first release on.
 
 ## Run a game server
 
@@ -94,7 +146,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    It checks that it can write the file before it sends the token, so a bad path does not use the token up.
 
    ```sh
-   cargo run -p gspawn -- up --broker http://127.0.0.1:8787 --insecure --token t0ken --config /tmp/gspawn-agent.toml
+   cargo run -p gspawn -- up --broker http://127.0.0.1:8787 --insecure --token t0ken --config /tmp/gspawn-agent.toml --state-dir /tmp/gspawn-state
    ```
 
    Expected output in the second terminal:
@@ -258,7 +310,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
 
 The dev broker keeps credentials in memory only.
 After you restart it, the agent reconnects and the broker closes it with `unauthorized`.
-Enroll again with a new config path.
+Stop the agent, then enroll again with a new config path and a new state directory.
 
 The agent keeps one record per server in `--state-dir`, and the game servers' files.
 After you stop the agent and start it again, it finds the running servers again and the broker sees them in the next `hello`.
@@ -281,7 +333,11 @@ After you stop the agent and start it again, it finds the running servers again 
 
 ### Options
 
-`gspawn run` takes these flags:
+`gspawn run` takes these flags.
+The last three are also flags of `gspawn up`, which writes them to the config file as `registries`, `advertise_addr` and `keep_ended_hours`.
+`gspawn run` reads them from the file, and a flag of `gspawn run` wins over the file.
+A `--registry` flag replaces the whole list of the file.
+To change a setting, edit the file and restart the service.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -291,14 +347,23 @@ After you stop the agent and start it again, it finds the running servers again 
 | **`--advertise-addr <address>`** | The local address of the route to the broker | The address players use to reach this box. |
 | **`--keep-ended-hours <n>`** | `4` | How long an ended server stays listed and keeps its record and server directory, counted while the agent runs. `0` drops it within a minute. |
 
-`gspawn run` exits with status 2 when the config is missing or invalid, and when a `--registry` prefix is invalid.
-`gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>` and `--config <path>`.
+`gspawn run` exits with status 2 when the config is missing or invalid, and when a registry prefix of `--registry` or of the config file is invalid.
+`gspawn up` also takes `--ca-cert <file>` to trust a private CA, `--max-servers <n>`, `--config <path>` and `--state-dir <dir>`.
+It refuses a state directory that holds server records of an earlier enrollment.
+It also refuses while the status file in the state directory names an agent that still runs.
 `--max-servers` sets how many game servers run at once, one per core by default.
 It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.
 It reads the token from `GSPAWN_TOKEN` when `--token` is absent.
 Prefer `GSPAWN_TOKEN` on a shared box.
 A `--token` argument shows up in `ps` output and in your shell history.
 The default config path is `/etc/gspawn/agent.toml`.
+
+`gspawn up` also starts the agent as a systemd service, when it can.
+It does so when `--config` and `--state-dir` are both the defaults and `/etc/systemd/system/gspawn.service` exists.
+The unit file is `packaging/gspawn.service`.
+It then runs `systemctl enable --now gspawn` and prints `enrolled as <id>, service started`.
+When the start fails, `gspawn up` still keeps the config file.
+It prints the reason and `gspawn: start it with: systemctl enable --now gspawn` to stderr, and exits with status 1.
 
 `gspawn-devbroker` listens on `127.0.0.1:8787`.
 Use `--listen <addr>` to change that.
@@ -309,6 +374,68 @@ It reads the user from `GSPAWN_REGISTRY_USER` and the password from `GSPAWN_REGI
 Without `--tls-cert`, the login crosses the network in plain text, so use a login that guards nothing or stay on one machine.
 Ticket numbers start at 1 with each start of the broker, so a second run writes over the files of an earlier run in the same directory.
 The upload URL names the scheme and the address the broker listens on, so listen on an address the agent can reach.
+
+`gspawn status` tells whether the agent runs, whether it is connected and which servers it has.
+It reads the status file the running agent keeps in the state directory.
+Pass `--state-dir <dir>` when the agent uses another directory than `/var/lib/gspawn`.
+
+```text
+agent id    agent-1
+version     0.1.0
+pid         4242
+broker      https://broker.example.org/
+link        connected for 3 m, protocol 0.6
+registries  registry.example.org/games (login), ghcr.io/no42-org
+servers     1
+  match-7  openarena:1  ready  27960
+```
+
+It exits with status 0 when the agent runs and is connected.
+It exits with status 1 when the agent runs without a connection, and when it does not run at all.
+In that last case it prints `the agent is not running`.
+When it cannot read the status file, it prints why to stderr and exits with status 1.
+
+`gspawn down` takes the box out of service, so that a later `gspawn up` finds nothing of this enrollment.
+It removes every game server container on the box, whatever agent it belongs to.
+It also removes the agent's files from the state directory, and the config file.
+These are the status file, the server records, server logs, secrets and server directories.
+Pass `--config <path>` and `--state-dir <dir>` when the agent uses other paths than the defaults.
+
+It works in this order:
+
+1. It refuses any other file than a gspawn config at `--config`.
+   A gspawn config is a TOML table with the key `agent_id`.
+   Remove another file by hand.
+   It also refuses a state directory that holds `servers` or `secrets` but no `meta`, because gspawn did not make it.
+2. It stops and disables the systemd service, when both paths are the defaults and the unit file is installed.
+3. It refuses while an agent still runs, and names the agent's process ID.
+   An agent counts when the status file in the state directory names it.
+   On Linux, any process `gspawn run` on the box counts too.
+   The service of step 2 is stopped and disabled by then, and stays so.
+4. It kills each running container, waits up to 30 seconds for it to exit, and removes it.
+5. It removes the agent's files from the state directory.
+6. It deletes the config file.
+
+It prints what it will remove and asks `Remove all of this? [y/N]`.
+`--yes` skips the question.
+Without a terminal on stdin it needs `--yes`.
+It exits with status 0 when the box is clean, also when there was nothing to clean.
+On a failure it exits with status 1, and the message says what is left.
+Run it again to carry on.
+When Docker does not answer, it removes nothing.
+
+Run `gspawn down` on the host, not inside a container, because it cannot see an agent outside its own container.
+
+`gspawn down` sends no event to the broker.
+The broker sees only that the agent no longer connects.
+
+`gspawn down` leaves the program, the unit file, the directories `/etc/gspawn` and `/var/lib/gspawn`, and any other file in the state directory, such as a temporary file a crash left.
+To remove gspawn from the box, delete them too:
+
+```sh
+sudo rm -r /usr/local/bin/gspawn /etc/systemd/system/gspawn.service /etc/gspawn /var/lib/gspawn
+sudo systemctl daemon-reload
+```
 
 Set `GSPAWN_LOG` to change the agent's log level.
 The default is `info`.
@@ -328,8 +455,8 @@ The agent then pulls from that host with it.
 make check
 ```
 
-`make check` runs the format check, clippy with warnings denied, and all tests.
-It needs no Docker.
+`make check` runs `make shellcheck`, the format check, clippy with warnings denied, and all tests.
+It needs `shellcheck` and no Docker.
 
 | Target | Needs | What it does |
 | --- | --- | --- |
@@ -337,11 +464,14 @@ It needs no Docker.
 | `make integration` | Linux with Docker, host networking | Runs `images`, then `integration-tests`. |
 | `make integration-tests` | Docker, the image from `make images`, host networking | Runs the integration tests with cargo and nothing else. |
 | `make integration-linux` | Docker on any host, such as OrbStack or Docker Desktop | Builds the image on the host, then runs `make integration-tests` in a `rust:1.99.1` container that shares the Docker daemon's network. The repository is mounted at the same path inside. |
+| `make install-test` | Linux with systemd, Docker and `sudo` | Packs a release into `target/install-test/release`, installs it with `install.sh`, and drives `gspawn up`, `status` and `down` through the installed service. It changes the machine it runs on, so it is meant for CI. |
 | `make msrv` | `rustup` | Builds on the minimum Rust version. |
 | `make schema` | | Regenerates the JSON Schema. |
+| `make shellcheck` | `shellcheck` | Checks `install.sh` and `tests/install/run.sh`. |
 
 The integration tests start a real OpenArena server.
 They remove the containers they start.
+They also remove every container on the Docker host that carries the gspawn agent label, because they run `gspawn down`.
 
 ## License
 

@@ -110,6 +110,12 @@ pub struct AgentConfig {
     pub insecure: bool,
     /// `None` means the number of cores.
     pub max_servers: Option<u32>,
+    /// The image name prefixes this box trusts, as the owner wrote them.
+    pub registries: Vec<String>,
+    /// `None` means the local address of the route to the broker.
+    pub advertise_addr: Option<String>,
+    /// `None` means 4.
+    pub keep_ended_hours: Option<u32>,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -121,6 +127,9 @@ impl fmt::Debug for AgentConfig {
             .field("ca_cert", &self.ca_cert)
             .field("insecure", &self.insecure)
             .field("max_servers", &self.max_servers)
+            .field("registries", &self.registries)
+            .field("advertise_addr", &self.advertise_addr)
+            .field("keep_ended_hours", &self.keep_ended_hours)
             .finish()
     }
 }
@@ -137,6 +146,12 @@ struct FileConfig {
     insecure: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_servers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    registries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    advertise_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_ended_hours: Option<u32>,
 }
 
 impl AgentConfig {
@@ -174,6 +189,9 @@ impl AgentConfig {
             ca_cert: file.ca_cert,
             insecure: file.insecure,
             max_servers: file.max_servers,
+            registries: file.registries,
+            advertise_addr: file.advertise_addr,
+            keep_ended_hours: file.keep_ended_hours,
         })
     }
 
@@ -233,6 +251,9 @@ impl Reservation {
             ca_cert: config.ca_cert.clone(),
             insecure: config.insecure,
             max_servers: config.max_servers,
+            registries: config.registries.clone(),
+            advertise_addr: config.advertise_addr.clone(),
+            keep_ended_hours: config.keep_ended_hours,
         };
         let text =
             toml::to_string(&file).map_err(|_| io(io::Error::from(io::ErrorKind::InvalidData)))?;
@@ -277,7 +298,7 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error(
-        "{}: a config file already exists, remove it to enroll again",
+        "{}: a config file already exists, run `gspawn down` to enroll again",
         .0.display()
     )]
     Exists(PathBuf),
@@ -303,6 +324,9 @@ mod tests {
             ca_cert: Some(PathBuf::from("/etc/gspawn/ca.pem")),
             insecure: false,
             max_servers: Some(4),
+            registries: vec![],
+            advertise_addr: None,
+            keep_ended_hours: None,
         }
     }
 
@@ -409,6 +433,40 @@ mod tests {
         .unwrap();
         let c = AgentConfig::load(&path).unwrap();
         assert!(!c.insecure && c.ca_cert.is_none() && c.max_servers.is_none());
+    }
+
+    #[test]
+    fn a_config_without_the_new_keys_loads_with_none_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "broker = \"https://b.example\"\nagent_id = \"a\"\ncredential = \"c\"\n",
+        )
+        .unwrap();
+        let c = AgentConfig::load(&path).unwrap();
+        assert!(c.registries.is_empty());
+        assert!(c.advertise_addr.is_none() && c.keep_ended_hours.is_none());
+    }
+
+    #[test]
+    fn the_new_keys_survive_a_commit_and_a_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let config = AgentConfig {
+            registries: vec![
+                "ghcr.io/no42-org".into(),
+                "registry.example.org:5000/games".into(),
+            ],
+            advertise_addr: Some("192.0.2.7".into()),
+            keep_ended_hours: Some(12),
+            ..sample()
+        };
+        AgentConfig::reserve(&path)
+            .unwrap()
+            .commit(&config)
+            .unwrap();
+        assert_eq!(AgentConfig::load(&path).unwrap(), config);
     }
 
     #[test]

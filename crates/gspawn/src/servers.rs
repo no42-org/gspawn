@@ -560,6 +560,16 @@ impl<C: Containers, K: Consoles> Servers<C, K> {
         self.shared.logins.welcomed(logins);
     }
 
+    /// The hosts the agent holds a registry login for, sorted.
+    pub fn login_hosts(&self) -> Vec<String> {
+        self.shared.logins.hosts()
+    }
+
+    /// The trusted prefixes, as the owner wrote them, in order.
+    pub fn trusted_prefixes(&self) -> Vec<String> {
+        self.shared.registries.prefixes().to_vec()
+    }
+
     /// All servers now, and every state change after this moment, taken in one step.
     pub fn attach(&self) -> (Vec<Server>, broadcast::Receiver<Event>) {
         let table = self.shared.lock();
@@ -1728,7 +1738,7 @@ fn spec_digest(spawn: &Spawn) -> String {
 }
 
 /// The wall clock in Unix seconds. A clock before 1970 reads as 0.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())

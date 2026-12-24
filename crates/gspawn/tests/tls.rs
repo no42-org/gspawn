@@ -52,6 +52,9 @@ async fn enroll_and_link_work_over_tls_with_a_private_ca() {
         ca_cert: Some(pki.ca_cert.clone()),
         insecure: false,
         max_servers: None,
+        registries: vec![],
+        advertise_addr: None,
+        keep_ended_hours: None,
     };
     let mut events = broker.events();
     let link = spawn_link(config);
@@ -110,6 +113,9 @@ async fn the_link_never_connects_to_an_untrusted_certificate() {
         ca_cert: None,
         insecure: false,
         max_servers: None,
+        registries: vec![],
+        advertise_addr: None,
+        keep_ended_hours: None,
     };
     let mut events = broker.events();
     let link = spawn_link(config);

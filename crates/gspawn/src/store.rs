@@ -93,6 +93,21 @@ impl fmt::Debug for Record {
 /// The most of a server log that `log_tail` reads, from its end, in bytes.
 const LOG_TAIL_WINDOW: u64 = 1 << 20;
 
+/// The directories `open` creates below the root. `meta` is last, so a `clear` that fails
+/// leaves the records, which tell `gspawn up` that the directory is in use, and leaves `meta`,
+/// which marks the directory as the store's.
+const STORE_DIRS: [&str; 3] = ["servers", "secrets", "meta"];
+
+/// Why `Store::holds_anything` gives no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum StateDirError {
+    #[error(transparent)]
+    Unreadable(#[from] Unreadable),
+    /// The directory holds `servers` or `secrets` without `meta`, so the store did not make them.
+    #[error("{}: not a gspawn state directory", .0.display())]
+    NotState(PathBuf),
+}
+
 /// The agent's files under the state directory.
 pub struct Store {
     meta: PathBuf,
@@ -101,6 +116,51 @@ pub struct Store {
 }
 
 impl Store {
+    /// Where the agent keeps its files unless told otherwise.
+    pub const DEFAULT_ROOT: &str = "/var/lib/gspawn";
+
+    /// Whether `root` holds a server record, readable or not. Creates nothing.
+    /// A missing directory holds none.
+    pub fn holds_records(root: &Path) -> Result<bool, Unreadable> {
+        let meta = root.join("meta");
+        let Some(entries) = present(&meta, fs::read_dir(&meta))? else {
+            return Ok(false);
+        };
+        Ok(entries
+            .flatten()
+            .any(|entry| entry.path().extension() == Some("json".as_ref())))
+    }
+
+    /// Deletes every record, server log, secret and server directory below `root`.
+    /// Leaves `root` itself, and any file in it that the store did not make.
+    /// A missing directory is not an error. Follows no link, so a link a game left in its
+    /// server directory is removed itself and its target stays.
+    pub fn clear(root: &Path) -> io::Result<()> {
+        for dir in STORE_DIRS {
+            missing_is_ok(fs::remove_dir_all(root.join(dir)))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `clear` would delete anything. Creates nothing.
+    /// Refuses a directory that holds `servers` or `secrets` without `meta`, so that `clear`
+    /// never deletes directories of those names that the store did not make.
+    pub fn holds_anything(root: &Path) -> Result<bool, StateDirError> {
+        let there = |dir: &str| {
+            let path = root.join(dir);
+            present(&path, path.symlink_metadata()).map(|found| found.is_some())
+        };
+        if there("meta")? {
+            return Ok(true);
+        }
+        for dir in STORE_DIRS {
+            if there(dir)? {
+                return Err(StateDirError::NotState(root.to_owned()));
+            }
+        }
+        Ok(false)
+    }
+
     /// Creates `<root>/meta`, `<root>/secrets` and `<root>/servers` with mode 0700 when missing.
     /// A relative `root` starts at the current directory. Every path the store returns is
     /// absolute, because Docker mounts no relative path.
@@ -256,7 +316,38 @@ impl Store {
     }
 }
 
-fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
+/// A path that is there, or may be, and cannot be read.
+/// Display names the path and the cause, and asks for root when the cause is a missing
+/// permission, because the default paths belong to root.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read {}: {source}{}", path.display(), sudo_hint(source))]
+pub struct Unreadable {
+    pub path: PathBuf,
+    pub source: io::Error,
+}
+
+fn sudo_hint(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => ", run it with sudo",
+        _ => "",
+    }
+}
+
+/// What a read of `path` gave, with a missing path as `None`.
+/// Only a missing path is absence, so a path that cannot be read is never taken for one.
+pub(crate) fn present<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>, Unreadable> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Unreadable {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// `removed`, with a file that was not there counted as removed.
+pub(crate) fn missing_is_ok(removed: io::Result<()>) -> io::Result<()> {
     match removed {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -274,11 +365,7 @@ fn write_file(
     owner: Option<(u32, u32)>,
 ) -> io::Result<PathBuf> {
     let path = dir.join(name);
-    // Beside the target, so the rename stays on one filesystem.
-    let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    let file = staged(dir, bytes, mode)?;
     if let Some((uid, gid)) = owner {
         std::os::unix::fs::fchown(file.as_file(), Some(uid), Some(gid))?;
     }
@@ -289,9 +376,21 @@ fn write_file(
     Ok(path)
 }
 
+/// A temporary file in `dir` that holds `bytes` and has `mode`.
+/// Its `persist` to a path in `dir` replaces the file there in one step.
+pub(crate) fn staged(dir: &Path, bytes: &[u8], mode: u32) -> io::Result<NamedTempFile> {
+    // Beside the target, so the rename stays on one filesystem.
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dirs::while_unreadable;
     use gspawn_protocol::{ServerSpec, ServerState, ServerStatus};
 
     fn record(name: &str) -> Record {
@@ -330,6 +429,121 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_missing_or_empty_state_directory_holds_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Store::holds_records(&dir.path().join("missing")).unwrap());
+        assert!(!Store::holds_records(dir.path()).unwrap());
+        Store::open(dir.path()).unwrap();
+        assert!(!Store::holds_records(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_record_file_counts_even_when_it_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("meta/m1.json"), "{").unwrap();
+        assert!(Store::holds_records(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_server_log_alone_is_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("meta/m1.log"), "hello").unwrap();
+        std::fs::write(dir.path().join("meta/m2.json.tmp"), "{}").unwrap();
+        assert!(!Store::holds_records(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn clear_deletes_records_logs_secrets_and_directories_and_keeps_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save(&record("s-one")).unwrap();
+        std::fs::write(store.log_path("s-one"), "log").unwrap();
+        store
+            .write_secret("s-one", "rcon_password x", None)
+            .unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::fs::create_dir(server_dir.join("baseoa")).unwrap();
+        std::fs::write(server_dir.join("baseoa/qconsole.log"), "log").unwrap();
+        // A file the store did not make stays.
+        std::fs::write(dir.path().join("notes.txt"), "kept").unwrap();
+        Store::clear(dir.path()).unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+    }
+
+    #[test]
+    fn clear_removes_a_link_and_not_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("passwd"), "keep").unwrap();
+        let server_dir = store.create_server_dir("s-one", None).unwrap();
+        std::os::unix::fs::symlink(outside.path(), server_dir.join("baseoa")).unwrap();
+        std::fs::remove_dir(dir.path().join("secrets")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("secrets")).unwrap();
+        Store::clear(dir.path()).unwrap();
+        assert!(!Store::holds_anything(dir.path()).unwrap());
+        let read = std::fs::read_to_string(outside.path().join("passwd"));
+        assert_eq!(read.unwrap(), "keep");
+    }
+
+    #[test]
+    fn clear_of_a_missing_directory_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        Store::clear(&missing).unwrap();
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_state_directory_that_cannot_be_read_is_an_error_that_asks_for_sudo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        Store::open(&root).unwrap();
+        let read = || (Store::holds_records(&root), Store::holds_anything(&root));
+        let Some((records, anything)) = while_unreadable(&root, read) else {
+            return;
+        };
+        for text in [
+            records.unwrap_err().to_string(),
+            anything.unwrap_err().to_string(),
+        ] {
+            let named = format!("cannot read {}/", root.display());
+            assert!(text.starts_with(&named), "{text}");
+            assert!(text.ends_with(", run it with sudo"), "{text}");
+        }
+    }
+
+    #[test]
+    fn meta_marks_a_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("meta")).unwrap();
+        assert!(Store::holds_anything(dir.path()).unwrap());
+        std::fs::remove_dir(dir.path().join("meta")).unwrap();
+        std::fs::create_dir(dir.path().join("servers")).unwrap();
+        let refused = Store::holds_anything(dir.path()).unwrap_err();
+        let named = format!("{}: not a gspawn state directory", dir.path().display());
+        assert_eq!(refused.to_string(), named);
+    }
+
+    #[test]
+    fn holds_anything_is_false_for_a_cleared_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Store::holds_anything(&dir.path().join("missing")).unwrap());
+        assert!(!Store::holds_anything(dir.path()).unwrap());
+        // Empty directories count, because `clear` deletes them.
+        Store::open(dir.path()).unwrap();
+        assert!(Store::holds_anything(dir.path()).unwrap());
+        Store::clear(dir.path()).unwrap();
+        assert!(!Store::holds_anything(dir.path()).unwrap());
     }
 
     #[test]

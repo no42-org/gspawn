@@ -145,6 +145,8 @@ pub trait Containers: Send + Sync + 'static {
         &self,
         agent_id: &str,
     ) -> impl Future<Output = Result<Vec<Labelled>, ContainerError>> + Send;
+    /// Every container, running or exited, that carries the agent label, whatever agent it names.
+    fn of_any_agent(&self) -> impl Future<Output = Result<Vec<Labelled>, ContainerError>> + Send;
 }
 
 /// Docker over the local socket. Creating it does no I/O, so a stopped daemon fails
@@ -346,8 +348,20 @@ impl Containers for Docker {
     }
 
     async fn list(&self, agent_id: &str) -> Result<Vec<Labelled>, ContainerError> {
+        self.labelled(format!("{LABEL_AGENT}={agent_id}")).await
+    }
+
+    async fn of_any_agent(&self) -> Result<Vec<Labelled>, ContainerError> {
+        self.labelled(LABEL_AGENT.to_string()).await
+    }
+}
+
+impl Docker {
+    /// Every container, running or exited, that matches the Docker label filter `label`:
+    /// a key, or `key=value`.
+    async fn labelled(&self, label: String) -> Result<Vec<Labelled>, ContainerError> {
         let docker = self.client()?;
-        let filters = HashMap::from([("label", vec![format!("{LABEL_AGENT}={agent_id}")])]);
+        let filters = HashMap::from([("label", vec![label])]);
         let options = ListContainersOptionsBuilder::new()
             .all(true)
             .filters(&filters)

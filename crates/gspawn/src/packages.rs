@@ -364,6 +364,11 @@ impl Registries {
         Ok(Registries { prefixes })
     }
 
+    /// The prefixes as the owner wrote them, in order.
+    pub fn prefixes(&self) -> &[String] {
+        &self.prefixes
+    }
+
     /// The registry host of each prefix, without repeats, in the order of the prefixes.
     pub fn hosts(&self) -> Vec<String> {
         let mut hosts: Vec<String> = Vec::new();

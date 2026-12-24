@@ -11,6 +11,7 @@ pub mod beneath;
 pub mod config;
 pub mod console;
 pub mod containers;
+pub mod down;
 pub mod enroll;
 mod hex;
 pub mod host;
@@ -19,10 +20,14 @@ pub mod logins;
 pub mod packages;
 mod printable;
 pub mod servers;
+pub mod service;
+pub mod status;
 pub mod store;
 pub mod tls;
 pub mod up;
 pub mod uploads;
 
+#[cfg(test)]
+mod test_dirs;
 #[cfg(test)]
 mod test_logs;

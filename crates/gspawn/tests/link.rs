@@ -36,6 +36,9 @@ async fn enrolled(broker: &DevBroker) -> AgentConfig {
         ca_cert: None,
         insecure: true,
         max_servers: None,
+        registries: vec![],
+        advertise_addr: None,
+        keep_ended_hours: None,
     }
 }
 
@@ -190,6 +193,10 @@ struct Slow {
 impl LinkPeer for Slow {
     fn welcomed(&self, welcome: gspawn_protocol::Welcome) {
         self.agent.welcomed(welcome);
+    }
+
+    fn disconnected(&self) {
+        self.agent.disconnected();
     }
 
     async fn attach(

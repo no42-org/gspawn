@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,10 +14,13 @@ use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
 use gspawn::containers::Docker;
+use gspawn::down::{DownOptions, Found, Outcome, down};
 use gspawn::host::HostFacts;
 use gspawn::link;
 use gspawn::packages::Registries;
 use gspawn::servers::{Servers, ServersOptions};
+use gspawn::service::Service;
+use gspawn::status::{Link, StatusFile, agent_runs, render};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
 use gspawn::up::{UpOptions, up};
@@ -50,18 +54,6 @@ enum Command {
         /// Most game servers to run at once, default is the number of cores
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_servers: Option<u32>,
-        /// Where to write the config file
-        #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
-        config: PathBuf,
-    },
-    /// Connect to the broker and serve until stopped
-    Run {
-        /// The config file written by `gspawn up`
-        #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
-        config: PathBuf,
-        /// Where the agent keeps its server records and server directories
-        #[arg(long, default_value = "/var/lib/gspawn")]
-        state_dir: PathBuf,
         /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more.
         #[arg(long = "registry")]
         registry: Vec<String>,
@@ -69,9 +61,53 @@ enum Command {
         /// the route to the broker
         #[arg(long)]
         advertise_addr: Option<String>,
-        /// Hours of agent uptime an ended server stays listed and keeps its files
-        #[arg(long, default_value_t = 4)]
-        keep_ended_hours: u32,
+        /// Hours of agent uptime an ended server stays listed and keeps its files, default is 4
+        #[arg(long)]
+        keep_ended_hours: Option<u32>,
+        /// Where to write the config file
+        #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
+        config: PathBuf,
+        /// Where the agent keeps its server records, which must be none
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
+    },
+    /// Connect to the broker and serve until stopped
+    Run {
+        /// The config file written by `gspawn up`
+        #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
+        config: PathBuf,
+        /// Where the agent keeps its server records and server directories
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
+        /// An image name prefix this box trusts, such as registry.example.org/games. A spawn may name a package below it. Repeat the flag for more. Replaces the registries of the config file.
+        #[arg(long = "registry")]
+        registry: Vec<String>,
+        /// The address players use to reach this box, default is the address in the config
+        /// file, else the local address of the route to the broker
+        #[arg(long)]
+        advertise_addr: Option<String>,
+        /// Hours of agent uptime an ended server stays listed and keeps its files, default is
+        /// the value in the config file, else 4
+        #[arg(long)]
+        keep_ended_hours: Option<u32>,
+    },
+    /// Tell whether the agent runs, whether it is connected and which servers it has
+    Status {
+        /// Where the agent keeps its server records and its status file
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
+    },
+    /// Take the box out of service: remove every game server container, the state and the config file
+    Down {
+        /// Do not ask before removing
+        #[arg(long)]
+        yes: bool,
+        /// The config file written by `gspawn up`
+        #[arg(long, default_value = AgentConfig::DEFAULT_PATH)]
+        config: PathBuf,
+        /// Where the agent keeps its server records and server directories
+        #[arg(long, default_value = Store::DEFAULT_ROOT)]
+        state_dir: PathBuf,
     },
 }
 
@@ -90,7 +126,11 @@ async fn main() -> ExitCode {
             ca_cert,
             insecure,
             max_servers,
+            registry,
+            advertise_addr,
+            keep_ended_hours,
             config,
+            state_dir,
         } => {
             let options = UpOptions {
                 broker,
@@ -98,46 +138,178 @@ async fn main() -> ExitCode {
                 ca_cert,
                 insecure,
                 max_servers,
+                registries: registry,
+                advertise_addr,
+                keep_ended_hours,
                 config,
+                state_dir,
             };
             match up(&options).await {
                 Ok(done) => {
-                    println!(
+                    let written = format!(
                         "enrolled as {}, config written to {}",
                         done.agent_id,
                         options.config.display()
                     );
-                    ExitCode::SUCCESS
+                    let Some(service) = Service::managing(&options.config, &options.state_dir)
+                    else {
+                        println!("{written}");
+                        return ExitCode::SUCCESS;
+                    };
+                    match service.start() {
+                        Ok(()) => {
+                            println!("enrolled as {}, service started", done.agent_id);
+                            ExitCode::SUCCESS
+                        }
+                        Err(reason) => {
+                            println!("{written}");
+                            eprintln!("gspawn: enrolled, but the service did not start: {reason}");
+                            eprintln!("gspawn: start it with: {}", Service::START_BY_HAND);
+                            ExitCode::from(1)
+                        }
+                    }
                 }
                 Err(e) => fail(1, e),
             }
         }
         Command::Run {
-            config,
+            config: config_path,
             state_dir,
             registry,
             advertise_addr,
             keep_ended_hours,
         } => {
-            let config = match AgentConfig::load(&config) {
+            let config = match AgentConfig::load(&config_path) {
                 Ok(config) => config,
                 Err(e) => return fail(2, e),
             };
-            if registry.is_empty() {
+            let Settings {
+                prefixes,
+                prefixes_from,
+                advertise_addr,
+                keep_ended_hours,
+            } = Settings::merge(registry, advertise_addr, keep_ended_hours, &config);
+            let refusal = match prefixes_from {
+                Source::Flag => "invalid --registry".to_string(),
+                Source::File => format!("{}: invalid registries", config_path.display()),
+            };
+            if prefixes.is_empty() {
                 tracing::warn!(
                     "no trusted registry is set, so no spawn can succeed. \
-                     Use --registry to set one"
+                     Use --registry, or set registries in the config file"
                 );
             }
-            let registries = match Registries::new(registry) {
+            let registries = match Registries::new(prefixes) {
                 Ok(registries) => registries,
-                Err(reason) => return fail(2, format!("invalid --registry: {reason}")),
+                Err(reason) => return fail(2, format!("{refusal}: {reason}")),
             };
             let keep_ended = Duration::from_secs(u64::from(keep_ended_hours) * 60 * 60);
             match run(config, &state_dir, registries, advertise_addr, keep_ended).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(1, e),
             }
+        }
+        Command::Status { state_dir } => {
+            let status = match StatusFile::in_dir(&state_dir).read() {
+                Ok(status) => status.filter(agent_runs),
+                Err(e) => return fail(1, e),
+            };
+            let Some(status) = status else {
+                println!("the agent is not running");
+                return ExitCode::FAILURE;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            print!("{}", render(&status, now));
+            match status.link {
+                Link::Connected => ExitCode::SUCCESS,
+                Link::Connecting => ExitCode::FAILURE,
+            }
+        }
+        Command::Down {
+            yes,
+            config,
+            state_dir,
+        } => down_command(yes, DownOptions { config, state_dir }).await,
+    }
+}
+
+/// `gspawn down`: shows what it finds, asks unless `yes`, then removes it all.
+async fn down_command(yes: bool, options: DownOptions) -> ExitCode {
+    if !yes && !std::io::stdin().is_terminal() {
+        return fail(1, "down needs --yes when it cannot ask");
+    }
+    let service = Service::managing(&options.config, &options.state_dir);
+    let agreed = |found: &Found| {
+        println!("gspawn down removes:");
+        match found.containers.len() {
+            0 => {}
+            1 => println!("  1 game server container"),
+            n => println!("  {n} game server containers"),
+        }
+        if found.state {
+            println!("  the state in {}", options.state_dir.display());
+        }
+        if found.config {
+            println!("  the config file {}", options.config.display());
+        }
+        yes || says_yes(&mut std::io::stdin().lock())
+    };
+    match down(&options, &Docker::local(), service.as_ref(), agreed).await {
+        Ok(Outcome::Nothing) => {
+            println!("nothing to clean");
+            ExitCode::SUCCESS
+        }
+        Ok(Outcome::Declined) => {
+            println!("nothing changed");
+            ExitCode::FAILURE
+        }
+        Ok(Outcome::Clean) => {
+            println!("the box is clean");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(1, e),
+    }
+}
+
+/// Where the registry prefixes of a run came from.
+#[derive(Debug, PartialEq)]
+enum Source {
+    Flag,
+    File,
+}
+
+/// The settings of `gspawn run` that the config file also holds.
+#[derive(Debug, PartialEq)]
+struct Settings {
+    prefixes: Vec<String>,
+    prefixes_from: Source,
+    /// `None` means the local address of the route to the broker.
+    advertise_addr: Option<String>,
+    keep_ended_hours: u32,
+}
+
+impl Settings {
+    /// A flag wins over the file. One or more `--registry` flags replace the file's
+    /// list as a whole. With neither flag nor file, the list is empty and the retention
+    /// time is 4 hours.
+    fn merge(
+        registry: Vec<String>,
+        advertise_addr: Option<String>,
+        keep_ended_hours: Option<u32>,
+        file: &AgentConfig,
+    ) -> Settings {
+        let (prefixes, prefixes_from) = if registry.is_empty() {
+            (file.registries.clone(), Source::File)
+        } else {
+            (registry, Source::Flag)
+        };
+        Settings {
+            prefixes,
+            prefixes_from,
+            advertise_addr: advertise_addr.or_else(|| file.advertise_addr.clone()),
+            keep_ended_hours: keep_ended_hours.or(file.keep_ended_hours).unwrap_or(4),
         }
     }
 }
@@ -168,13 +340,26 @@ async fn advertise_address(advertise_addr: Option<String>, broker: &BrokerUrl) -
     }
 }
 
+/// Asks `Remove all of this? [y/N]` and reads one line of `input` as the answer.
+/// Yes is `y` or `yes`, in any letter case and with any surrounding whitespace.
+/// Anything else is no, an input that ends or fails included.
+fn says_yes(input: &mut impl BufRead) -> bool {
+    print!("Remove all of this? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = input.read_line(&mut answer);
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
 fn fail(status: u8, error: impl std::fmt::Display) -> ExitCode {
     eprintln!("gspawn: {error}");
     ExitCode::from(status)
 }
 
-/// Serves the link until Ctrl-C or SIGTERM. Then it returns and leaves every container
-/// running, so the next start picks the servers up again.
+/// Serves the link and keeps the status file current until Ctrl-C or SIGTERM. Then it
+/// removes the status file, returns and leaves every container running, so the next
+/// start picks the servers up again.
 async fn run(
     config: AgentConfig,
     state_dir: &Path,
@@ -210,10 +395,84 @@ async fn run(
     };
     let servers = Servers::open(options, registries, store, Docker::local(), Rcon).await;
     let agent = Arc::new(Agent::new(&config, host, servers));
+    let status = StatusFile::in_dir(state_dir);
     tokio::select! {
-        never = link::run(&config, &trust, agent) => match never {},
+        never = link::run(&config, &trust, agent.clone()) => match never {},
+        never = agent.keep_status(&status) => match never {},
         _ = sigint.recv() => {}
         _ = sigterm.recv() => {}
     }
+    if let Err(e) = status.remove() {
+        tracing::warn!(error = %e, "cannot remove the status file");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(registries: &[&str], addr: Option<&str>, hours: Option<u32>) -> AgentConfig {
+        AgentConfig {
+            broker: BrokerUrl::parse("https://b.example", false).unwrap(),
+            agent_id: "a".into(),
+            credential: "c".into(),
+            ca_cert: None,
+            insecure: false,
+            max_servers: None,
+            registries: registries.iter().map(|r| r.to_string()).collect(),
+            advertise_addr: addr.map(String::from),
+            keep_ended_hours: hours,
+        }
+    }
+
+    #[test]
+    fn only_y_and_yes_mean_yes() {
+        for yes in ["y", "yes", "Y\n", " YES \n", "Yes", "y\nn\n"] {
+            assert!(says_yes(&mut yes.as_bytes()), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "yess", "y es", "ja", "n\ny\n"] {
+            assert!(!says_yes(&mut no.as_bytes()), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_flag_wins_over_the_file() {
+        let f = file(&["ghcr.io/a"], Some("192.0.2.1"), Some(1));
+        let s = Settings::merge(
+            vec!["ghcr.io/b".into()],
+            Some("192.0.2.2".into()),
+            Some(2),
+            &f,
+        );
+        assert_eq!(s.prefixes, ["ghcr.io/b"]);
+        assert_eq!(s.prefixes_from, Source::Flag);
+        assert_eq!(s.advertise_addr.as_deref(), Some("192.0.2.2"));
+        assert_eq!(s.keep_ended_hours, 2);
+    }
+
+    #[test]
+    fn the_file_fills_what_no_flag_sets() {
+        let f = file(&["ghcr.io/a"], Some("192.0.2.1"), Some(1));
+        let s = Settings::merge(vec![], None, None, &f);
+        assert_eq!(s.prefixes, ["ghcr.io/a"]);
+        assert_eq!(s.prefixes_from, Source::File);
+        assert_eq!(s.advertise_addr.as_deref(), Some("192.0.2.1"));
+        assert_eq!(s.keep_ended_hours, 1);
+    }
+
+    #[test]
+    fn without_flag_and_file_the_defaults_apply() {
+        let s = Settings::merge(vec![], None, None, &file(&[], None, None));
+        assert!(s.prefixes.is_empty());
+        assert_eq!(s.advertise_addr, None);
+        assert_eq!(s.keep_ended_hours, 4);
+    }
+
+    #[test]
+    fn one_registry_flag_drops_every_prefix_of_the_file() {
+        let f = file(&["ghcr.io/a", "ghcr.io/b"], None, None);
+        let s = Settings::merge(vec!["ghcr.io/c".into()], None, None, &f);
+        assert_eq!(s.prefixes, ["ghcr.io/c"]);
+    }
 }

@@ -94,8 +94,19 @@ impl fmt::Debug for Record {
 const LOG_TAIL_WINDOW: u64 = 1 << 20;
 
 /// The directories `open` creates below the root. `meta` is last, so a `clear` that fails
-/// leaves the records, which tell `gspawn up` that the directory is in use.
+/// leaves the records, which tell `gspawn up` that the directory is in use, and leaves `meta`,
+/// which marks the directory as the store's.
 const STORE_DIRS: [&str; 3] = ["servers", "secrets", "meta"];
+
+/// Why `Store::holds_anything` gives no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum StateDirError {
+    #[error(transparent)]
+    Unreadable(#[from] Unreadable),
+    /// The directory holds `servers` or `secrets` without `meta`, so the store did not make them.
+    #[error("{}: not a gspawn state directory", .0.display())]
+    NotState(PathBuf),
+}
 
 /// The agent's files under the state directory.
 pub struct Store {
@@ -132,11 +143,19 @@ impl Store {
     }
 
     /// Whether `clear` would delete anything. Creates nothing.
-    pub fn holds_anything(root: &Path) -> Result<bool, Unreadable> {
-        for dir in STORE_DIRS {
+    /// Refuses a directory that holds `servers` or `secrets` without `meta`, so that `clear`
+    /// never deletes directories of those names that the store did not make.
+    pub fn holds_anything(root: &Path) -> Result<bool, StateDirError> {
+        let there = |dir: &str| {
             let path = root.join(dir);
-            if present(&path, path.symlink_metadata())?.is_some() {
-                return Ok(true);
+            present(&path, path.symlink_metadata()).map(|found| found.is_some())
+        };
+        if there("meta")? {
+            return Ok(true);
+        }
+        for dir in STORE_DIRS {
+            if there(dir)? {
+                return Err(StateDirError::NotState(root.to_owned()));
             }
         }
         Ok(false)
@@ -493,12 +512,26 @@ mod tests {
         let Some((records, anything)) = while_unreadable(&root, read) else {
             return;
         };
-        for error in [records.unwrap_err(), anything.unwrap_err()] {
-            let text = error.to_string();
+        for text in [
+            records.unwrap_err().to_string(),
+            anything.unwrap_err().to_string(),
+        ] {
             let named = format!("cannot read {}/", root.display());
             assert!(text.starts_with(&named), "{text}");
             assert!(text.ends_with(", run it with sudo"), "{text}");
         }
+    }
+
+    #[test]
+    fn meta_marks_a_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("meta")).unwrap();
+        assert!(Store::holds_anything(dir.path()).unwrap());
+        std::fs::remove_dir(dir.path().join("meta")).unwrap();
+        std::fs::create_dir(dir.path().join("servers")).unwrap();
+        let refused = Store::holds_anything(dir.path()).unwrap_err();
+        let named = format!("{}: not a gspawn state directory", dir.path().display());
+        assert_eq!(refused.to_string(), named);
     }
 
     #[test]

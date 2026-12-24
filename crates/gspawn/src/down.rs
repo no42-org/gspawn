@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::containers::{ContainerError, Containers, Labelled};
 use crate::service::Service;
 use crate::status::{PROCESSES, StatusFile, agent_runs, gspawn_subcommand};
-use crate::store::{Store, Unreadable, missing_is_ok, present};
+use crate::store::{StateDirError, Store, Unreadable, missing_is_ok, present};
 
 /// How long a killed container has to exit before `clean` tries to remove it.
 const EXIT_WITHIN: Duration = Duration::from_secs(30);
@@ -47,6 +47,8 @@ pub enum DownError {
     Docker(ContainerError),
     #[error(transparent)]
     Unreadable(#[from] Unreadable),
+    #[error(transparent)]
+    StateDir(#[from] StateDirError),
     #[error("{}: not a gspawn config, remove it by hand", .0.display())]
     NotAConfig(PathBuf),
     #[error("an agent still runs as process {0}, stop it first")]
@@ -75,7 +77,8 @@ pub enum DownError {
 
 /// Looks at the box and changes nothing, so a person can see what `clean` would remove.
 /// Only a snapshot: the box may change before `clean` runs. Fails when Docker does not answer,
-/// when a path cannot be read, and when the config file is no gspawn config.
+/// when a path cannot be read, when the config file is no gspawn config, and when the state
+/// directory is not gspawn's.
 pub async fn look(options: &DownOptions, containers: &impl Containers) -> Result<Found, DownError> {
     Ok(Found {
         containers: containers.of_any_agent().await.map_err(DownError::Docker)?,
@@ -86,8 +89,8 @@ pub async fn look(options: &DownOptions, containers: &impl Containers) -> Result
 }
 
 /// Takes the box out of service, in this order: refuse a config file that is no gspawn
-/// config, stop the service, refuse while an agent runs, remove the containers, empty the
-/// state directory, delete the config file.
+/// config and a state directory that is not gspawn's, stop the service, refuse while an agent
+/// runs, remove the containers, empty the state directory, delete the config file.
 /// Acts on what is on the box when it runs: it lists the containers itself, once no agent
 /// runs that could start another. A second call carries on where a failed one stopped.
 pub async fn clean(
@@ -106,6 +109,7 @@ async fn clean_seeing(
     processes: &Path,
 ) -> Result<(), DownError> {
     config_exists(&options.config)?;
+    Store::holds_anything(&options.state_dir)?;
     if let Some(service) = service {
         service.stop().map_err(DownError::Service)?;
     }
@@ -426,6 +430,32 @@ mod tests {
         let refused = config_exists(&locked).unwrap_err();
         assert!(matches!(refused, DownError::Unreadable(_)), "{refused}");
         assert!(!refused.to_string().contains("sudo"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn look_and_clean_refuse_a_state_directory_without_meta() {
+        for kept in ["servers", "secrets"] {
+            let (_dir, options) = a_box();
+            for dir in ["meta", "servers", "secrets"] {
+                if dir != kept {
+                    std::fs::remove_dir_all(options.state_dir.join(dir)).unwrap();
+                }
+            }
+            let named = format!(
+                "{}: not a gspawn state directory",
+                options.state_dir.display()
+            );
+            let fake = FakeContainers::new();
+            fake.place(Some("s-one"));
+            let refused = look(&options, &fake).await.err().unwrap();
+            assert_eq!(refused.to_string(), named, "{kept}");
+            let refused = clean_alone(&options, &fake).await.unwrap_err();
+            assert_eq!(refused.to_string(), named, "{kept}");
+            // `clean` refused before it listed or removed a container.
+            assert_eq!(fake.calls(), [Call::List], "{kept}");
+            assert!(options.state_dir.join(kept).exists(), "{kept}");
+            assert!(options.config.exists(), "{kept}");
+        }
     }
 
     #[tokio::test]

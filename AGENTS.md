@@ -30,7 +30,7 @@ CI steps call Makefile targets only.
 - Every source file starts with the copyright line and `SPDX-License-Identifier: MIT`.
 - Markdown has one sentence per line.
 - Actions are pinned to a commit SHA with the full version in a trailing comment.
-- A ruleset protects `main`: changes arrive by pull request, and the five jobs of `.github/workflows/gates.yml` are required by name, as `gates / <job>`. Renaming a job there blocks every merge until the ruleset names the new one.
+- A ruleset protects `main`: changes arrive by pull request, and the jobs of `.github/workflows/gates.yml` are required by name, as `gates / <job>`. Renaming a job there blocks every merge until the ruleset names the new one.
 
 ## Comments & Documentation
 - Do NOT write comments that narrate *what* the code does (e.g., `// increment counter`, `# fetch user`). Let clear naming carry the intent.

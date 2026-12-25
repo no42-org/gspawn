@@ -1,6 +1,7 @@
 # gspawn
 
 [![ci](https://github.com/no42-org/gspawn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/no42-org/gspawn/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/no42-org/gspawn)](https://github.com/no42-org/gspawn/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 gspawn is an agent for a Linux box that runs game servers.
@@ -9,11 +10,9 @@ This repository also holds the wire protocol and a small broker for development.
 
 ## State of the project
 
-This is milestone 6 of 6.
-Milestone 6 is registry login, bootstrap and release.
-It is done apart from the first release.
-The release workflow is in place, and [RELEASING.md](RELEASING.md) describes it.
-No release has been published yet.
+All six milestones are done.
+The first release is [v0.1.0](https://github.com/no42-org/gspawn/releases/tag/v0.1.0).
+The decisions behind the last milestone are in [docs/decisions.md](docs/decisions.md).
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
 
@@ -108,7 +107,6 @@ Download the archive from the release first, because the check reads the file on
 gh attestation verify gspawn-<version>-<arch>-unknown-linux-musl.tar.gz --repo no42-org/gspawn
 ```
 
-The install line and this check work from the first release on.
 [RELEASING.md](RELEASING.md) says how a release is made.
 
 ## Build
@@ -219,8 +217,6 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    ```
 
    The agent pulls `ghcr.io/no42-org/gspawn-openarena:1` while the server is `fetching`.
-   The image is in the registry once the `package` workflow has run and the package is public.
-   Until then, `make images` in a checkout on the box builds it there.
    The image in the registry is for `x86_64` only.
    On an `aarch64` box, build it with `make images` before you spawn, and the agent pulls nothing.
 

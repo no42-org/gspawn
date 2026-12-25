@@ -1,0 +1,38 @@
+# gspawn
+
+A Rust agent that runs game servers in Docker on a Linux box and dials out to a broker over a WebSocket.
+
+## Commands
+
+- `make check`: shellcheck, `cargo fmt --check`, clippy with warnings as errors, and all tests. CI runs this.
+- `make msrv`: builds on the minimum Rust version, 1.88.
+- `make integration-linux`: the integration tests in a Linux container. They start a real game server and remove every container that carries the gspawn agent label.
+- `make schema`: regenerates `docs/protocol.schema.json` after a change of the protocol types.
+- `make dist`: the release archives. See `RELEASING.md`.
+- One test: `cargo test -p gspawn <name>`.
+
+CI steps call Makefile targets only.
+
+## Layout
+
+- `crates/gspawn-protocol`: the wire types and the JSON Schema. `docs/protocol.md` describes them, and a change of the types needs `make schema`.
+- `crates/gspawn`: the agent. `main.rs` holds the commands `up`, `run`, `status` and `down`. The library keeps one module per thing it knows, such as `store`, `containers`, `packages`, `service` and `status`.
+- `crates/gspawn-devbroker`: a broker for trying the agent by hand and for tests.
+- `packages/openarena`: the sample package.
+- `install.sh` and `tests/install/run.sh`: the installer and its test, in POSIX sh.
+
+## Rules that are easy to get wrong
+
+- A registry password, a credential or an enrollment token never appears in a log line, an error message, a reply, an event, a record, a file or Debug output.
+- The enrollment token stays off command lines. It is read from `GSPAWN_TOKEN`.
+- The repository is public. Docs and tests name registries only as `registry.example.org`, `registry.test` or `ghcr.io/no42-org`.
+- Commits follow Conventional Commits and are signed off with `git commit -s`. See `CONTRIBUTING.md`.
+- Every source file starts with the copyright line and `SPDX-License-Identifier: MIT`.
+- Markdown has one sentence per line.
+- Actions are pinned to a commit SHA with the full version in a trailing comment.
+
+## Comments & Documentation
+- Do NOT write comments that narrate *what* the code does (e.g., `// increment counter`, `# fetch user`). Let clear naming carry the intent.
+- DO write brief comments explaining *why* non-obvious decisions exist (API quirks, race conditions, regulatory rules, performance trade-offs).
+- Preserve all linter/compiler directives (`eslint-disable`, `type: ignore`, `@ts-expect-error`) and license headers.
+- Update or delete adjacent comments whenever you modify the code they describe.

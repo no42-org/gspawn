@@ -1,5 +1,8 @@
 # gspawn
 
+[![ci](https://github.com/no42-org/gspawn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/no42-org/gspawn/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 gspawn is an agent for a Linux box that runs game servers.
 The agent dials out to a broker over a WebSocket, so the box needs no inbound port.
 This repository also holds the wire protocol and a small broker for development.
@@ -533,6 +536,10 @@ It buys nothing: no support contract, no feature and no early access.
 
 Supporters who agree to be named are listed in [SPONSORS.md](SPONSORS.md).
 A good bug report or a pull request helps as much.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute, [SUPPORT.md](SUPPORT.md) for where questions go and [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 

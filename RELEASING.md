@@ -38,6 +38,11 @@ The tag must be `v` followed by the version in `Cargo.toml`.
 Otherwise the run fails in its first job, and it builds nothing.
 `make tag-check TAG=vX.Y.Z` runs the same check on your machine.
 
+A ruleset of the repository protects every tag that starts with `v`.
+Such a tag cannot be moved or deleted once it is pushed.
+A tag on the wrong commit is therefore not fixed by moving it.
+Release the next version instead.
+
 ## Running it again
 
 Re-run the workflow of a tag whose release is still a draft, and it replaces the files of the draft.

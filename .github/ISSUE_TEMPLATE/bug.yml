@@ -1,0 +1,42 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+name: Bug report
+description: Something does not work as the docs say.
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report a vulnerability here. See SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `gspawn --version`, or the commit you built.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: The commands, in order. Leave out tokens and passwords.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Output and log lines. Leave out tokens and passwords.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Linux distribution, architecture and Docker version.

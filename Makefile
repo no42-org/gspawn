@@ -84,8 +84,9 @@ DIST_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
 DIST_PLATFORM_x86_64 := linux/amd64
 DIST_PLATFORM_aarch64 := linux/arm64
 DIST_PLATFORM = $(or $(DIST_PLATFORM_$(DIST_ARCH)),$(error DIST_ARCH $(DIST_ARCH) is not x86_64 or aarch64))
-# rust:1.99.1-alpine, pinned as IMAGE_RUST is, but by the digest of each platform's manifest:
-# a daemon with the classic image store keeps one platform per index digest.
+# The musl build environment: rustup, a C compiler and the musl headers. The Rust it ships
+# is not used, see dist-archive. Pinned as IMAGE_RUST is, but by the digest of each
+# platform's manifest: a daemon with the classic image store keeps one platform per index digest.
 IMAGE_RUST_MUSL_x86_64 := rust:1.99.1-alpine@sha256:2c83bf1a38975801abfd05e92387242ab4d5f96fe05131e2a279f3009ad16393
 IMAGE_RUST_MUSL_aarch64 := rust:1.99.1-alpine@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632
 IMAGE_RUST_MUSL = $(IMAGE_RUST_MUSL_$(DIST_ARCH))
@@ -97,9 +98,10 @@ DIST_ARCHIVE = dist/gspawn-$(VERSION)-$(DIST_ARCH)-unknown-linux-musl.tar.gz
 # with gspawn, gspawn.service and LICENSE at its top level.
 # The container runs with the caller's uid, so on Linux too dist/ and target/dist belong to
 # the caller. CARGO_HOME moves into target/dist, because that uid cannot write the image's.
-# RUSTUP_TOOLCHAIN selects the image's own toolchain over rust-toolchain.toml, which would
-# make rustup download clippy and rustfmt. The build needs neither. Because the image's
-# Rust builds the release, the build refuses an image whose Rust is not that channel.
+# The compiler is the channel of rust-toolchain.toml, as in every other build of the
+# repository, so a new Rust release needs no new image. rustup installs it into target/dist,
+# because the caller's uid cannot write the image's RUSTUP_HOME. It is installed by name with
+# the minimal profile, since the build needs neither clippy nor rustfmt from the toolchain file.
 # The readelf output is captured first, so a failing readelf stops the script.
 # The archive is written only after the binary passed its checks.
 dist-archive:
@@ -108,11 +110,12 @@ dist-archive:
 	docker run --rm --platform $(DIST_PLATFORM) --user "$$(id -u):$$(id -g)" \
 	  -v "$(CURDIR)":"$(CURDIR)" -w "$(CURDIR)" \
 	  -e CARGO_HOME="$(CURDIR)/target/dist/cargo-home" \
+	  -e RUSTUP_HOME="$(CURDIR)/target/dist/rustup-home-$(DIST_ARCH)" \
 	  -e CARGO_TARGET_DIR="$(CURDIR)/target/dist/$(DIST_ARCH)" \
 	  $(IMAGE_RUST_MUSL) sh -euc '\
 	    die() { echo "$$*" >&2; exit 1; }; \
-	    [ "$$RUST_VERSION" = "$(TOOLCHAIN_CHANNEL)" ] || die "the image has Rust $$RUST_VERSION, rust-toolchain.toml asks for $(TOOLCHAIN_CHANNEL)"; \
-	    export RUSTUP_TOOLCHAIN="$$RUST_VERSION"; \
+	    rustup toolchain install "$(TOOLCHAIN_CHANNEL)" --profile minimal --no-self-update; \
+	    export RUSTUP_TOOLCHAIN="$(TOOLCHAIN_CHANNEL)"; \
 	    cargo build --release --locked -p gspawn; \
 	    bin="$$CARGO_TARGET_DIR/release/gspawn"; \
 	    headers=$$(readelf -lW "$$bin"); \

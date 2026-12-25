@@ -118,8 +118,9 @@ The agent accepts both.
 `registry_logins` is optional.
 Each `welcome` replaces the agent's whole list of logins.
 A `welcome` without the member clears the list.
-So does `"registry_logins": null`.
 Each login has a `registry`, a `username` and a `password`, as `docker login` takes them.
+All three are required.
+The agent refuses a `welcome` with a login that lacks one, or with `"registry_logins": null`, and closes the connection.
 A registry token goes into `password`.
 `registry` is a registry host, with a port when it has one: `registry.example.org` or `localhost:5000`.
 It has no scheme, no path and no whitespace.
@@ -1080,6 +1081,9 @@ The version check does not catch such a break, because it compares majors only.
 - New optional member `registry_logins` of `welcome`, a list of the new type `RegistryLogin` with the members `registry`, `username` and `password`.
 - An agent older than 0.6 ignores the member and pulls without a login.
   A broker reads `hello.protocol` to know which agent it has.
+- The agent of release 0.1.0 speaks 0.6 and reads `"registry_logins": null` as an empty list, and a member left out of a login as empty.
+  Later agents speak 0.6 too and refuse such a `welcome`.
+  `hello.protocol` does not tell the two apart, so a broker sends a list and all three members.
 
 ## Changes in 0.5
 

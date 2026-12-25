@@ -39,10 +39,12 @@ A tag `vX.Y.Z` runs the same gates as a pull request and creates a draft release
 A maintainer reads the draft and publishes it.
 The tag must name the version in `Cargo.toml`, so a binary never reports another version than its release.
 
-### Build provenance, no signature
+### Build provenance and a signed checksum file
 
 Each release file carries a build provenance attestation, checked with `gh attestation verify`.
-There is no cosign signature, because the attestation covers what a signature on the checksum file would.
+From the release after `v0.1.0` on, `SHA256SUMS` also carries a cosign keyless signature, and the release holds an SBOM.
+The attestation covers what the signature does, but it needs the GitHub CLI.
+The signature can be checked with cosign alone, as on every repository of the CI standard.
 
 ### A published release is never overwritten
 
@@ -55,11 +57,23 @@ The build container is only the musl build environment, and `rustup` installs th
 The Rust release is then named in one place, and a Rust update needs no new build image.
 The compiler is verified by `rustup` against the release manifest, not pinned by an image digest.
 
-### Not on the full CI standard yet
+### On the CI standard, with its own release files
 
-The pipeline has a reusable gates workflow, least permissions and pinned actions.
-It has no preview pipeline, no SBOM and no cosign signature.
-That move changes the whole build and is its own piece of work.
+The root `Makefile` and `mk/` come from the CI standard, and `mise.toml` pins the tools.
+The gates are `check`, `commitlint` and `audit` of the standard, next to gspawn's own: `msrv`, `integration`, `integration-root`, `install` and `build-macos`.
+CodeQL and Scorecard run on `main` and once a week, and they block no merge.
+
+The release differs from the standard in three ways, all because of the installer:
+
+- The files are static musl archives with the unit file inside, `install.sh` and `SHA256SUMS`.
+  The standard would write a bare binary per platform and `checksums.txt`.
+  `install.sh` of every published release reads the archive names and `SHA256SUMS`.
+- Each archive is built on a runner of its own architecture, in the reusable workflow `dist.yml`.
+  The standard builds everything in one job with `make release-build`, which would build `aarch64` under emulation.
+- The signature is on `SHA256SUMS`, and `SHA256SUMS` does not list the SBOM.
+
+There is no container image of the agent, so the image steps of the standard do not apply.
+The OpenArena sample image keeps its own workflow, started by hand.
 
 ### Donations buy nothing
 

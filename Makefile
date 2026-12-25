@@ -1,21 +1,69 @@
 # Copyright 2026 Ronny Trommer <ronny@no42.org>
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
+#
+# ci-standard root Makefile. Identical across repos except the ECOSYSTEMS and NAME lines.
+# Public targets are declared here with a ## description and implemented in mk/<ecosystem>.mk.
+# Every target is a double-colon rule so several ecosystems can stack recipes on one name.
 
-.PHONY: build test check shellcheck msrv schema images integration integration-tests integration-linux image-publish dist-archive dist-sums dist tag-check install-test
+# One or more of: go rust maven gradle python node container
+ECOSYSTEMS := rust
 
-build:
-	cargo build --workspace --all-targets
+.DEFAULT_GOAL := help
+SHELL := /bin/sh
+# The artifact name. Set it when it differs from the directory name.
+NAME ?= gspawn
+ifeq ($(origin VERSION),undefined)
+VERSION := $(or $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null | sed 's/^v//'),dev)
+endif
+COMMIT_RANGE ?= origin/main..HEAD
+export NAME VERSION
 
-test:
-	cargo test --workspace
+.PHONY: help setup fmt fmt-check lint test build check commitlint audit sast release-build image image-push image-scan sbom clean checksums cache-info
 
-check: shellcheck
-	cargo fmt --check
-	cargo clippy --workspace --all-targets --features gspawn/integration -- -D warnings
-	cargo test --workspace
+help: ## List public targets
+	@sed -nE 's/^([a-z-]+):+[^#]*## (.*)$$/\1|\2/p' $(firstword $(MAKEFILE_LIST)) | awk -F'|' '{printf "%-14s %s\n", $$1, $$2}'
 
-shellcheck:
+setup:: ## Install pinned toolchain and dependencies
+	@command -v mise >/dev/null 2>&1 || { echo "error: mise not found; install it first (https://mise.run)" >&2; exit 1; }
+	@# A Forgejo runner exports GITHUB_TOKEN, valid for that instance only. mise and cargo-binstall would send it to
+	@# api.github.com, get 401, and fall back to rate-limited anonymous calls or to building tools from source.
+	@# MISE_GITHUB_TOKEN, when the repository defines it, still reaches mise.
+	@if [ -n "$$GITHUB_TOKEN" ] && [ "$${GITHUB_SERVER_URL:-https://github.com}" != "https://github.com" ]; then env -u GITHUB_TOKEN mise install; else mise install; fi
+fmt:: ## Format code in place
+fmt-check:: ## Fail if fmt would change anything
+lint:: ## Static analysis, workflow lint, secret scan
+test:: ## Run tests, JUnit XML in build/reports/
+build:: ## Build for the host platform into build/
+check:: fmt-check lint test build ## PR gate: fmt-check lint test build
+commitlint:: ## Validate commits in COMMIT_RANGE
+audit:: ## Dependency vulnerability check
+sast:: ## Static security analysis
+release-build:: ## Cross-platform artifacts and checksums into dist/
+	@rm -rf dist
+image:: ## Build the container image
+image-push:: ## Build PLATFORMS and push the image
+image-scan:: ## Scan the container image
+sbom:: ## CycloneDX SBOM of the tree into dist/
+clean:: ## Remove build/ and dist/
+
+include $(foreach e,$(ECOSYSTEMS),mk/$(e).mk) mk/common.mk
+
+# Below this line: what only gspawn has. The lines above are the same in every repository.
+
+.PHONY: msrv schema images image-publish integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
+
+# rust.mk lints the default features only. The integration tests sit behind a feature,
+# so clippy runs a second time with it.
+lint::
+	@$(call require,shellcheck)
 	shellcheck install.sh tests/install/run.sh
+	$(CARGO) clippy --locked --workspace --all-targets --features gspawn/integration -- -D warnings
+
+# A release of gspawn is the static musl archives, install.sh and SHA256SUMS that `dist`
+# writes. rust.mk would add a bare binary for the host, which no installer reads.
+RUST_TARGETS :=
+release-build::
+	$(MAKE) dist
 
 # The workspace builds on its declared rust-version.
 msrv:
@@ -29,7 +77,7 @@ schema:
 	mv docs/protocol.schema.json.tmp docs/protocol.schema.json
 
 IMAGE_OPENARENA := ghcr.io/no42-org/gspawn-openarena:1
-# Pinned by digest, because a tag can move. Dependabot does not read this file, so the
+# Pinned by digest, because a tag can move. Renovate does not read this file, so the
 # digest is updated by hand together with the version.
 IMAGE_RUST := rust:1.99.1@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 
@@ -76,8 +124,9 @@ integration-linux: images
 
 # The version of every crate, from [workspace.package] in Cargo.toml.
 # Expanding it fails when there is none, so only the targets that need it fail.
+# VERSION above comes from git describe and names a commit. This one is what gspawn --version prints.
 CARGO_VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$$/\1/p' Cargo.toml)
-VERSION = $(or $(CARGO_VERSION),$(error no version in [workspace.package] of Cargo.toml))
+CRATE_VERSION = $(or $(CARGO_VERSION),$(error no version in [workspace.package] of Cargo.toml))
 
 # The architecture of a release archive, in the spelling of the Rust target.
 DIST_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
@@ -92,7 +141,7 @@ IMAGE_RUST_MUSL_aarch64 := rust:1.99.1-alpine@sha256:0a555e8b51945db91fd7b8411b4
 IMAGE_RUST_MUSL = $(IMAGE_RUST_MUSL_$(DIST_ARCH))
 # The Rust release the repository builds with, from the channel of rust-toolchain.toml.
 TOOLCHAIN_CHANNEL := $(shell sed -n 's/^channel = "\(.*\)"$$/\1/p' rust-toolchain.toml)
-DIST_ARCHIVE = dist/gspawn-$(VERSION)-$(DIST_ARCH)-unknown-linux-musl.tar.gz
+DIST_ARCHIVE = dist/gspawn-$(CRATE_VERSION)-$(DIST_ARCH)-unknown-linux-musl.tar.gz
 
 # Builds a static gspawn for DIST_ARCH in a musl container and writes $(DIST_ARCHIVE)
 # with gspawn, gspawn.service and LICENSE at its top level.
@@ -123,7 +172,7 @@ dist-archive:
 	    dynamic=$$(readelf -dW "$$bin"); \
 	    case "$$dynamic" in *"(NEEDED)"*) die "$$bin needs a shared library" ;; esac; \
 	    out=$$("$$bin" --version); \
-	    [ "$$out" = "gspawn $(VERSION)" ] || die "gspawn --version printed: $$out"; \
+	    [ "$$out" = "gspawn $(CRATE_VERSION)" ] || die "gspawn --version printed: $$out"; \
 	    stage="$$CARGO_TARGET_DIR/archive"; \
 	    rm -rf "$$stage"; mkdir "$$stage"; \
 	    cp "$$bin" packaging/gspawn.service LICENSE "$$stage"; \
@@ -135,11 +184,11 @@ dist-archive:
 # sha256sum runs in the container of DIST_ARCH, so the lines are the same on Linux and on a Mac.
 # The host writes both files, so they belong to the caller.
 dist-sums:
-	@ls dist/gspawn-$(VERSION)-*.tar.gz >/dev/null 2>&1 || { echo "dist/ holds no archive of version $(VERSION)" >&2; exit 1; }
-	find dist -type f ! -name 'gspawn-$(VERSION)-*.tar.gz' -delete
-	sed 's/@VERSION@/$(VERSION)/' install.sh > dist/install.sh
+	@ls dist/gspawn-$(CRATE_VERSION)-*.tar.gz >/dev/null 2>&1 || { echo "dist/ holds no archive of version $(CRATE_VERSION)" >&2; exit 1; }
+	find dist -type f ! -name 'gspawn-$(CRATE_VERSION)-*.tar.gz' -delete
+	sed 's/@VERSION@/$(CRATE_VERSION)/' install.sh > dist/install.sh
 	docker run --rm --platform $(DIST_PLATFORM) -v "$(CURDIR)/dist":/dist -w /dist $(IMAGE_RUST_MUSL) \
-	  sh -c 'sha256sum gspawn-$(VERSION)-*.tar.gz install.sh' > dist/SHA256SUMS.tmp
+	  sh -c 'sha256sum gspawn-$(CRATE_VERSION)-*.tar.gz install.sh' > dist/SHA256SUMS.tmp
 	mv dist/SHA256SUMS.tmp dist/SHA256SUMS
 
 # Writes the whole release to dist/.
@@ -151,7 +200,7 @@ dist:
 # Fails unless TAG names the version in Cargo.toml.
 # The shell reads TAG from the environment, so a tag name never becomes shell text.
 tag-check:
-	@test "$$TAG" = "v$(VERSION)" || { echo "TAG is $$TAG, but the version in Cargo.toml asks for v$(VERSION)" >&2; exit 1; }
+	@test "$$TAG" = "v$(CRATE_VERSION)" || { echo "TAG is $$TAG, but the version in Cargo.toml asks for v$(CRATE_VERSION)" >&2; exit 1; }
 
 # Installs the release in dist/ for the host's architecture on this machine as a systemd
 # service, drives up, status and down through it, and removes it again.

@@ -1,0 +1,7 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+#
+# The pinned actionlint does not know this hosted runner yet, so it is listed as a custom label.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

@@ -86,8 +86,8 @@ The script checks the box first and installs nothing when a check fails:
 
 It checks the archive against the release's `SHA256SUMS` before it unpacks it.
 
-To install from a mirror on the LAN, copy the four files of a release into one directory of a web server with HTTPS.
-The four files are the two archives, `install.sh` and `SHA256SUMS`.
+To install from a mirror on the LAN, copy four files of a release into one directory of a web server with HTTPS.
+They are the two archives, `install.sh` and `SHA256SUMS`.
 Point `GSPAWN_RELEASE_URL` at that directory:
 
 ```sh
@@ -120,7 +120,7 @@ The code also builds on Rust 1.88, which `make msrv` checks.
 cargo build --workspace
 ```
 
-`make dist` builds the release files in `dist/`, see [Makefile targets](#makefile-targets).
+`make release-build` builds the release files in `dist/`, see [Makefile targets](#makefile-targets).
 
 ## Run a game server
 
@@ -495,14 +495,22 @@ The agent then pulls from that host with it.
 ## Makefile targets
 
 ```sh
+make setup
 make check
 ```
 
-`make check` runs `make shellcheck`, the format check, clippy with warnings denied, and all tests.
-It needs `shellcheck` and no Docker.
+`make setup` installs the tools that `mise.toml` pins.
+It needs [mise](https://mise.jdx.dev/).
+`make check` runs the format check, the linters, all tests and a release build.
+The linters are clippy with warnings denied, shellcheck, actionlint and zizmor on the workflows, and gitleaks.
+It needs no Docker.
+`make help` lists the targets that every repository of the CI standard has.
 
 | Target | Needs | What it does |
 | --- | --- | --- |
+| `make audit` | `make setup` | Checks the dependencies in `Cargo.lock` against the RustSec advisories. |
+| `make commitlint` | | Checks the commits of `COMMIT_RANGE`, by default `origin/main..HEAD`: a Conventional Commit subject and a sign-off. |
+| `make release-build` | Docker that runs `linux/amd64` and `linux/arm64` | Empties `dist/`, then runs `make dist`. |
 | `make dist` | Docker that runs `linux/amd64` and `linux/arm64` | Writes the whole release to `dist/`: an archive for each of `x86_64` and `aarch64`, `install.sh` and `SHA256SUMS`. |
 | `make dist-archive` | Docker | Builds a static musl `gspawn` for `DIST_ARCH` in a Rust Alpine container, with the Rust release that `rust-toolchain.toml` names, and writes its archive to `dist/`. `DIST_ARCH` is `x86_64` or `aarch64` and defaults to the host's architecture. |
 | `make dist-sums` | Docker, an archive in `dist/` | Writes `install.sh` with its version and `SHA256SUMS` over the archives and `install.sh` to `dist/`. It removes every other file from `dist/` first. |
@@ -513,8 +521,8 @@ It needs `shellcheck` and no Docker.
 | `make integration-linux` | Docker on any host, such as OrbStack or Docker Desktop | Builds the image on the host, then runs `make integration-tests` in a Rust container that shares the Docker daemon's network. The repository is mounted at the same path inside. |
 | `make install-test` | Linux with systemd, Docker and `sudo` | Writes the release for the host's architecture to `dist/` with `dist-archive` and `dist-sums`, installs it with `install.sh`, and drives `gspawn up`, `status` and `down` through the installed service. It changes the machine it runs on, so it is meant for CI. |
 | `make msrv` | `rustup` | Builds on the minimum Rust version. |
+| `make sbom` | `make setup` | Writes a CycloneDX SBOM of the agent to `dist/`. |
 | `make schema` | | Regenerates the JSON Schema. |
-| `make shellcheck` | `shellcheck` | Checks `install.sh` and `tests/install/run.sh`. |
 | `make tag-check TAG=<tag>` | | Fails unless `TAG` is `v` followed by the version in `Cargo.toml`. |
 
 The integration tests start a real OpenArena server.

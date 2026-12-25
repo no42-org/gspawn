@@ -9,13 +9,16 @@ A pull request refers to its issue with a closing keyword, such as `Closes #12`.
 
 ## Build and test
 
-You need Rust from `rust-toolchain.toml`, `make`, `shellcheck` and Docker.
+You need `rustup`, `make`, [mise](https://mise.jdx.dev/) and Docker.
+`rust-toolchain.toml` pins the Rust release and `mise.toml` pins every other tool.
 
 ```sh
+make setup
 make check
 ```
 
-`make check` is what CI runs on every pull request.
+`make setup` installs the pinned tools.
+CI runs `make check`, `make commitlint` and `make audit` on every pull request.
 The other targets are in the [Makefile targets](README.md#makefile-targets) table.
 
 ## Commits

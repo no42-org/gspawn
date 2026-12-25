@@ -1,0 +1,6 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+# `make test` copies this report to build/reports/junit.xml.
+[profile.ci.junit]
+path = "junit.xml"

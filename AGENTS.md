@@ -4,11 +4,13 @@ A Rust agent that runs game servers in Docker on a Linux box and dials out to a 
 
 ## Commands
 
-- `make check`: shellcheck, `cargo fmt --check`, clippy with warnings as errors, and all tests. CI runs this.
+- `make setup`: installs the pinned tools of `mise.toml` with `mise`. Run it once, and again after a change of that file.
+- `make check`: the format check, clippy with warnings as errors, shellcheck, actionlint, zizmor, gitleaks, all tests and a release build. CI runs this.
+- `make commitlint` and `make audit`: the commit messages of the branch, and `cargo audit`. CI runs both.
 - `make msrv`: builds on the minimum Rust version, 1.88.
 - `make integration-linux`: the integration tests in a Linux container. They start a real game server and remove every container that carries the gspawn agent label.
 - `make schema`: regenerates `docs/protocol.schema.json` after a change of the protocol types.
-- `make dist`: the release archives. See `RELEASING.md`.
+- `make release-build`: the release files in `dist/`. See `RELEASING.md`.
 - One test: `cargo test -p gspawn <name>`.
 
 CI steps call Makefile targets only.
@@ -20,6 +22,7 @@ CI steps call Makefile targets only.
 - `crates/gspawn-devbroker`: a broker for trying the agent by hand and for tests.
 - `packages/openarena`: the sample package.
 - `install.sh` and `tests/install/run.sh`: the installer and its test, in POSIX sh.
+- `Makefile` down to its `include` line and `mk/`: copied from the CI standard, the same in every repository. They keep the standard's header. Change gspawn's own targets below the `include` line only.
 
 ## Rules that are easy to get wrong
 

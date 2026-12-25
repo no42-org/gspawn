@@ -508,13 +508,13 @@ It needs `shellcheck` and no Docker.
 | Target | Needs | What it does |
 | --- | --- | --- |
 | `make dist` | Docker that runs `linux/amd64` and `linux/arm64` | Writes the whole release to `dist/`: an archive for each of `x86_64` and `aarch64`, `install.sh` and `SHA256SUMS`. |
-| `make dist-archive` | Docker | Builds a static musl `gspawn` for `DIST_ARCH` in a `rust:1.99.1-alpine` container and writes its archive to `dist/`. `DIST_ARCH` is `x86_64` or `aarch64` and defaults to the host's architecture. |
+| `make dist-archive` | Docker | Builds a static musl `gspawn` for `DIST_ARCH` in a Rust Alpine container, with the Rust release that `rust-toolchain.toml` names, and writes its archive to `dist/`. `DIST_ARCH` is `x86_64` or `aarch64` and defaults to the host's architecture. |
 | `make dist-sums` | Docker, an archive in `dist/` | Writes `install.sh` with its version and `SHA256SUMS` over the archives and `install.sh` to `dist/`. It removes every other file from `dist/` first. |
 | `make images` | Docker | Builds the OpenArena image `ghcr.io/no42-org/gspawn-openarena:1`. |
 | `make image-publish` | Docker, a sign-in to `ghcr.io` | Pushes the OpenArena image for `linux/amd64`. It refuses when the tag is already in the registry, and builds nothing then. The `package` workflow runs it. |
 | `make integration` | Linux with Docker, host networking | Runs `images`, then `integration-tests`. |
 | `make integration-tests` | Docker, the image from `make images`, host networking | Runs the integration tests with cargo and nothing else. |
-| `make integration-linux` | Docker on any host, such as OrbStack or Docker Desktop | Builds the image on the host, then runs `make integration-tests` in a `rust:1.99.1` container that shares the Docker daemon's network. The repository is mounted at the same path inside. |
+| `make integration-linux` | Docker on any host, such as OrbStack or Docker Desktop | Builds the image on the host, then runs `make integration-tests` in a Rust container that shares the Docker daemon's network. The repository is mounted at the same path inside. |
 | `make install-test` | Linux with systemd, Docker and `sudo` | Writes the release for the host's architecture to `dist/` with `dist-archive` and `dist-sums`, installs it with `install.sh`, and drives `gspawn up`, `status` and `down` through the installed service. It changes the machine it runs on, so it is meant for CI. |
 | `make msrv` | `rustup` | Builds on the minimum Rust version. |
 | `make schema` | | Regenerates the JSON Schema. |

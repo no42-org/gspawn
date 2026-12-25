@@ -1,0 +1,65 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+#
+# Every push to main passes the gates, builds the release files and refreshes the rolling
+# prerelease `preview` with them. Set the repository variable PREVIEW_RELEASE to false to
+# keep the build and drop the prerelease.
+name: preview
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    # A job-level call reads gates.yml from this commit. So the risk of the ./ form,
+    # running an action that an earlier step cloned into the workspace, does not apply.
+    # actionlint rejects the $/ form.
+    uses: ./.github/workflows/gates.yml  # zizmor: ignore[self-repository]
+    # A reusable workflow sees no secret unless the caller hands it over, and zizmor flags `inherit`.
+    secrets:
+      MISE_GITHUB_TOKEN: ${{ secrets.MISE_GITHUB_TOKEN }}
+    with:
+      commit-range: ${{ format('{0}..{1}', github.event.before, github.sha) }}
+  dist:
+    needs: gates
+    uses: ./.github/workflows/dist.yml  # zizmor: ignore[self-repository]
+  preview:
+    needs: dist
+    if: vars.PREVIEW_RELEASE != 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write  # moves the preview tag and replaces the files of the prerelease
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - name: Refresh rolling preview prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="Unstable build from main @ ${GITHUB_SHA:0:7}. Not a supported release."
+          if ! gh release view preview >/dev/null 2>&1; then
+            gh release create preview --prerelease --target "$GITHUB_SHA" --title "Preview (main)" --notes "$notes"
+            gh release upload preview dist/*
+            exit 0
+          fi
+          # Updated in place, never deleted: a run cancelled by a newer push leaves the previous preview standing.
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/preview" -f sha="$GITHUB_SHA" -F force=true >/dev/null \
+            || gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/preview -f sha="$GITHUB_SHA" >/dev/null
+          gh release edit preview --notes "$notes"
+          gh release upload preview --clobber dist/*
+          # The file names carry the version, so the files of an earlier version stay behind unless removed.
+          gh release view preview --json assets --jq '.assets[].name' | while read -r a; do
+            [ -f "dist/$a" ] || gh release delete-asset preview "$a" --yes
+          done

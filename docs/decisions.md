@@ -72,6 +72,13 @@ The release differs from the standard in three ways, all because of the installe
   The standard builds everything in one job with `make release-build`, which would build `aarch64` under emulation.
 - The signature is on `SHA256SUMS`, and `SHA256SUMS` does not list the SBOM.
 
+Two more differences come from code scanning:
+
+- An action pinned by commit installs mise.
+  The standard pipes the installer from `mise.run` into a shell, and no hash pins that script.
+- CodeQL also runs on pull requests, and it scans the code that ships.
+  It leaves out `cfg(test)` code and the integration tests, whose sample passwords it reported as hard-coded secrets.
+
 There is no container image of the agent, so the image steps of the standard do not apply.
 The OpenArena sample image keeps its own workflow, started by hand.
 

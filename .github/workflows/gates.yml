@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 env:
-  MISE_VERSION: v2026.10.8
+  MISE_VERSION: 2026.10.8
   MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS: go,node,rust
 
 jobs:
@@ -35,12 +35,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Install mise
-        # The installer is pinned by MISE_VERSION and verifies the binary's sha256 before running it.
-        run: | # nosemgrep: yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell
-          curl -fsSL https://mise.run | MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+      # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28  # v5.7.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          install: false  # make setup installs the tools
+          cache: false  # the job caches the tools together with the build
       - name: Cache paths
         id: cache-info
         run: |
@@ -113,12 +113,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Install mise
-        # The installer is pinned by MISE_VERSION and verifies the binary's sha256 before running it.
-        run: | # nosemgrep: yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell
-          curl -fsSL https://mise.run | MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+      # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28  # v5.7.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          install: false  # make setup installs the tools
+          cache: false  # the job caches the tools together with the build
       # The same cache as check: the cargo tools compile for minutes on a cold runner.
       - name: Cache paths
         id: cache-info

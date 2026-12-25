@@ -1081,6 +1081,9 @@ The version check does not catch such a break, because it compares majors only.
 - New optional member `registry_logins` of `welcome`, a list of the new type `RegistryLogin` with the members `registry`, `username` and `password`.
 - An agent older than 0.6 ignores the member and pulls without a login.
   A broker reads `hello.protocol` to know which agent it has.
+- The agent of release 0.1.0 speaks 0.6 and reads `"registry_logins": null` as an empty list, and a member left out of a login as empty.
+  Later agents speak 0.6 too and refuse such a `welcome`.
+  `hello.protocol` does not tell the two apart, so a broker sends a list and all three members.
 
 ## Changes in 0.5
 

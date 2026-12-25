@@ -1,0 +1,13 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Build output and the dependencies cargo downloaded, none of it committed"
+paths = ['''^target/''']
+
+[[allowlists]]
+description = "The sample credential of the enrollment reply in docs/protocol.md and its wire test"
+regexes = ['''^Zq8rX2vLk9TnWb4YcHs7JmPd3FgA6eRu$''']

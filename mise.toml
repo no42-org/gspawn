@@ -1,0 +1,19 @@
+# Tools outside any ecosystem, installed by make setup through mise. One tool per line, an exact version.
+# A trailing '# <ecosystem> [<ecosystem>...]' comment marks a line only those ecosystems need; untagged lines are common.
+# The versions here are initial pins: Renovate bumps them in each repository and in this file.
+[tools]
+actionlint = "1.7.12"
+zizmor = "1.33.1"
+gitleaks = "8.30.1"
+semgrep = "1.189.0"
+docker-cli = "29.10.2"
+cargo-binstall = "1.30.0" # rust
+"cargo:cargo-audit" = "0.23.0" # rust
+"cargo:cargo-nextest" = "0.9.152" # rust
+"cargo:cargo-cyclonedx" = "0.5.10" # rust
+uv = "0.13.15"
+trivy = "0.77.0"
+syft = "1.57.2"
+cosign = "3.1.6"
+# gspawn's own: lints install.sh and its test.
+shellcheck = "0.12.0"

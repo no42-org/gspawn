@@ -53,9 +53,10 @@ fn parse_meminfo_total(meminfo: &str) -> u64 {
 
 #[cfg(not(target_os = "linux"))]
 fn total_memory() -> u64 {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    sys.total_memory()
+    sysinfo::System::new().map_or(0, |mut sys| {
+        sys.refresh_memory();
+        sys.total_memory()
+    })
 }
 
 #[cfg(test)]

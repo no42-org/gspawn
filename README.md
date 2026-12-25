@@ -86,8 +86,8 @@ The script checks the box first and installs nothing when a check fails:
 
 It checks the archive against the release's `SHA256SUMS` before it unpacks it.
 
-To install from a mirror on the LAN, copy the four files of a release into one directory of a web server with HTTPS.
-The four files are the two archives, `install.sh` and `SHA256SUMS`.
+To install from a mirror on the LAN, copy four files of a release into one directory of a web server with HTTPS.
+They are the two archives, `install.sh` and `SHA256SUMS`.
 Point `GSPAWN_RELEASE_URL` at that directory:
 
 ```sh

@@ -489,24 +489,26 @@
       "type": "string"
     },
     "RegistryLogin": {
-      "description": "A login for one registry host, as `docker login` would take it.\nThe agent uses a login only when all three members are there and not empty.\nA member left out reads as empty.",
+      "description": "A login for one registry host, as `docker login` would take it.\nThe agent uses a login only when no member is empty.",
       "properties": {
         "password": {
-          "default": "",
           "description": "The password, as `docker login` takes it. A registry token goes here.",
           "type": "string"
         },
         "registry": {
-          "default": "",
           "description": "The registry host, with a port when it has one: `registry.example.org:5000`.",
           "type": "string"
         },
         "username": {
-          "default": "",
           "description": "The user name, as `docker login` takes it.",
           "type": "string"
         }
       },
+      "required": [
+        "registry",
+        "username",
+        "password"
+      ],
       "type": "object"
     },
     "Reply": {
@@ -1125,7 +1127,7 @@
           "description": "The protocol version the broker speaks. A 0.1 broker leaves it out."
         },
         "registry_logins": {
-          "description": "The registry logins the agent uses to pull images. Left out on the wire when empty.\n`null` reads as an empty list.",
+          "description": "The registry logins the agent uses to pull images. Left out on the wire when empty.",
           "items": {
             "$ref": "#/$defs/RegistryLogin"
           },

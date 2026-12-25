@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -34,33 +34,19 @@ pub struct Welcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ProtocolVersion>,
     /// The registry logins the agent uses to pull images. Left out on the wire when empty.
-    /// `null` reads as an empty list.
-    #[serde(
-        default,
-        deserialize_with = "null_as_empty",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registry_logins: Vec<RegistryLogin>,
 }
 
-/// Reads `null` as an empty list.
-fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<RegistryLogin>, D::Error> {
-    Ok(Option::deserialize(d)?.unwrap_or_default())
-}
-
 /// A login for one registry host, as `docker login` would take it.
-/// The agent uses a login only when all three members are there and not empty.
-/// A member left out reads as empty.
+/// The agent uses a login only when no member is empty.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RegistryLogin {
     /// The registry host, with a port when it has one: `registry.example.org:5000`.
-    #[serde(default)]
     pub registry: String,
     /// The user name, as `docker login` takes it.
-    #[serde(default)]
     pub username: String,
     /// The password, as `docker login` takes it. A registry token goes here.
-    #[serde(default)]
     pub password: String,
 }
 
@@ -501,30 +487,22 @@ mod tests {
     }
 
     #[test]
-    fn a_welcome_with_null_logins_reads_as_none() {
+    fn null_logins_make_a_bad_welcome() {
         assert_eq!(
-            BrokerMessage::parse(r#"{"type":"welcome","registry_logins":null}"#).unwrap(),
-            BrokerMessage::Welcome(Welcome {
-                protocol: None,
-                registry_logins: vec![]
-            })
+            BrokerMessage::parse(r#"{"type":"welcome","registry_logins":null}"#),
+            Err(Unreadable::Drop("a welcome with a bad member".into()))
         );
     }
 
     #[test]
-    fn a_login_without_a_member_reads_it_as_empty() {
+    fn a_login_without_a_member_makes_a_bad_welcome() {
         for missing in ["registry", "username", "password"] {
             let mut login = json!({"registry": "r.example.org", "username": "u", "password": "p"});
             login.as_object_mut().unwrap().remove(missing);
-            let frame = json!({"type": "welcome", "registry_logins": [login]}).to_string();
-            let Ok(BrokerMessage::Welcome(welcome)) = BrokerMessage::parse(&frame) else {
-                panic!("not read as a welcome without {missing}");
-            };
-            let read = &welcome.registry_logins[0];
-            let members = [&read.registry, &read.username, &read.password];
+            let frame = json!({"type": "welcome", "registry_logins": [login]});
             assert_eq!(
-                members.iter().filter(|m| m.is_empty()).count(),
-                1,
+                BrokerMessage::parse(&frame.to_string()),
+                Err(Unreadable::Drop("a welcome with a bad member".into())),
                 "{missing}"
             );
         }

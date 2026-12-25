@@ -85,9 +85,9 @@ To publish a new image:
 1. Change the tag of `IMAGE_OPENARENA` in the Makefile in a pull request, and merge it.
 2. Start the `package` workflow: `gh workflow run package.yml --ref main`.
 
-The first push creates the package in `ghcr.io/no42-org`, and it is private then.
-An owner of the organisation sets it to public once, in the settings of the package.
-Boxes can pull it without a login only after that.
+The first push of a new package name creates the package in `ghcr.io/no42-org`.
+Check its visibility in the settings of the package after that push.
+Boxes can pull it without a login only when it is public.
 
 ## A mirror on the LAN
 

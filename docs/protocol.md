@@ -130,7 +130,6 @@ The agent compares it as text, without case.
 The agent uses the first 16 logins and ignores the rest.
 It ignores a login with an invalid `registry`, an empty `username` or an empty `password`.
 It also ignores a login with a text longer than 4096 bytes.
-A login that lacks a member reads as if that member were empty, so the agent ignores it.
 The other logins of the `welcome` still hold.
 When two logins name the same host, the first wins.
 These limits are the agent's.

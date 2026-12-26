@@ -85,7 +85,7 @@ jobs:
         # The tag job made sure that the tag names this version.
         run: echo "VERSION=$(make -s print-CRATE_VERSION)" >> "$GITHUB_ENV"
       - run: make sbom
-      - uses: no42-org/blitsbom@18c74df8b35e65a857a18fbe0b6ee811d68ddcd6  # v0.9.1
+      - uses: no42-org/blitsbom@f5be9a1865dc86fbf29f8b66d81fdd370b848831  # v0.9.3
         with:
           sbom: dist/gspawn-${{ env.VERSION }}.cdx.json
           output: dist/gspawn-${{ env.VERSION }}-sbom.html

@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "gspawn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "bollard",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "gspawn-devbroker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "gspawn-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars",
  "serde",

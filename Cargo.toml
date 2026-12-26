@@ -6,7 +6,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -37,4 +37,4 @@ rand = "0.10.5"
 # The Unix socket only: no TLS, no HTTP.
 bollard = { version = "0.22.0", default-features = false, features = ["pipe"] }
 gcon = { git = "https://github.com/no42-org/gcon", rev = "ab0c531c3e56cea3f37657351f7b817f86c09a48", default-features = false, features = ["quake"] }
-gspawn-protocol = { version = "0.1.0", path = "crates/gspawn-protocol" }
+gspawn-protocol = { version = "0.2.0", path = "crates/gspawn-protocol" }

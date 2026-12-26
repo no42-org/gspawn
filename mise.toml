@@ -13,7 +13,7 @@ cargo-binstall = "1.31.0" # rust
 "cargo:cargo-cyclonedx" = "0.5.10" # rust
 uv = "0.13.15"
 trivy = "0.77.0"
-syft = "1.57.2"
+syft = "1.58.0"
 cosign = "3.1.7"
 # gspawn's own: lints install.sh and its test.
 shellcheck = "0.12.0"

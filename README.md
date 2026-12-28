@@ -18,7 +18,7 @@ OpenArena ships as the sample package.
 
 The agent does this today:
 
-- enrolls with a one-time token
+- enrolls by a link its owner approves in a browser, or with a one-time token
 - keeps a reconnecting WebSocket link with ping and silence detection, over TLS with the system roots or a private CA
 - starts, stops and watches game servers from packages, each under a name the broker picks, and reports each state change as an event
 - runs console commands and reads the status of a ready server
@@ -62,7 +62,17 @@ curl -fsSL https://github.com/no42-org/gspawn/releases/latest/download/install.s
 
 The script installs `/usr/local/bin/gspawn` and `/etc/systemd/system/gspawn.service`.
 It does not enable the service.
-Its last line is the `gspawn up` command to run next.
+Its last line is the `gspawn up` command to run next:
+
+```sh
+sudo gspawn up --broker <broker-url> --registry <prefix>
+```
+
+`gspawn up` prints a link and waits.
+Open the link in any browser, check that the page shows the code of the terminal, and approve the box.
+The command then finishes by itself and starts the service.
+
+A box without a person in front of it enrolls with a one-time token from the broker.
 Read the token into `GSPAWN_TOKEN` first:
 
 ```sh
@@ -153,34 +163,53 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    The broker puts that address into the upload URL, so do not listen on `0.0.0.0`.
 
 3. Enroll the box in the first terminal.
-   `read` waits for the token, so type `t0ken` and press Enter.
 
    ```sh
-   read -r GSPAWN_TOKEN && export GSPAWN_TOKEN
-   sudo --preserve-env=GSPAWN_TOKEN gspawn up --broker http://127.0.0.1:8787 --insecure --registry ghcr.io/no42-org
+   sudo gspawn up --broker http://127.0.0.1:8787 --insecure --registry ghcr.io/no42-org
    ```
+
+   It prints a link and waits, with a code of its own each time:
+
+   ```text
+
+   To link this box, open:
+       http://127.0.0.1:8787/link/KDWP-TRXM
+   Check that the page shows the code KDWP-TRXM.
+   Waiting for approval...
+   ```
+
+   The dev broker has no page behind the link.
+   It prints a `link request` line with the code and the facts of the box.
+   Approve the box at its prompt in the second terminal, with the code of your terminal:
+
+   ```text
+   approve KDWP-TRXM demo-box
+   ```
+
+   To enroll with the token instead, set `GSPAWN_TOKEN` as [Install](#install) says and type `t0ken`.
 
    With the broker on another machine, put its address into `--broker`.
    `--insecure` allows the plain `http` URL of the dev broker.
-   Over `http` to another machine the token travels in plain text, which is fine for the placeholder only.
+   Over `http` to another machine the credential travels in plain text, which is fine for a test only.
    `--registry` names the prefix the box trusts.
 
    `gspawn up` writes the config file `/etc/gspawn/agent.toml`.
    It refuses to replace a file that exists.
    It creates the file's directory with mode 0700 when it is missing.
-   It checks that it can write the file before it sends the token, so a bad path does not use the token up.
+   It checks that it can write the file before it contacts the broker, so a bad path does not use a token up.
    Then it starts the `gspawn` service.
 
    Expected output in the first terminal:
 
    ```text
-   enrolled as agent-1, service started
+
+   Linked to dev as "demo-box". Service started.
    ```
 
-   The broker terminal prints `enrolled agent-1`, and then this line when the service connects:
+   The broker terminal prints `approved KDWP-TRXM` and `enrolled agent-1`, and then this line when the service connects:
 
    ```text
-   connected agent-1 (agent 0.1.0, protocol 0.6, x86_64, 2 cores, 4112908288 bytes of memory)
+   connected agent-1 (agent 0.3.0, protocol 0.7, x86_64, 2 cores, 4112908288 bytes of memory)
    ```
 
 4. Check the agent in the first terminal.
@@ -193,10 +222,10 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
 
    ```text
    agent id    agent-1
-   version     0.1.0
+   version     0.3.0
    pid         4242
    broker      http://127.0.0.1:8787/
-   link        connected for 12 s, protocol 0.6
+   link        connected for 12 s, protocol 0.7
    registries  ghcr.io/no42-org
    servers     0
    ```
@@ -363,6 +392,8 @@ After `sudo systemctl restart gspawn`, it finds the running servers again and th
 | Command | Effect |
 | --- | --- |
 | `agents` | List the connected agents. |
+| `approve <code> [box-name]` | Approve the account link with this code, for the account `dev`. The box gets its host name when no name is given. |
+| `reject <code>` | Reject the account link with this code. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
 | `spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]... [--lifetime <secs>]` | Start a server named `<name>`. `package` is a package name, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. The agent stops the server after `--lifetime` seconds, 60 to 604800, or after 12 hours. |
 | `stop <agent_id> <name>` | Stop a server. |
@@ -397,6 +428,9 @@ It also refuses while the status file in the state directory names an agent that
 `--max-servers` sets how many game servers run at once, one per core by default.
 It stores the `--ca-cert` path as an absolute path, so `gspawn run` works from any directory.
 It reads the token from `GSPAWN_TOKEN` when `--token` is absent.
+Without either it prints a link to approve in a browser, and waits until the link expires.
+Ctrl-C ends the wait and leaves nothing behind.
+An empty token is an error.
 Prefer `GSPAWN_TOKEN` on a shared box.
 A `--token` argument shows up in `ps` output and in your shell history.
 The default config path is `/etc/gspawn/agent.toml`.
@@ -404,7 +438,7 @@ The default config path is `/etc/gspawn/agent.toml`.
 `gspawn up` also starts the agent as a systemd service, when it can.
 It does so when `--config` and `--state-dir` are both the defaults and `/etc/systemd/system/gspawn.service` exists.
 The unit file is `packaging/gspawn.service`.
-It then runs `systemctl enable --now gspawn` and prints `enrolled as <id>, service started`.
+It then runs `systemctl enable --now gspawn` and prints `enrolled as <id>, service started`, or `Linked to <account> as "<box>". Service started.` after a link.
 When the start fails, `gspawn up` still keeps the config file.
 It prints the reason and `gspawn: start it with: systemctl enable --now gspawn` to stderr, and exits with status 1.
 
@@ -424,10 +458,10 @@ Pass `--state-dir <dir>` when the agent uses another directory than `/var/lib/gs
 
 ```text
 agent id    agent-1
-version     0.1.0
+version     0.3.0
 pid         4242
 broker      https://broker.example.org/
-link        connected for 3 m, protocol 0.6
+link        connected for 3 m, protocol 0.7
 registries  registry.example.org/games (login), ghcr.io/no42-org
 servers     1
   match-7  openarena:1  ready  27960

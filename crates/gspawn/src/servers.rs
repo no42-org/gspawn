@@ -725,7 +725,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             self.check_limit(&table)?;
         }
         // The lifetime counts from now.
-        let deadline = unix_now() + u64::from(spawn.lifetime_secs());
+        let deadline = match spawn.lifetime_secs() {
+            0 => None,
+            secs => Some(unix_now() + u64::from(secs)),
+        };
         let record = Record {
             server: Server {
                 spec: spawn.spec(),
@@ -745,7 +748,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             password: Alphanumeric.sample_string(&mut rand::rng(), 24),
             container_id: None,
             stop_asked: None,
-            deadline: Some(deadline),
+            deadline,
             package: None,
             config: Some(spawn.config.clone()),
         };

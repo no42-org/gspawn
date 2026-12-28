@@ -19,7 +19,7 @@ pub struct ServerSpec {
     /// The game settings the broker chose. Left out when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
-    /// The longest the server lives, in seconds from the spawn.
+    /// The longest the server lives, in seconds from the spawn. 0 means no end.
     /// The agent fills in the default, so every server it manages has one.
     /// Left out for an `unmanaged` server without a record.
     /// An `unmanaged` server has no limit, even when its spec holds one.

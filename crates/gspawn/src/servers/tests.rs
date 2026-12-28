@@ -3671,6 +3671,27 @@ async fn a_new_server_has_a_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_server_without_an_end_outlives_every_lifetime() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_lifetime("k1", 0)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    assert_eq!(rig.record("k1").deadline, None);
+    tokio::time::sleep(Duration::from_secs(604_800 + 60)).await;
+    assert!(rig.quiet(), "the server still runs");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_without_an_end_has_none_after_a_restart() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_lifetime("k1", 0)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    let list = rig.reopen().await;
+    assert_eq!(list[0].spec.max_lifetime_secs, Some(0));
+    tokio::time::sleep(Duration::from_secs(604_800 + 60)).await;
+    assert!(rig.quiet(), "the server still runs");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_ready_server_ends_at_its_lifetime() {
     let mut rig = Rig::new().await;
     lifetime_stopping(&mut rig, "k1").await;

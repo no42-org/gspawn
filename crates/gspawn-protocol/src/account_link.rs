@@ -58,8 +58,8 @@ pub struct AccountLinkPoll {
 pub enum AccountLinkState {
     /// The owner has not decided yet.
     Pending,
-    /// The box is linked. Until the agent connects or the link expires, each poll answers with
-    /// a new credential, and the one before stops working.
+    /// The box is linked. Until the agent connects, each poll answers with a new credential,
+    /// and the one before stops working.
     Approved {
         enrollment: EnrollResponse,
         /// The name of the account the box belongs to now.
@@ -69,7 +69,7 @@ pub enum AccountLinkState {
     },
     /// The owner refused.
     Rejected,
-    /// The time is over, or the broker does not know the poll secret.
+    /// The time is over without a decision, or the broker does not know the poll secret.
     Expired,
 }
 

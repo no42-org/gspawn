@@ -125,7 +125,7 @@ The broker answers `200` with an `AccountLinkState` body.
 | `pending` | The owner has not decided yet. |
 | `approved` | The box is linked. `enrollment` is an `EnrollResponse`, `account` names the account and `box_name` the box in it. |
 | `rejected` | The owner refused. |
-| `expired` | The time is over, or the broker does not know the poll secret. |
+| `expired` | The time is over without a decision, or the broker does not know the poll secret. |
 
 ```json
 {
@@ -137,9 +137,13 @@ The broker answers `200` with an `AccountLinkState` body.
 ```
 
 An `approved` answer can get lost, and the agent then polls again.
-Until the agent connects or the link expires, the broker answers each poll with the same agent ID and a new credential.
+Until the agent connects, the broker answers each poll with the same agent ID and a new credential.
 The credential before stops working.
-After that the state is `expired`.
+Once the agent has connected, the state is `expired`.
+
+`expires_in_secs` limits the decision, not its collection.
+The agent's last poll reaches the broker after the time is over, because the agent's clock starts later.
+So the broker takes no decision after that time, and keeps one that was made in time for another 90 seconds.
 
 Every other answer to a poll, and none at all, counts as a broker that is away for a moment.
 The agent polls again until the time is over, with a last poll at the very end.
@@ -1110,6 +1114,8 @@ A broker must in turn protect the agents.
 Account links add duties of their own.
 
 - Let a link expire after a few minutes, and let it work once.
+- Keep a decision for the agent for 90 seconds after the link expired.
+  Otherwise the page says that a box is linked, and the box never learns it.
 - Opening the page changes nothing.
   Only an explicit approval by a signed-in person links the box, and the page shows the code and the box.
   Otherwise a stranger could send someone a link for a box of their own.

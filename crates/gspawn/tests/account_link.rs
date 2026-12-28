@@ -244,6 +244,23 @@ async fn an_approval_in_the_last_seconds_counts() {
 }
 
 #[tokio::test]
+async fn an_approval_after_the_last_regular_poll_reaches_the_agent() {
+    let broker = DevBroker::start(DevBrokerOptions {
+        account_link_lifetime: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (task, invitation) = linking(broker.addr());
+    let code = invitation.await.unwrap().code;
+    // The broker's clock started before the agent's, so the agent's last poll comes after the
+    // time to decide is over.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(broker.approve_link(&code, "ronny", None));
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn names_from_the_broker_are_printable() {
     let answer = APPROVED
         .replace("ronny", r"a\u001b[2J")

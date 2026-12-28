@@ -21,6 +21,11 @@ const CODE_LETTERS: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
 
 const POLL_INTERVAL_SECS: u32 = 1;
 
+/// How long a decision stays there for the agent after the time to decide is over.
+/// The agent's last poll comes late: its clock starts after the broker's, and a poll may take
+/// 10 seconds.
+const COLLECT_WITHIN: Duration = Duration::from_secs(90);
+
 pub(crate) struct AccountLinks {
     lifetime: Duration,
     events: broadcast::Sender<BrokerEvent>,
@@ -31,6 +36,7 @@ struct Link {
     hostname: String,
     code: String,
     poll_secret: String,
+    /// When the time to decide is over.
     expires: Instant,
     decision: Decision,
 }
@@ -43,6 +49,12 @@ enum Decision {
         box_name: String,
     },
     Rejected,
+}
+
+impl Link {
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
 }
 
 impl AccountLinks {
@@ -59,7 +71,7 @@ impl AccountLinks {
     fn offer(&self, base: &str, request: AccountLinkRequest) -> AccountLinkOffer {
         let code = new_code();
         let poll_secret = Alphanumeric.sample_string(&mut rand::rng(), 32);
-        self.unexpired(|links| {
+        self.with_links(|links| {
             links.push(Link {
                 hostname: request.hostname.clone(),
                 code: code.clone(),
@@ -104,7 +116,7 @@ impl AccountLinks {
 
     /// Ends the link the agent came from: it has a credential that works.
     pub(crate) fn agent_connected(&self, connected: &str) {
-        self.unexpired(|links| {
+        self.with_links(|links| {
             links.retain(|link| {
                 !matches!(&link.decision, Decision::Approved { agent_id, .. } if agent_id == connected)
             });
@@ -112,11 +124,12 @@ impl AccountLinks {
     }
 
     fn poll(&self, enrollment: &Enrollment, poll_secret: &str) -> AccountLinkState {
-        self.unexpired(|links| {
+        self.with_links(|links| {
             let Some(link) = links.iter().find(|link| link.poll_secret == poll_secret) else {
                 return AccountLinkState::Expired;
             };
             match &link.decision {
+                Decision::Waiting if link.is_expired() => AccountLinkState::Expired,
                 Decision::Waiting => AccountLinkState::Pending,
                 Decision::Rejected => AccountLinkState::Rejected,
                 // A new credential each time, because the answer before may have been lost.
@@ -135,10 +148,12 @@ impl AccountLinks {
 
     /// `decision` gets the host name of the box.
     fn decide(&self, code: &str, decision: impl FnOnce(&str) -> Decision) -> bool {
-        self.unexpired(|links| {
-            let undecided = links
-                .iter_mut()
-                .find(|link| link.code == code && matches!(link.decision, Decision::Waiting));
+        self.with_links(|links| {
+            let undecided = links.iter_mut().find(|link| {
+                link.code == code
+                    && matches!(link.decision, Decision::Waiting)
+                    && !link.is_expired()
+            });
             match undecided {
                 Some(link) => {
                     link.decision = decision(&link.hostname);
@@ -149,11 +164,10 @@ impl AccountLinks {
         })
     }
 
-    /// Runs `work` on the links whose time is not over.
-    fn unexpired<T>(&self, work: impl FnOnce(&mut Vec<Link>) -> T) -> T {
+    /// Runs `work` on the links an agent may still ask for.
+    fn with_links<T>(&self, work: impl FnOnce(&mut Vec<Link>) -> T) -> T {
         let mut links = self.open.lock().unwrap();
-        let now = Instant::now();
-        links.retain(|link| now < link.expires);
+        links.retain(|link| link.expires.elapsed() < COLLECT_WITHIN);
         work(&mut links)
     }
 }

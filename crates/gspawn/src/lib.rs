@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod artifacts;
 pub mod beneath;
+mod broker_http;
 pub mod config;
 pub mod console;
 pub mod containers;

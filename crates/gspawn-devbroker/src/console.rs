@@ -30,6 +30,10 @@ const HELP: &str = "commands:
   upload <agent_id> <name> <artifact>
                      have the agent send one of those files to this broker.
                      Needs --uploads
+  approve <code> [box-name]
+                     link the box that shows <code> to the account dev,
+                     under its host name if no name is given
+  reject <code>      refuse the box that shows <code>
   help               show this text";
 
 /// The longest single piece of agent text shown, in characters.
@@ -95,6 +99,14 @@ impl Describer {
     pub fn describe(&mut self, event: &BrokerEvent) -> String {
         match event {
             BrokerEvent::Enrolled { agent_id } => format!("enrolled {agent_id}"),
+            BrokerEvent::AccountLinkRequested { code, request } => format!(
+                "link request {code} from {} (agent {}, {}, {} cores, {} bytes of memory)",
+                shown(&request.hostname),
+                shown(&request.agent_version),
+                shown(&request.arch),
+                request.cores,
+                request.memory_bytes
+            ),
             BrokerEvent::Connected { hello } => format!(
                 "connected {} (agent {}, protocol {}, {}, {} cores, {} bytes of memory)",
                 hello.agent_id,
@@ -228,6 +240,12 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
             agents if agents.is_empty() => "no agents connected".into(),
             agents => agents.join("\n"),
         },
+        ["approve", code, box_name @ ..] if box_name.len() < 2 => decided(
+            broker.approve_link(code, "dev", box_name.first().copied()),
+            "approved",
+            code,
+        ),
+        ["reject", code] => decided(broker.reject_link(code), "rejected", code),
         ["list", agent_id] => ask(broker, agent_id, Call::List).await,
         ["spawn", agent_id, name, package, path, options @ ..] => {
             let Some((settings, max_lifetime_secs)) = spawn_options(options) else {
@@ -333,6 +351,15 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
             ask(broker, agent_id, call).await
         }
         _ => HELP.into(),
+    }
+}
+
+/// What a decision about an account link prints. `done` is false when no request has the code.
+fn decided(done: bool, decision: &str, code: &str) -> String {
+    if done {
+        format!("{decision} {code}")
+    } else {
+        format!("no open link request with code {code}")
     }
 }
 

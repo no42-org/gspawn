@@ -210,7 +210,7 @@ pub(crate) async fn connect(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let App { shared, stop } = app;
+    let App { shared, stop, .. } = app;
     let agent_id = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -236,7 +236,7 @@ async fn run_connection(
     tokio::select! {
         biased;
         _ = stop.wait_for(|stopped| *stopped) => {}
-        _ = converse(sessions, &mut socket, &agent_id, &mut conn_id) => {}
+        _ = converse(&shared, &mut socket, &agent_id, &mut conn_id) => {}
     }
     let Some(conn_id) = conn_id else { return };
     let mut state = sessions.state();
@@ -268,14 +268,16 @@ async fn reject(sessions: &Sessions, socket: &mut WebSocket, reason: CloseReason
 /// The agent is registered before the welcome goes out,
 /// so a request made as soon as the agent has the welcome finds it.
 async fn converse(
-    sessions: &Sessions,
+    shared: &Shared,
     socket: &mut WebSocket,
     agent_id: &str,
     conn_id: &mut Option<u64>,
 ) {
+    let sessions = &shared.sessions;
     let Some(hello) = accept_hello(sessions, socket, agent_id).await else {
         return;
     };
+    shared.account_links.agent_connected(agent_id);
     let (tx, mut rx) = mpsc::unbounded_channel();
     {
         let mut state = sessions.state();

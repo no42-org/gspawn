@@ -12,9 +12,9 @@ use gspawn_devbroker::console::command;
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, RequestError, TlsFiles};
 use gspawn_protocol::{
-    AgentMessage, BrokerMessage, Call, CloseReason, ErrorCode, Event, Outcome, PROTOCOL_VERSION,
-    ProtocolError, ProtocolVersion, RegistryLogin, Reply, ReplyBody, Request, Server, ServerSpec,
-    ServerState, ServerStatus, Spawn, Welcome,
+    AccountLinkOffer, AccountLinkState, AgentMessage, BrokerMessage, Call, CloseReason, ErrorCode,
+    Event, Outcome, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RegistryLogin, Reply,
+    ReplyBody, Request, Server, ServerSpec, ServerState, ServerStatus, Spawn, Welcome,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -990,4 +990,160 @@ async fn the_upload_url_is_https_when_the_broker_serves_tls() {
     let url = broker.upload_url("s-1", "server.log").unwrap();
     let base = format!("http://{}/uploads/", broker.addr());
     assert!(url.as_str().starts_with(&base), "{}", url.as_str());
+}
+
+async fn start_with_link_lifetime(lifetime: Duration) -> DevBroker {
+    DevBroker::start(DevBrokerOptions {
+        account_link_lifetime: lifetime,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+/// Asks for an account link as the box `scummbar`.
+async fn ask_for_link(addr: SocketAddr) -> AccountLinkOffer {
+    let response = client()
+        .post(format!("http://{addr}/link"))
+        .json(
+            &json!({"hostname": "scummbar", "arch": "x86_64", "cores": 2,
+                      "memory_bytes": 1 << 30, "agent_version": "0.3.0"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+async fn poll_link(addr: SocketAddr, poll_secret: &str) -> AccountLinkState {
+    let response = client()
+        .post(format!("http://{addr}/link/poll"))
+        .json(&json!({ "poll_secret": poll_secret }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+/// Polls an approved link and returns (agent_id, credential).
+async fn poll_enrollment(addr: SocketAddr, poll_secret: &str) -> (String, String) {
+    match poll_link(addr, poll_secret).await {
+        AccountLinkState::Approved { enrollment, .. } => {
+            (enrollment.agent_id, enrollment.credential)
+        }
+        other => panic!("expected an approved link, got {other:?}"),
+    }
+}
+
+fn is_link_code(code: &str) -> bool {
+    let consonants =
+        |part: &str| part.len() == 4 && part.chars().all(|c| "BCDFGHJKLMNPQRSTVWXZ".contains(c));
+    code.split_once('-')
+        .is_some_and(|(a, b)| consonants(a) && consonants(b))
+}
+
+#[tokio::test]
+async fn an_account_link_is_pending_until_it_is_approved() {
+    let broker = start().await;
+    let addr = broker.addr();
+    let mut events = broker.events();
+    let offer = ask_for_link(addr).await;
+    assert!(is_link_code(&offer.code), "{}", offer.code);
+    assert_eq!(offer.url, format!("http://{addr}/link/{}", offer.code));
+    assert_eq!(offer.expires_in_secs, 600);
+    match next_event(&mut events).await {
+        BrokerEvent::AccountLinkRequested { code, request } => {
+            assert_eq!(
+                (code, request.hostname),
+                (offer.code.clone(), "scummbar".into())
+            );
+        }
+        other => panic!("expected a link request, got {other:?}"),
+    }
+    assert_eq!(
+        poll_link(addr, &offer.poll_secret).await,
+        AccountLinkState::Pending
+    );
+
+    assert!(broker.approve_link(&offer.code, "ronny", Some("box-1")));
+    let AccountLinkState::Approved {
+        enrollment,
+        account,
+        box_name,
+    } = poll_link(addr, &offer.poll_secret).await
+    else {
+        panic!("the link is not approved");
+    };
+    assert_eq!((account.as_str(), box_name.as_str()), ("ronny", "box-1"));
+    welcomed(addr, &enrollment.agent_id, &enrollment.credential).await;
+}
+
+#[tokio::test]
+async fn a_repeated_poll_replaces_the_credential_until_the_agent_connects() {
+    let broker = start().await;
+    let addr = broker.addr();
+    let offer = ask_for_link(addr).await;
+    assert!(broker.approve_link(&offer.code, "ronny", Some("box-1")));
+    let (first_id, first) = poll_enrollment(addr, &offer.poll_secret).await;
+    let (second_id, second) = poll_enrollment(addr, &offer.poll_secret).await;
+    assert_eq!(first_id, second_id);
+    assert_ne!(first, second);
+
+    let mut voided = connect(addr, Some(&first)).await;
+    assert_closed_with(&mut voided, CloseReason::Unauthorized).await;
+    let _agent = welcomed(addr, &second_id, &second).await;
+    assert_eq!(
+        poll_link(addr, &offer.poll_secret).await,
+        AccountLinkState::Expired
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_link_stays_rejected() {
+    let broker = start().await;
+    let offer = ask_for_link(broker.addr()).await;
+    assert!(broker.reject_link(&offer.code));
+    assert!(!broker.approve_link(&offer.code, "ronny", Some("box-1")));
+    assert_eq!(
+        poll_link(broker.addr(), &offer.poll_secret).await,
+        AccountLinkState::Rejected
+    );
+}
+
+#[tokio::test]
+async fn an_account_link_expires() {
+    let broker = start_with_link_lifetime(Duration::from_secs(1)).await;
+    let offer = ask_for_link(broker.addr()).await;
+    assert_eq!(offer.expires_in_secs, 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!broker.approve_link(&offer.code, "ronny", Some("box-1")));
+    assert_eq!(
+        poll_link(broker.addr(), &offer.poll_secret).await,
+        AccountLinkState::Expired
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_poll_secret_is_expired() {
+    let broker = start().await;
+    assert_eq!(
+        poll_link(broker.addr(), "unknown").await,
+        AccountLinkState::Expired
+    );
+}
+
+#[tokio::test]
+async fn a_box_linked_without_a_name_gets_its_host_name() {
+    let broker = start().await;
+    let offer = ask_for_link(broker.addr()).await;
+    let answer = command(&broker, &format!("approve {}", offer.code)).await;
+    assert_eq!(answer, format!("approved {}", offer.code));
+    match poll_link(broker.addr(), &offer.poll_secret).await {
+        AccountLinkState::Approved {
+            account, box_name, ..
+        } => assert_eq!((account.as_str(), box_name.as_str()), ("dev", "scummbar")),
+        other => panic!("expected an approved link, got {other:?}"),
+    }
 }

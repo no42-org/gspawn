@@ -7,13 +7,16 @@ use schemars::{SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value};
 
 use crate::{
-    AgentMessage, BrokerMessage, EnrollRefusal, EnrollRequest, EnrollResponse, PROTOCOL_VERSION,
+    AccountLinkOffer, AccountLinkPoll, AccountLinkRequest, AccountLinkState, AgentMessage,
+    BrokerMessage, EnrollRefusal, EnrollRequest, EnrollResponse, PROTOCOL_VERSION,
 };
 
 /// The JSON Schema of every message, as pretty-printed JSON with a trailing newline.
 ///
 /// The top-level definitions are `AgentMessage` and `BrokerMessage` for the WebSocket,
-/// and `EnrollRequest`, `EnrollResponse` and `EnrollRefusal` for the enrollment request.
+/// `EnrollRequest`, `EnrollResponse` and `EnrollRefusal` for the enrollment request,
+/// and `AccountLinkRequest`, `AccountLinkOffer`, `AccountLinkPoll` and `AccountLinkState`
+/// for linking a box to an account.
 /// The root member `x-protocol-version` names the protocol version the schema describes.
 /// It is deterministic, so a checked-in copy can be compared byte for byte.
 pub fn schema() -> String {
@@ -24,6 +27,10 @@ pub fn schema() -> String {
     generator.subschema_for::<EnrollRequest>();
     generator.subschema_for::<EnrollResponse>();
     generator.subschema_for::<EnrollRefusal>();
+    generator.subschema_for::<AccountLinkRequest>();
+    generator.subschema_for::<AccountLinkOffer>();
+    generator.subschema_for::<AccountLinkPoll>();
+    generator.subschema_for::<AccountLinkState>();
     let defs = generator.take_definitions(true);
 
     // serde_json maps are sorted by key (no preserve_order), so the output is stable.

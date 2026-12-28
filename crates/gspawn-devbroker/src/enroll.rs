@@ -50,8 +50,8 @@ impl Enrollment {
     }
 
     /// Issues a new agent ID and credential and emits `Enrolled` in the order of issue.
-    fn issue(&self) -> EnrollResponse {
-        let credential = Alphanumeric.sample_string(&mut rand::rng(), 32);
+    pub(crate) fn issue(&self) -> EnrollResponse {
+        let credential = new_credential();
         let mut issued = self.issued.lock().unwrap();
         issued.count += 1;
         let agent_id = format!("agent-{}", issued.count);
@@ -66,6 +66,24 @@ impl Enrollment {
             credential,
         }
     }
+
+    /// A new credential for an agent that has an ID. Every earlier one stops working.
+    pub(crate) fn reissue(&self, agent_id: &str) -> EnrollResponse {
+        let credential = new_credential();
+        let mut issued = self.issued.lock().unwrap();
+        issued.credentials.retain(|_, owner| owner != agent_id);
+        issued
+            .credentials
+            .insert(credential.clone(), agent_id.into());
+        EnrollResponse {
+            agent_id: agent_id.into(),
+            credential,
+        }
+    }
+}
+
+fn new_credential() -> String {
+    Alphanumeric.sample_string(&mut rand::rng(), 32)
 }
 
 /// The `POST /enroll` handler.

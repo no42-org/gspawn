@@ -8,6 +8,7 @@
 //! Every message is a JSON text frame.
 //! The checked-in `docs/protocol.schema.json` is generated from these types.
 
+mod account_link;
 mod agent;
 mod broker;
 mod close;
@@ -18,6 +19,7 @@ mod schema;
 mod server;
 mod version;
 
+pub use account_link::{AccountLinkOffer, AccountLinkPoll, AccountLinkRequest, AccountLinkState};
 pub use agent::{
     AgentMessage, Artifact, ErrorCode, Event, Hello, Outcome, ProtocolError, Reply, ReplyBody,
     UploadOutcome,

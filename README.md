@@ -211,7 +211,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    The broker terminal prints `approved KDWP-TRXM` and `enrolled agent-1`, and then this line when the service connects:
 
    ```text
-   connected agent-1 (agent 0.3.0, protocol 0.8, x86_64, 2 cores, 4112908288 bytes of memory)
+   connected agent-1 (agent 0.4.0, protocol 0.8, x86_64, 2 cores, 4112908288 bytes of memory)
    ```
 
 4. Check the agent in the first terminal.
@@ -224,10 +224,10 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
 
    ```text
    agent id    agent-1
-   version     0.3.0
+   version     0.4.0
    pid         4242
    broker      http://127.0.0.1:8787/
-   link        connected for 12 s, protocol 0.7
+   link        connected for 12 s, protocol 0.8
    registries  ghcr.io/no42-org
    servers     0
    ```
@@ -460,10 +460,10 @@ Pass `--state-dir <dir>` when the agent uses another directory than `/var/lib/gs
 
 ```text
 agent id    agent-1
-version     0.3.0
+version     0.4.0
 pid         4242
 broker      https://broker.example.org/
-link        connected for 3 m, protocol 0.7
+link        connected for 3 m, protocol 0.8
 registries  registry.example.org/games (login), ghcr.io/no42-org
 servers     1
   match-7  openarena:1  ready  27960

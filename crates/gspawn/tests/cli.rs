@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -12,6 +14,7 @@ use assert_cmd::assert::Assert;
 use gspawn::config::AgentConfig;
 use gspawn_devbroker::testing::TestPki;
 use gspawn_devbroker::{BrokerEvent, DevBroker, DevBrokerOptions, TlsFiles};
+use rustix::process::{Pid, Signal, kill_process};
 use tokio::sync::broadcast::Receiver;
 
 mod common;
@@ -837,4 +840,163 @@ fn down_with_docker_down_changes_nothing() {
     assert!(stderr.contains("Nothing is removed"), "{stderr}");
     assert!(config.exists());
     assert!(state.join("meta/m1.json").exists());
+}
+
+/// `gspawn up` without a token, once it waits for the approval.
+struct Linking {
+    child: Child,
+    stdout: BufReader<std::process::ChildStdout>,
+    /// What it printed so far.
+    shown: String,
+}
+
+impl Linking {
+    fn start(broker: &DevBroker, config: &Path) -> Linking {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gspawn"))
+            .env_remove("GSPAWN_TOKEN")
+            .envs(NO_DOCKER)
+            .args(["up", "--broker", &format!("http://{}", broker.addr())])
+            .args(["--insecure", "--config"])
+            .arg(config)
+            .arg("--state-dir")
+            .arg(config.with_file_name("state"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut shown = String::new();
+        while !shown.contains("Waiting for approval...") {
+            if stdout.read_line(&mut shown).unwrap() == 0 {
+                let mut stderr = String::new();
+                let mut pipe = child.stderr.take().unwrap();
+                pipe.read_to_string(&mut stderr).unwrap();
+                panic!("up ended before it waited: {shown}{stderr}");
+            }
+        }
+        Linking {
+            child,
+            stdout,
+            shown,
+        }
+    }
+
+    fn code(&self) -> String {
+        let (_, rest) = self.shown.split_once("shows the code ").unwrap();
+        rest.split_once('.').unwrap().0.into()
+    }
+
+    /// Waits for the end. Returns the status, all of stdout, and stderr.
+    fn finish(mut self) -> (ExitStatus, String, String) {
+        self.stdout.read_to_string(&mut self.shown).unwrap();
+        let mut stderr = String::new();
+        let mut pipe = self.child.stderr.take().unwrap();
+        pipe.read_to_string(&mut stderr).unwrap();
+        (self.child.wait().unwrap(), self.shown, stderr)
+    }
+}
+
+fn is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+fn no_link_requested(events: &mut Receiver<BrokerEvent>) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .all(|event| !matches!(event, BrokerEvent::AccountLinkRequested { .. }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_without_a_token_links_the_box() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    let linking = Linking::start(&broker, &path);
+    let code = linking.code();
+    assert!(broker.approve_link(&code, "dev", Some("box-1")));
+    let (status, stdout, stderr) = linking.finish();
+    assert!(status.success(), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "\nTo link this box, open:\n    http://{}/link/{code}\n\
+             Check that the page shows the code {code}.\n\
+             Waiting for approval...\n\n\
+             Linked to dev as \"box-1\". Config written to {}.\n",
+            broker.addr(),
+            path.display()
+        )
+    );
+    AgentConfig::load(&path).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_exits_1_when_the_link_is_rejected() {
+    let broker = start_broker().await;
+    let dir = tempfile::tempdir().unwrap();
+    let etc = dir.path().join("etc");
+    let linking = Linking::start(&broker, &etc.join("agent.toml"));
+    assert!(broker.reject_link(&linking.code()));
+    let (status, _, stderr) = linking.finish();
+    assert_eq!(status.code(), Some(1));
+    assert!(stderr.contains("rejected"), "{stderr}");
+    assert!(is_empty(&etc));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_leaves_nothing_behind_when_a_signal_ends_the_wait() {
+    let broker = start_broker().await;
+    for (signal, code) in [(Signal::INT, 130), (Signal::TERM, 143)] {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        let linking = Linking::start(&broker, &etc.join("agent.toml"));
+        kill_process(Pid::from_child(&linking.child), signal).unwrap();
+        let (status, _, stderr) = linking.finish();
+        assert_eq!(status.code(), Some(code), "{stderr}");
+        assert!(
+            stderr.contains("interrupted, the box is not enrolled"),
+            "{stderr}"
+        );
+        assert!(is_empty(&etc));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_with_an_empty_token_is_refused() {
+    let broker = start_broker().await;
+    let mut events = broker.events();
+    let dir = tempfile::tempdir().unwrap();
+    let out = gspawn()
+        .env("GSPAWN_TOKEN", "")
+        .args(["up", "--broker", &format!("http://{}", broker.addr())])
+        .args(["--insecure", "--config"])
+        .arg(dir.path().join("agent.toml"))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("the enrollment token is empty"), "{stderr}");
+    assert!(no_link_requested(&mut events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_checks_the_box_before_it_asks_for_a_link() {
+    let broker = start_broker().await;
+    let mut events = broker.events();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    std::fs::write(&path, "kept").unwrap();
+    let out = gspawn()
+        .args(["up", "--broker", &format!("http://{}", broker.addr())])
+        .args(["--insecure", "--config"])
+        .arg(&path)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .assert()
+        .code(1);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert!(no_link_requested(&mut events));
 }

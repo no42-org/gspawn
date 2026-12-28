@@ -271,7 +271,7 @@ impl AgentProcess {
         };
         let options = UpOptions {
             broker: format!("http://{}", broker.addr()),
-            token: "t0ken".into(),
+            token: Some("t0ken".into()),
             ca_cert: None,
             insecure: true,
             max_servers: None,
@@ -281,7 +281,10 @@ impl AgentProcess {
             config: dir.path().join("agent.toml"),
             state_dir: dir.path().join("state"),
         };
-        let config = up(&options).await.unwrap();
+        let config = up(&options, |_| panic!("a token needs no link"))
+            .await
+            .unwrap()
+            .config;
         let mut agent = AgentProcess {
             state_dir: dir.path().join("state"),
             dir,

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use gspawn::account_link::Invitation;
 use gspawn::agent::{Agent, max_servers};
 use gspawn::config::{AgentConfig, BrokerUrl};
 use gspawn::console::Rcon;
@@ -23,7 +24,7 @@ use gspawn::service::Service;
 use gspawn::status::{Link, StatusFile, agent_runs, render};
 use gspawn::store::Store;
 use gspawn::tls::Trust;
-use gspawn::up::{UpOptions, up};
+use gspawn::up::{Enrolled, UpOptions, up};
 use gspawn::uploads::{self, Uploads};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -42,9 +43,9 @@ enum Command {
         /// Broker base URL, for example https://broker.example
         #[arg(long)]
         broker: String,
-        /// One-time enrollment token
+        /// One-time enrollment token. Without it, up prints a link to open in a browser
         #[arg(long, env = "GSPAWN_TOKEN", hide_env_values = true)]
-        token: String,
+        token: Option<String>,
         /// PEM file with the CA certificate that signed the broker's certificate
         #[arg(long)]
         ca_cert: Option<PathBuf>,
@@ -144,33 +145,7 @@ async fn main() -> ExitCode {
                 config,
                 state_dir,
             };
-            match up(&options).await {
-                Ok(done) => {
-                    let written = format!(
-                        "enrolled as {}, config written to {}",
-                        done.agent_id,
-                        options.config.display()
-                    );
-                    let Some(service) = Service::managing(&options.config, &options.state_dir)
-                    else {
-                        println!("{written}");
-                        return ExitCode::SUCCESS;
-                    };
-                    match service.start() {
-                        Ok(()) => {
-                            println!("enrolled as {}, service started", done.agent_id);
-                            ExitCode::SUCCESS
-                        }
-                        Err(reason) => {
-                            println!("{written}");
-                            eprintln!("gspawn: enrolled, but the service did not start: {reason}");
-                            eprintln!("gspawn: start it with: {}", Service::START_BY_HAND);
-                            ExitCode::from(1)
-                        }
-                    }
-                }
-                Err(e) => fail(1, e),
-            }
+            up_command(options).await
         }
         Command::Run {
             config: config_path,
@@ -233,6 +208,71 @@ async fn main() -> ExitCode {
             state_dir,
         } => down_command(yes, DownOptions { config, state_dir }).await,
     }
+}
+
+/// `gspawn up`: enrolls, by token or by a link it prints, then starts the service.
+/// A signal before the box is enrolled ends it with 128 plus the signal's number.
+async fn up_command(options: UpOptions) -> ExitCode {
+    let signals = signal(SignalKind::interrupt())
+        .and_then(|interrupt| Ok((interrupt, signal(SignalKind::terminate())?)));
+    let (mut interrupt, mut terminate) = match signals {
+        Ok(signals) => signals,
+        Err(e) => return fail(1, e),
+    };
+    let interrupted = |code| fail(code, "interrupted, the box is not enrolled");
+    // `up` comes first, so an enrollment that has finished is never reported as interrupted.
+    // Dropping it removes the file it reserved.
+    let done = tokio::select! {
+        biased;
+        done = up(&options, invite) => done,
+        _ = interrupt.recv() => return interrupted(130),
+        _ = terminate.recv() => return interrupted(143),
+    };
+    let Enrolled { config, linked } = match done {
+        Ok(done) => done,
+        Err(e) => return fail(1, e),
+    };
+    let path = options.config.display();
+    let (started, written) = match linked {
+        None => {
+            let enrolled = format!("enrolled as {}", config.agent_id);
+            (
+                format!("{enrolled}, service started"),
+                format!("{enrolled}, config written to {path}"),
+            )
+        }
+        Some(to) => {
+            let linked = format!("\nLinked to {} as \"{}\".", to.account, to.box_name);
+            (
+                format!("{linked} Service started."),
+                format!("{linked} Config written to {path}."),
+            )
+        }
+    };
+    let Some(service) = Service::managing(&options.config, &options.state_dir) else {
+        println!("{written}");
+        return ExitCode::SUCCESS;
+    };
+    match service.start() {
+        Ok(()) => {
+            println!("{started}");
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            println!("{written}");
+            eprintln!("gspawn: enrolled, but the service did not start: {reason}");
+            eprintln!("gspawn: start it with: {}", Service::START_BY_HAND);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Tells the owner how to approve the link.
+fn invite(invitation: &Invitation) {
+    let Invitation { url, code } = invitation;
+    println!("\nTo link this box, open:\n    {url}");
+    println!("Check that the page shows the code {code}.");
+    println!("Waiting for approval...");
 }
 
 /// `gspawn down`: shows what it finds, asks unless `yes`, then removes it all.

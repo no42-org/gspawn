@@ -3,6 +3,25 @@
 This page records decisions that shape gspawn and that the code alone does not explain.
 Each entry says what was decided and why.
 
+## Account links (v0.3.0)
+
+### A box is linked by its broker, not by an identity provider
+
+`gspawn up` without a token asks the broker for a page, and the owner approves the box there.
+The broker decides how the owner signs in, so gspawn needs no setting for an identity provider and never holds a person's token.
+The page can also show which box asks, which the device login of an identity provider cannot.
+
+### The agent waits, and the owner clicks
+
+The agent polls until the owner decides, so nothing has to be copied from the browser to the box.
+Opening the page is not enough, because anyone can send someone a link.
+The terminal and the page show the same code for the owner to compare.
+
+### The token stays
+
+A box without a person in front of it enrolls with a token.
+An empty `GSPAWN_TOKEN` is an error and not a switch to the link, because it means that something went wrong with the token.
+
 ## Registry login, bootstrap and release (v0.1.0)
 
 ### The broker holds the registry login

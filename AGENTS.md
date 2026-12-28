@@ -26,8 +26,9 @@ CI steps call Makefile targets only.
 
 ## Rules that are easy to get wrong
 
-- A registry password, a credential or an enrollment token never appears in a log line, an error message, a reply, an event, a record, a file or Debug output.
+- A registry password, a credential, a poll secret or an enrollment token never appears in a log line, an error message, a reply, an event, a record, a file or Debug output.
 - The enrollment token stays off command lines. It is read from `GSPAWN_TOKEN`.
+- "Link" alone means the WebSocket connection, in `link.rs`. Linking a box to an account is an "account link", in `account_link.rs`.
 - The repository is public. Docs and tests name registries only as `registry.example.org`, `registry.test` or `ghcr.io/no42-org`.
 - Commits follow Conventional Commits and are signed off with `git commit -s`. See `CONTRIBUTING.md`.
 - Every source file starts with the copyright line and `SPDX-License-Identifier: MIT`.

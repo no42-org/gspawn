@@ -50,8 +50,8 @@ impl Enrollment {
     }
 
     /// Issues a new agent ID and credential and emits `Enrolled` in the order of issue.
-    fn issue(&self) -> EnrollResponse {
-        let credential = Alphanumeric.sample_string(&mut rand::rng(), 32);
+    pub(crate) fn issue(&self) -> EnrollResponse {
+        let credential = new_credential();
         let mut issued = self.issued.lock().unwrap();
         issued.count += 1;
         let agent_id = format!("agent-{}", issued.count);
@@ -66,6 +66,31 @@ impl Enrollment {
             credential,
         }
     }
+
+    /// Drops every credential of the agent but the one it connected with.
+    pub(crate) fn settle(&self, agent_id: &str, credential: &str) {
+        let mut issued = self.issued.lock().unwrap();
+        issued
+            .credentials
+            .retain(|held, owner| owner != agent_id || held == credential);
+    }
+
+    /// One more credential for an agent that has an ID. The earlier ones keep working.
+    pub(crate) fn reissue(&self, agent_id: &str) -> EnrollResponse {
+        let credential = new_credential();
+        let mut issued = self.issued.lock().unwrap();
+        issued
+            .credentials
+            .insert(credential.clone(), agent_id.into());
+        EnrollResponse {
+            agent_id: agent_id.into(),
+            credential,
+        }
+    }
+}
+
+fn new_credential() -> String {
+    Alphanumeric.sample_string(&mut rand::rng(), 32)
 }
 
 /// The `POST /enroll` handler.

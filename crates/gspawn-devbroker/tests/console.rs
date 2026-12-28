@@ -502,3 +502,54 @@ fn a_received_file_is_compared_with_the_reported_sha256() {
     }));
     assert!(!describer.describe(&sent(&other)).contains("received file"));
 }
+
+#[tokio::test]
+async fn approve_and_reject_answer_at_the_prompt() {
+    let broker = start().await;
+    let mut events = broker.events();
+    let box_facts = json!({"hostname": "scumm\u{1b}[2Jbar", "arch": "x86_64", "cores": 2,
+                           "memory_bytes": 1024, "agent_version": "0.3.0"});
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut codes = vec![];
+    for _ in 0..2 {
+        let offer: Value = reqwest::Client::new()
+            .post(format!("http://{}/link", broker.addr()))
+            .json(&box_facts)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = offer["code"].as_str().unwrap().to_owned();
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            Describer::default().describe(&event),
+            format!(
+                "link request {code} from scumm\\u{{1b}}[2Jbar \
+                 (agent 0.3.0, x86_64, 2 cores, 1024 bytes of memory)"
+            )
+        );
+        codes.push(code);
+    }
+    let run = |line: String| {
+        let broker = &broker;
+        async move { command(broker, &line).await }
+    };
+    let (first, second) = (&codes[0], &codes[1]);
+    assert_eq!(
+        run(format!("approve {first}")).await,
+        format!("approved {first}")
+    );
+    assert_eq!(
+        run(format!("reject {second}")).await,
+        format!("rejected {second}")
+    );
+    for line in ["approve BCDF-GHJK box-1", "reject BCDF-GHJK"] {
+        assert_eq!(
+            run(line.into()).await,
+            "no open link request with code BCDF-GHJK"
+        );
+    }
+}

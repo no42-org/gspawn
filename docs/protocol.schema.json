@@ -1,5 +1,163 @@
 {
   "$defs": {
+    "AccountLinkOffer": {
+      "description": "The broker's answer to an `AccountLinkRequest`, with status 200. Debug redacts `poll_secret`.",
+      "properties": {
+        "code": {
+          "description": "What the terminal and the page both show, for the owner to compare. Such as `KDWP-TRXM`.",
+          "type": "string"
+        },
+        "expires_in_secs": {
+          "description": "How long the owner has to decide, in seconds.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "poll_interval_secs": {
+          "description": "How long the agent waits between two polls, in seconds.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "poll_secret": {
+          "description": "The secret the agent polls with.",
+          "type": "string"
+        },
+        "url": {
+          "description": "The page where the owner approves the link.\nIt has the scheme, host and port of the broker URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "code",
+        "poll_secret",
+        "expires_in_secs",
+        "poll_interval_secs"
+      ],
+      "type": "object"
+    },
+    "AccountLinkPoll": {
+      "description": "What the agent posts to `/link/poll`. Debug redacts `poll_secret`.",
+      "properties": {
+        "poll_secret": {
+          "description": "The secret of the `AccountLinkOffer`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "poll_secret"
+      ],
+      "type": "object"
+    },
+    "AccountLinkRequest": {
+      "description": "What the agent posts to `/link`: the box a person is about to link.",
+      "properties": {
+        "agent_version": {
+          "description": "The agent's own version.",
+          "type": "string"
+        },
+        "arch": {
+          "description": "CPU architecture, for example `x86_64`.",
+          "type": "string"
+        },
+        "cores": {
+          "description": "Logical cores.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hostname": {
+          "description": "The box's own host name. Empty when it has none. Untrusted text for the broker.",
+          "type": "string"
+        },
+        "memory_bytes": {
+          "description": "Total physical memory in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hostname",
+        "arch",
+        "cores",
+        "memory_bytes",
+        "agent_version"
+      ],
+      "type": "object"
+    },
+    "AccountLinkState": {
+      "description": "The broker's answer to an `AccountLinkPoll`, with status 200.",
+      "oneOf": [
+        {
+          "description": "The owner has not decided yet.",
+          "properties": {
+            "state": {
+              "const": "pending",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The box is linked. Until the agent connects, each poll answers with a new credential.\nThey all work until the agent connects with one.",
+          "properties": {
+            "account": {
+              "description": "The name of the account the box belongs to now.",
+              "type": "string"
+            },
+            "box_name": {
+              "description": "The name of the box in that account.",
+              "type": "string"
+            },
+            "enrollment": {
+              "$ref": "#/$defs/EnrollResponse"
+            },
+            "state": {
+              "const": "approved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "enrollment",
+            "account",
+            "box_name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The owner refused.",
+          "properties": {
+            "state": {
+              "const": "rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The time is over without a decision, or the broker does not know the poll secret.",
+          "properties": {
+            "state": {
+              "const": "expired",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "AgentMessage": {
       "anyOf": [
         {
@@ -1139,5 +1297,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.6"
+  "x-protocol-version": "0.7"
 }

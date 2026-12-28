@@ -9,6 +9,7 @@
 //! It is the reference implementation of that side and the driver for agent tests.
 
 mod accept;
+mod account_links;
 pub mod console;
 mod enroll;
 mod session;
@@ -22,10 +23,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gspawn_protocol::{Call, Event, Hello, Outcome, RegistryLogin, Reply, UploadUrl};
+use gspawn_protocol::{
+    AccountLinkRequest, Call, Event, Hello, Outcome, RegistryLogin, Reply, UploadUrl,
+};
 use tokio::sync::{broadcast, watch};
 
 use accept::Acceptor;
+use account_links::AccountLinks;
 use enroll::Enrollment;
 use session::Sessions;
 use uploads::Uploads;
@@ -47,11 +51,13 @@ pub struct DevBrokerOptions {
     pub uploads: Option<PathBuf>,
     /// Sent in every welcome. Empty by default.
     pub registry_logins: Vec<RegistryLogin>,
+    /// How long a person has to approve an account link.
+    pub account_link_lifetime: Duration,
 }
 
 impl Default for DevBrokerOptions {
-    /// Listens on a free port of 127.0.0.1 with token `t0ken`, no TLS, a 30 second timeout
-    /// no uploads and no registry logins.
+    /// Listens on a free port of 127.0.0.1 with token `t0ken`, no TLS, a 30 second timeout,
+    /// no uploads, no registry logins and 10 minutes to approve an account link.
     fn default() -> Self {
         DevBrokerOptions {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -60,6 +66,7 @@ impl Default for DevBrokerOptions {
             request_timeout: Duration::from_secs(30),
             uploads: None,
             registry_logins: vec![],
+            account_link_lifetime: Duration::from_secs(600),
         }
     }
 }
@@ -74,7 +81,12 @@ pub struct TlsFiles {
 /// What happened at the broker, in order.
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
-    /// A box enrolled and received an agent ID and credential.
+    /// A box asks to be linked to an account. `code` is what `approve_link` takes.
+    AccountLinkRequested {
+        code: String,
+        request: AccountLinkRequest,
+    },
+    /// A box enrolled with the token, or its account link was approved.
     Enrolled { agent_id: String },
     /// An agent's hello was accepted. The welcome goes out right after this event.
     Connected { hello: Hello },
@@ -119,6 +131,7 @@ pub struct DevBroker {
 struct Shared {
     events: broadcast::Sender<BrokerEvent>,
     enrollment: Enrollment,
+    account_links: AccountLinks,
     sessions: Sessions,
     /// `None` without an uploads directory.
     uploads: Option<Uploads>,
@@ -129,6 +142,8 @@ struct Shared {
 struct App {
     shared: Arc<Shared>,
     stop: watch::Receiver<bool>,
+    /// `https` when serving TLS, else `http`.
+    scheme: &'static str,
 }
 
 impl DevBroker {
@@ -145,6 +160,7 @@ impl DevBroker {
             .transpose()?;
         let shared = Arc::new(Shared {
             enrollment: Enrollment::new(options.token, events.clone()),
+            account_links: AccountLinks::new(options.account_link_lifetime, events.clone()),
             sessions: Sessions::new(
                 events.clone(),
                 options.request_timeout,
@@ -167,13 +183,30 @@ impl DevBroker {
     /// Each call issues a new ticket. The broker writes what it receives into the uploads
     /// directory and reports it as [`BrokerEvent::Uploaded`].
     pub fn upload_url(&self, server: &str, artifact: &str) -> Option<UploadUrl> {
-        let base = format!("{}://{}", self.acceptor.scheme(), self.addr());
+        let base = self.acceptor.base();
         Some(self.shared.uploads.as_ref()?.issue(&base, server, artifact))
     }
 
     /// Broker events in order. Each call returns a fresh receiver that sees later events only.
     pub fn events(&self) -> broadcast::Receiver<BrokerEvent> {
         self.shared.events.subscribe()
+    }
+
+    /// Links the box that shows `code` to `account`, as a person would on the broker's page.
+    /// False when no open request has this code.
+    /// `box_name` is the box's host name when left out.
+    pub fn approve_link(&self, code: &str, account: &str, box_name: Option<&str>) -> bool {
+        let Shared {
+            account_links,
+            enrollment,
+            ..
+        } = &*self.shared;
+        account_links.approve(enrollment, code, account, box_name)
+    }
+
+    /// Refuses the box that shows `code`. False when no open request has this code.
+    pub fn reject_link(&self, code: &str) -> bool {
+        self.shared.account_links.reject(code)
     }
 
     /// The agents connected and welcomed right now.

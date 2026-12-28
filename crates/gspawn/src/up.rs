@@ -7,8 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::account_link::{AccountLinkError, Invitation, Linked, link_account};
 use crate::config::{AgentConfig, BrokerUrl, ConfigError};
 use crate::enroll::{EnrollError, enroll};
+use crate::host::HostFacts;
 use crate::packages::Registries;
 use crate::status::{StatusFile, agent_runs};
 use crate::store::{Store, Unreadable};
@@ -18,7 +20,8 @@ use crate::tls::{TlsError, Trust};
 pub struct UpOptions {
     pub broker: String,
     /// The one-time enrollment token.
-    pub token: String,
+    /// `None` links the box to an account in the browser instead.
+    pub token: Option<String>,
     pub ca_cert: Option<PathBuf>,
     /// Allows a plain `http` broker URL.
     pub insecure: bool,
@@ -33,6 +36,19 @@ pub struct UpOptions {
     pub state_dir: PathBuf,
 }
 
+/// What a successful `up` did.
+pub struct Enrolled {
+    pub config: AgentConfig,
+    /// `None` when a token was used.
+    pub linked: Option<LinkedTo>,
+}
+
+/// Where a box was linked to. Both names are safe to print.
+pub struct LinkedTo {
+    pub account: String,
+    pub box_name: String,
+}
+
 /// Why `up` did not enroll. No variant prints the token.
 #[derive(Debug, thiserror::Error)]
 pub enum UpError {
@@ -40,8 +56,12 @@ pub enum UpError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Tls(#[from] TlsError),
+    #[error("the enrollment token is empty")]
+    EmptyToken,
     #[error(transparent)]
     Enroll(#[from] EnrollError),
+    #[error(transparent)]
+    AccountLink(#[from] AccountLinkError),
     #[error(transparent)]
     Unreadable(#[from] Unreadable),
     #[error("invalid --registry: {0}")]
@@ -70,15 +90,20 @@ fn storable(path: &Path) -> Result<PathBuf, UpError> {
 }
 
 /// Enrolls with the broker and writes the config to `options.config`, mode 0600.
+/// Without a token it calls `show` once with the link the owner must open, and waits for
+/// the decision.
 /// Creates the config file's missing directories, mode 0700.
 /// An existing file is never replaced, so a second run cannot destroy a working credential.
-/// The token is sent only once the config path is known to be writable
-/// and every input known to be storable, so neither a bad path nor a bad option spends it.
+/// The broker is contacted only once the config path is known to be writable
+/// and every input known to be storable, so neither a bad path nor a bad option spends a token.
 /// A state directory that holds a server record, or whose status file names a running agent,
-/// is refused, also before the token is sent.
-/// No config file is written when any step fails.
+/// is refused, also before the broker is contacted.
+/// No config file is written when any step fails, and none stays when the future is dropped.
 /// A relative `ca_cert` is stored as an absolute path.
-pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
+pub async fn up(options: &UpOptions, show: impl FnOnce(&Invitation)) -> Result<Enrolled, UpError> {
+    if options.token.as_deref() == Some("") {
+        return Err(UpError::EmptyToken);
+    }
     let broker = BrokerUrl::parse(&options.broker, options.insecure)?;
     let ca_cert = options.ca_cert.as_deref().map(storable).transpose()?;
     let trust = Trust::new(options.ca_cert.as_deref())?;
@@ -93,7 +118,17 @@ pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
         return Err(UpError::AgentRuns(status.pid));
     }
     let reservation = AgentConfig::reserve(&options.config)?;
-    let enrollment = enroll(&broker, &options.token, &trust).await?;
+    let (enrollment, linked) = match &options.token {
+        Some(token) => (enroll(&broker, token, &trust).await?, None),
+        None => {
+            let Linked {
+                enrollment,
+                account,
+                box_name,
+            } = link_account(&broker, &HostFacts::detect(), &trust, show).await?;
+            (enrollment, Some(LinkedTo { account, box_name }))
+        }
+    };
     let config = AgentConfig {
         broker,
         agent_id: enrollment.agent_id,
@@ -106,5 +141,5 @@ pub async fn up(options: &UpOptions) -> Result<AgentConfig, UpError> {
         keep_ended_hours: options.keep_ended_hours,
     };
     reservation.commit(&config)?;
-    Ok(config)
+    Ok(Enrolled { config, linked })
 }

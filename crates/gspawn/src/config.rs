@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use url::Url;
 
-/// A broker base URL. Knows the two URLs an agent needs.
+/// A broker base URL. Knows the URLs an agent needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrokerUrl(Url);
 
@@ -51,12 +51,32 @@ impl BrokerUrl {
 
     /// `<base>/enroll`, same scheme.
     pub fn enroll(&self) -> Url {
-        self.join("enroll")
+        self.join(&["enroll"])
+    }
+
+    /// `<base>/link`, same scheme.
+    pub fn account_link(&self) -> Url {
+        self.join(&["link"])
+    }
+
+    /// `<base>/link/poll`, same scheme.
+    pub fn account_link_poll(&self) -> Url {
+        self.join(&["link", "poll"])
+    }
+
+    /// The broker's scheme, host and port, such as `https://broker.example`.
+    pub fn origin(&self) -> String {
+        self.0.origin().ascii_serialization()
+    }
+
+    /// True when `url` has the broker's scheme, host and port, and no user name or password.
+    pub fn is_origin_of(&self, url: &Url) -> bool {
+        url.origin() == self.0.origin() && url.username().is_empty() && url.password().is_none()
     }
 
     /// `<base>/agent`, with https mapped to wss and http to ws.
     pub fn agent(&self) -> Url {
-        let mut url = self.join("agent");
+        let mut url = self.join(&["agent"]);
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         // Switching between special schemes never fails.
         url.set_scheme(scheme).expect("http(s) to ws(s)");
@@ -83,13 +103,13 @@ impl BrokerUrl {
         Ok(socket.local_addr()?.ip())
     }
 
-    fn join(&self, segment: &str) -> Url {
+    fn join(&self, segments: &[&str]) -> Url {
         let mut url = self.0.clone();
         // The scheme check in `parse` guarantees a base that can have a path.
         url.path_segments_mut()
             .expect("http(s) URLs have path segments")
             .pop_if_empty()
-            .push(segment);
+            .extend(segments);
         url
     }
 }
@@ -331,11 +351,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_url_on_the_brokers_own_site_shares_its_origin() {
+        let broker = BrokerUrl::parse("https://broker.example/gspawn", false).unwrap();
+        for (url, same) in [
+            ("https://broker.example/link/BCDF-GHJK", true),
+            ("https://broker.example:443/x", true),
+            ("http://broker.example/x", false),
+            ("https://broker.example:8443/x", false),
+            ("https://broker.example.evil.example/x", false),
+            ("https://broker.example@evil.example/x", false),
+            ("https://user@broker.example/x", false),
+            ("https://:secret@broker.example/x", false),
+        ] {
+            let parsed = Url::parse(url).unwrap();
+            assert_eq!(broker.is_origin_of(&parsed), same, "{url}");
+        }
+    }
+
+    #[test]
     fn urls_keep_the_path_prefix() {
         for input in ["https://lan.example/gspawn", "https://lan.example/gspawn/"] {
             let b = BrokerUrl::parse(input, false).unwrap();
             assert_eq!(b.enroll().as_str(), "https://lan.example/gspawn/enroll");
             assert_eq!(b.agent().as_str(), "wss://lan.example/gspawn/agent");
+            assert_eq!(b.account_link().as_str(), "https://lan.example/gspawn/link");
+            assert_eq!(
+                b.account_link_poll().as_str(),
+                "https://lan.example/gspawn/link/poll"
+            );
         }
         let b = BrokerUrl::parse("https://lan.example:8443", false).unwrap();
         assert_eq!(b.agent().as_str(), "wss://lan.example:8443/agent");

@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.6.
+It describes protocol version 0.7.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
 The broker sends the requests `list`, `spawn`, `stop`, `purge`, `command`, `status` and `logs`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.6](#changes-in-06) lists what differs from 0.5, [Changes in 0.5](#changes-in-05) what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
+[Changes in 0.7](#changes-in-07) lists what differs from 0.6, [Changes in 0.6](#changes-in-06) what differs from 0.5, [Changes in 0.5](#changes-in-05) what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -18,6 +18,7 @@ The schema root validates nothing.
 Validate what an agent sends against `#/$defs/AgentMessage`.
 Validate what a broker sends against `#/$defs/BrokerMessage`.
 The enrollment bodies are `#/$defs/EnrollRequest`, `#/$defs/EnrollResponse` and `#/$defs/EnrollRefusal`.
+The bodies of an account link are `#/$defs/AccountLinkRequest`, `#/$defs/AccountLinkOffer`, `#/$defs/AccountLinkPoll` and `#/$defs/AccountLinkState`.
 
 Every message is one JSON object in one WebSocket text frame.
 The `type` member names the message.
@@ -31,7 +32,11 @@ Parse it as a big integer, not as a double.
 
 ## Enrollment
 
-An agent enrolls once, with a one-time token the operator gives it.
+An agent enrolls once, in one of two ways.
+It sends a one-time token the operator gives it, as this section says.
+Or its owner approves it in a browser, see [Account links](#account-links).
+Both end with the same agent ID and credential.
+
 A broker accepts each token for one enrollment only.
 The dev broker in this repository is the exception: it accepts its single token until it stops.
 It sends `POST <broker>/enroll` with an `EnrollRequest` body.
@@ -62,6 +67,91 @@ The agent never follows a redirect from this endpoint, because the request body 
 {"error": "invalid token"}
 ```
 
+## Account links
+
+An account link enrolls a box without a token.
+The agent asks the broker for a page, the owner opens it in a browser and approves, and the agent collects its credential.
+How the owner signs in is the broker's business, and the agent learns nothing about it.
+A broker may leave account links out.
+It then answers 404 to `/link`, and the agent asks for a token.
+
+This link has nothing to do with the WebSocket connection, which other sections call the link.
+
+### Asking for a link
+
+The agent sends `POST <broker>/link` with an `AccountLinkRequest` body.
+It describes the box, so the page can show the owner what they are about to link.
+`hostname` is empty when the box has none.
+
+```json
+{"hostname": "scummbar", "arch": "x86_64", "cores": 2, "memory_bytes": 2147483648, "agent_version": "0.3.0"}
+```
+
+The broker answers `200` with an `AccountLinkOffer` body.
+
+```json
+{
+  "url": "https://broker.example/link/KDWP-TRXM",
+  "code": "KDWP-TRXM",
+  "poll_secret": "Zq8rX2vLk9TnWb4YcHs7JmPd3FgA6eRu",
+  "expires_in_secs": 600,
+  "poll_interval_secs": 2
+}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `url` | The page the owner opens. It has the scheme, host and port of the broker URL, and no user name or password. |
+| `code` | What the terminal and the page both show, for the owner to compare. |
+| `poll_secret` | The secret the agent polls with. It never appears in a URL. |
+| `expires_in_secs` | How long the owner has to decide. |
+| `poll_interval_secs` | How long the agent waits between two polls. |
+
+The agent refuses a `url` on any other site and does not show it.
+It waits at most an hour and at least a second for the owner, and polls every 1 to 60 seconds, whatever the broker says.
+
+### Waiting for the owner
+
+The agent sends `POST <broker>/link/poll` with an `AccountLinkPoll` body.
+
+```json
+{"poll_secret": "Zq8rX2vLk9TnWb4YcHs7JmPd3FgA6eRu"}
+```
+
+The broker answers `200` with an `AccountLinkState` body.
+
+| `state` | Meaning |
+| --- | --- |
+| `pending` | The owner has not decided yet. |
+| `approved` | The box is linked. `enrollment` is an `EnrollResponse`, `account` names the account and `box_name` the box in it. |
+| `rejected` | The owner refused. |
+| `expired` | The time is over without a decision, or the broker does not know the poll secret. |
+
+```json
+{
+  "state": "approved",
+  "enrollment": {"agent_id": "agent-1", "credential": "Zq8rX2vLk9TnWb4YcHs7JmPd3FgA6eRu"},
+  "account": "ronny",
+  "box_name": "scummbar"
+}
+```
+
+An `approved` answer can get lost, and the agent then polls again.
+Until the agent connects, the broker answers each poll with the same agent ID and a new credential.
+All of them work until the agent connects with one.
+Then the broker drops the others, and the state is `expired`.
+A broker must not drop them earlier.
+A poll that the agent gave up on can arrive after the agent has stored the answer to a newer one, and the stored credential must still work.
+
+`expires_in_secs` limits the decision, not its collection.
+The agent's last poll reaches the broker after the time is over, because the agent's clock starts later.
+So the broker takes no decision after that time, and keeps one that was made in time for another 90 seconds.
+
+Every other answer to a poll, and none at all, counts as a broker that is away for a moment.
+The agent polls again until the time is over, with a last poll at the very end.
+When that last poll fails, the agent asks again for up to 60 seconds, because the owner may have decided in time.
+The agent never follows a redirect on either call.
+
 ## Connecting
 
 The agent opens a WebSocket at `<broker>/agent`.
@@ -81,7 +171,7 @@ It states the agent's protocol version, ID, host facts, packages and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.6",
+  "protocol": "0.7",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -105,7 +195,7 @@ It can also carry registry logins for the agent's image pulls.
 ```json
 {
   "type": "welcome",
-  "protocol": "0.6",
+  "protocol": "0.7",
   "registry_logins": [
     {"registry": "registry.example.org", "username": "pull", "password": "s3cret"}
   ]
@@ -1024,6 +1114,18 @@ A broker must in turn protect the agents.
 - Escape them before you show them or log them, and cap their length.
 - Apply the same care to what `status` returns, such as player names.
 
+Account links add duties of their own.
+
+- Let a link expire after a few minutes, and let it work once.
+- Keep a decision for the agent for 90 seconds after the link expired.
+  Otherwise the page says that a box is linked, and the box never learns it.
+- Opening the page changes nothing.
+  Only an explicit approval by a signed-in person links the box, and the page shows the code and the box.
+  Otherwise a stranger could send someone a link for a box of their own.
+- Limit the rate of both calls and of code lookups, and the number of open links.
+- Store poll secrets hashed, like credentials.
+- Treat `hostname` and the other facts of the box as untrusted text.
+
 Registry logins add three more duties.
 
 - Send the logins in every `welcome`.
@@ -1074,6 +1176,12 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.7
+
+- New HTTP calls `POST /link` and `POST /link/poll` with the types `AccountLinkRequest`, `AccountLinkOffer`, `AccountLinkPoll` and `AccountLinkState`.
+- `/enroll` and the messages of the WebSocket do not change.
+- A broker without the new calls answers 404, and the agent says that it needs a token.
 
 ## Changes in 0.6
 

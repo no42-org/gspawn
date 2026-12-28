@@ -18,6 +18,10 @@ fn every_top_level_body_has_a_definition() {
         "EnrollRequest",
         "EnrollResponse",
         "EnrollRefusal",
+        "AccountLinkRequest",
+        "AccountLinkOffer",
+        "AccountLinkPoll",
+        "AccountLinkState",
     ] {
         assert!(schema["$defs"].get(name).is_some(), "{name} is missing");
     }

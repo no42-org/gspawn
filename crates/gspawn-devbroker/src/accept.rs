@@ -26,7 +26,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
-use crate::{App, Shared, TlsFiles, enroll, session, uploads};
+use crate::{App, Shared, TlsFiles, account_links, enroll, session, uploads};
 
 /// The pause after a failed accept, so a persistent error does not spin the loop.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
@@ -53,22 +53,84 @@ impl Acceptor {
         let tls = tls.map(tls_acceptor).transpose()?;
         let listener = TcpListener::bind(listen).await?;
         let addr = listener.local_addr()?;
-        let run = Mutex::new(Some(serve(listener, &shared, tls.clone())));
-        Ok(Acceptor {
+        let acceptor = Acceptor {
             shared,
             addr,
             tls,
-            run,
-        })
+            run: Mutex::default(),
+        };
+        *acceptor.run.lock().unwrap() = Some(acceptor.serve(listener));
+        Ok(acceptor)
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// `https` when serving TLS, else `http`.
-    pub(crate) fn scheme(&self) -> &'static str {
+    /// The broker's own URL, without a trailing slash.
+    pub(crate) fn base(&self) -> String {
+        format!("{}://{}", self.scheme(), self.addr)
+    }
+
+    fn scheme(&self) -> &'static str {
         if self.tls.is_some() { "https" } else { "http" }
+    }
+
+    /// Serves until the returned run is stopped.
+    /// Owns every connection it accepts, so stopping cuts them all.
+    /// Each connection does its own TLS handshake, so a slow or failing one blocks nothing else.
+    fn serve(&self, listener: TcpListener) -> Run {
+        let tls = self.tls.clone();
+        let (stop_tx, mut stop) = watch::channel(false);
+        let app = Router::new()
+            .route("/enroll", post(enroll::enroll))
+            .route("/link", post(account_links::start))
+            .route("/link/poll", post(account_links::poll))
+            .route("/agent", get(session::connect))
+            // An artifact can be far larger than any other request.
+            .route(
+                "/uploads/{token}/{ticket}",
+                put(uploads::receive).layer(DefaultBodyLimit::disable()),
+            )
+            .with_state(App {
+                shared: self.shared.clone(),
+                stop: stop_tx.subscribe(),
+                scheme: self.scheme(),
+            });
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                // A refutable `Ok(..)` pattern on accept would disable that branch after one error,
+                // such as running out of file descriptors, and the broker would go deaf.
+                let accepted = tokio::select! {
+                    _ = stop.wait_for(|stopped| *stopped) => break,
+                    accepted = listener.accept() => accepted,
+                    // Finished connections must not pile up.
+                    Some(_) = connections.join_next() => continue,
+                };
+                let Ok((tcp, _)) = accepted else {
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                };
+                let service = TowerToHyperService::new(app.clone());
+                let tls = tls.clone();
+                connections.spawn(async move {
+                    match tls {
+                        Some(acceptor) => {
+                            if let Ok(stream) = acceptor.accept(tcp).await {
+                                serve_http(stream, service).await;
+                            }
+                        }
+                        None => serve_http(tcp, service).await,
+                    }
+                });
+            }
+            connections.shutdown().await;
+        });
+        Run {
+            stop: stop_tx,
+            task,
+        }
     }
 
     /// Stops accepting connections, drops every open connection, HTTP and agent alike,
@@ -92,7 +154,7 @@ impl Acceptor {
             return Ok(());
         }
         let listener = TcpListener::bind(self.addr).await?;
-        *self.run.lock().unwrap() = Some(serve(listener, &self.shared, self.tls.clone()));
+        *self.run.lock().unwrap() = Some(self.serve(listener));
         Ok(())
     }
 }
@@ -118,59 +180,6 @@ impl Run {
     async fn stop(self) {
         self.stop.send_replace(true);
         let _ = self.task.await;
-    }
-}
-
-/// Serves until the returned run is stopped.
-/// Owns every connection it accepts, so stopping cuts them all.
-/// Each connection does its own TLS handshake, so a slow or failing one blocks nothing else.
-fn serve(listener: TcpListener, shared: &Arc<Shared>, tls: Option<TlsAcceptor>) -> Run {
-    let (stop_tx, mut stop) = watch::channel(false);
-    let app = Router::new()
-        .route("/enroll", post(enroll::enroll))
-        .route("/agent", get(session::connect))
-        // An artifact can be far larger than any other request.
-        .route(
-            "/uploads/{token}/{ticket}",
-            put(uploads::receive).layer(DefaultBodyLimit::disable()),
-        )
-        .with_state(App {
-            shared: shared.clone(),
-            stop: stop_tx.subscribe(),
-        });
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            // A refutable `Ok(..)` pattern on accept would disable that branch after one error,
-            // such as running out of file descriptors, and the broker would go deaf.
-            let accepted = tokio::select! {
-                _ = stop.wait_for(|stopped| *stopped) => break,
-                accepted = listener.accept() => accepted,
-                // Finished connections must not pile up.
-                Some(_) = connections.join_next() => continue,
-            };
-            let Ok((tcp, _)) = accepted else {
-                tokio::time::sleep(ACCEPT_RETRY).await;
-                continue;
-            };
-            let service = TowerToHyperService::new(app.clone());
-            let tls = tls.clone();
-            connections.spawn(async move {
-                match tls {
-                    Some(acceptor) => {
-                        if let Ok(stream) = acceptor.accept(tcp).await {
-                            serve_http(stream, service).await;
-                        }
-                    }
-                    None => serve_http(tcp, service).await,
-                }
-            });
-        }
-        connections.shutdown().await;
-    });
-    Run {
-        stop: stop_tx,
-        task,
     }
 }
 

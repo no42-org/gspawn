@@ -210,13 +210,25 @@ pub(crate) async fn connect(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let App { shared, stop } = app;
-    let agent_id = headers
+    let App { shared, stop, .. } = app;
+    let agent = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .and_then(|credential| shared.enrollment.agent_for(credential));
-    upgrade.on_upgrade(move |socket| run_connection(shared, stop, socket, agent_id))
+        .and_then(|credential| {
+            let id = shared.enrollment.agent_for(credential)?;
+            Some(Agent {
+                id,
+                credential: credential.into(),
+            })
+        });
+    upgrade.on_upgrade(move |socket| run_connection(shared, stop, socket, agent))
+}
+
+/// Who a connection claims to be: a credential the broker issued, and the agent it is for.
+struct Agent {
+    id: String,
+    credential: String,
 }
 
 /// Runs one agent connection from handshake to end, then cleans up after it.
@@ -224,9 +236,9 @@ async fn run_connection(
     shared: Arc<Shared>,
     mut stop: watch::Receiver<bool>,
     mut socket: WebSocket,
-    agent_id: Option<String>,
+    agent: Option<Agent>,
 ) {
-    let Some(agent_id) = agent_id else {
+    let Some(agent) = agent else {
         reject(&shared.sessions, &mut socket, CloseReason::Unauthorized).await;
         return;
     };
@@ -236,9 +248,10 @@ async fn run_connection(
     tokio::select! {
         biased;
         _ = stop.wait_for(|stopped| *stopped) => {}
-        _ = converse(sessions, &mut socket, &agent_id, &mut conn_id) => {}
+        _ = converse(&shared, &mut socket, &agent, &mut conn_id) => {}
     }
     let Some(conn_id) = conn_id else { return };
+    let agent_id = agent.id;
     let mut state = sessions.state();
     Sessions::fail_pending(&mut state, &agent_id, conn_id);
     if state
@@ -268,14 +281,19 @@ async fn reject(sessions: &Sessions, socket: &mut WebSocket, reason: CloseReason
 /// The agent is registered before the welcome goes out,
 /// so a request made as soon as the agent has the welcome finds it.
 async fn converse(
-    sessions: &Sessions,
+    shared: &Shared,
     socket: &mut WebSocket,
-    agent_id: &str,
+    agent: &Agent,
     conn_id: &mut Option<u64>,
 ) {
+    let sessions = &shared.sessions;
+    let agent_id = agent.id.as_str();
     let Some(hello) = accept_hello(sessions, socket, agent_id).await else {
         return;
     };
+    // The link ends first, so no late poll adds a credential after the others are dropped.
+    shared.account_links.agent_connected(agent_id);
+    shared.enrollment.settle(agent_id, &agent.credential);
     let (tx, mut rx) = mpsc::unbounded_channel();
     {
         let mut state = sessions.state();

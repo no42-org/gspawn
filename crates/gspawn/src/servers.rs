@@ -827,7 +827,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
 
     /// Takes a port of the definition's range for the server of `record`, and opens the
     /// server's console on it. The port the spec names, or else the first one that no live
-    /// server holds and that is free on the box.
+    /// server holds or names and that is free on the box.
     /// The claim and the console go into the server's table entry in the same step, under the
     /// lock, so no other server can take the port. The entry's record is left as last
     /// committed, so nothing shows the port before the caller commits it with the change to
@@ -839,13 +839,15 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
         definition: &Definition,
     ) -> Result<(u16, Arc<K::Console>), End> {
         let mut table = self.lock();
+        let live = || (table.values()).filter(|e| !ended(&e.record.server.status.state));
         let held = |port: u16| {
-            let holds = |e: &&Entry<K::Console>| {
-                e.record.server.status.port == Some(port) || e.claimed_port == Some(port)
-            };
-            (table.values()).any(|e| !ended(&e.record.server.status.state) && holds(&e))
+            live()
+                .any(|e| e.record.server.status.port == Some(port) || e.claimed_port == Some(port))
         };
         let free = |port: &u16| !held(*port) && (self.port_free)(*port);
+        // A server that still waits for its image holds no port yet, and it can take no other
+        // than the one its spec names.
+        let named = |port: u16| live().any(|e| e.record.server.spec.port == Some(port));
         let (first, last) = (definition.ports.start(), definition.ports.end());
         let refuse = |reason, message| Err(End::failed(reason, message, None));
         let port = match record.server.spec.port {
@@ -858,7 +860,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
                 return refuse(EndReason::PortTaken, format!("port {port} is taken"));
             }
             Some(port) => port,
-            None => match definition.ports.clone().find(free) {
+            None => match (definition.ports.clone()).find(|port| !named(*port) && free(port)) {
                 Some(port) => port,
                 None => {
                     let message = format!("every port from {first} to {last} is taken");

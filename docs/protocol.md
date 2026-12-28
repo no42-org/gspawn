@@ -573,7 +573,7 @@ The `spec` that the agent returns holds the lifetime, with the default filled in
 
 `port` is optional.
 It is the UDP game port, for a server whose address players already have.
-Left out, the agent picks the lowest free port of the definition's range.
+Left out, the agent picks the lowest free port of the definition's range that no other live server names.
 The agent never picks another port in place of the one named.
 A port outside the range ends the server as `failed` with `port_not_allowed`, and one that is taken with `port_taken`.
 A server holds its port until it has ended.

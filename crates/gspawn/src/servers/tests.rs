@@ -641,6 +641,30 @@ async fn the_search_skips_a_named_port() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_search_skips_a_port_named_by_a_server_that_still_waits_for_its_image() {
+    let mut rig = Rig::new().await;
+    let slow = "registry.test/games/slow:1";
+    rig.containers.offer(slow, IMAGE_ID, Some(GAME));
+    rig.containers.hold_pull(true);
+    let named = Spawn {
+        package: "slow:1".into(),
+        ..with_port("k1", 27960)
+    };
+    rig.servers.spawn(named).await.unwrap();
+    settle(|| !rig.calls(is_pull).is_empty()).await;
+
+    rig.servers.spawn(spec("k2")).await.unwrap();
+    let other = rig.until(ServerState::Ready).await;
+    assert_eq!(other.spec.name, "k2");
+    assert_eq!(other.status.port, Some(27961));
+
+    rig.containers.hold_pull(false);
+    let named = rig.until(ServerState::Ready).await;
+    assert_eq!(named.spec.name, "k1");
+    assert_eq!(named.status.port, Some(27960));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_digest_counts_the_port() {
     let rig = Rig::new().await;
     let first = rig.servers.spawn(with_port("k1", 27965)).await.unwrap();

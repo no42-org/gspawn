@@ -8,7 +8,8 @@ ports = { first = 27960, last = 27999 }
 user = "10001:10001"
 data_dir = "/data"
 config_path = "baseq3/server.cfg"
-artifacts = ["baseq3/games.log"]
+# A mod writes into a directory of its own.
+artifacts = ["*/games.log"]
 agent_config_mount = "/usr/lib/ioquake3/baseq3/gspawn.cfg"
 ready_command = "echo gspawn-ready"
 quit_command = "quit"

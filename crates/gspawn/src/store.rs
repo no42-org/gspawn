@@ -21,8 +21,8 @@ use tempfile::NamedTempFile;
 pub struct Record {
     /// The server as the broker sees it. Its name names the record's files.
     pub server: Server,
-    /// SHA-256 of the spawn's package, config, lifetime and settings, hex. Tells a retry from a
-    /// conflict.
+    /// SHA-256 of the spawn's package, config, lifetime, settings and port, hex.
+    /// Tells a retry from a conflict.
     pub spec_digest: String,
     pub password: String,
     pub container_id: Option<String>,

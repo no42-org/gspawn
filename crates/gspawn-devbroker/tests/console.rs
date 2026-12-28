@@ -176,6 +176,7 @@ fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
                     package: "openarena:1".into(),
                     settings: Default::default(),
                     max_lifetime_secs: None,
+                    port: None,
                 },
                 status: ServerStatus {
                     state: ServerState::Failed,
@@ -197,12 +198,13 @@ fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
 }
 
 #[tokio::test]
-async fn the_help_lists_logs_purge_and_the_lifetime() {
+async fn the_help_lists_logs_purge_the_lifetime_and_the_port() {
     let out = command(&start().await, "help").await;
     for usage in [
         "logs <agent_id> <name> [lines]",
         "purge <agent_id> <name>",
         "--lifetime <secs>",
+        "--port <port>",
     ] {
         assert!(out.contains(usage), "{usage}: {out}");
     }
@@ -293,6 +295,40 @@ async fn spawn_takes_a_lifetime_alone_and_next_to_settings() {
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
         assert_eq!(spec.settings, settings, "{options}");
+    }
+}
+
+#[tokio::test]
+async fn spawn_takes_a_port_alone_and_next_to_other_options() {
+    let broker = start().await;
+    let (mut socket, _) = connect_agent(&broker).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("oa.cfg");
+    std::fs::write(&config, "map oa_dm1\n").unwrap();
+    let config = config.display();
+    for (options, lifetime, settings) in [
+        ("--port 27965", None, 0),
+        ("--lifetime 0 --port 27965 --set dedicated 2", Some(0), 1),
+    ] {
+        let line = format!("spawn agent-1 s gspawn-openarena:1 {config} {options}");
+        let reply = json!({"kind": "stop"});
+        let (_, call) = answered(&broker, &mut socket, &line, reply).await;
+        let Call::Spawn { spec } = call else {
+            panic!("{options}: expected a spawn, got {call:?}");
+        };
+        assert_eq!(spec.port, Some(27965), "{options}");
+        assert_eq!(spec.max_lifetime_secs, lifetime, "{options}");
+        assert_eq!(spec.settings.len(), settings, "{options}");
+    }
+}
+
+#[tokio::test]
+async fn spawn_with_a_bad_port_prints_the_usage() {
+    let broker = start().await;
+    for options in ["--port", "--port x", "--port 70000", "--port 1 --port 2"] {
+        let line = format!("spawn agent-1 s gspawn-openarena:1 /nonexistent {options}");
+        let out = command(&broker, &line).await;
+        assert!(out.contains("--port <port>"), "{options}: {out}");
     }
 }
 

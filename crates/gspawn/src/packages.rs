@@ -536,6 +536,7 @@ mod tests {
     use gspawn_protocol::RegistryLogin;
 
     const OPENARENA: &str = include_str!("../../../packages/openarena/gspawn.toml");
+    const QUAKE3: &str = include_str!("../../../packages/quake3/gspawn.toml");
 
     const DEF: &str = OPENARENA;
 
@@ -568,6 +569,21 @@ command = ["/bin/arena", "--port", "{port}"]
         assert_eq!(definition.ports, 27960..=27999);
         assert_eq!(definition.user, (10001, 10001));
         assert!(definition.artifacts.matches("baseoa/games.log"));
+    }
+
+    #[test]
+    fn the_shipped_quake3_definition_parses() {
+        let definition = Definition::parse(QUAKE3).unwrap();
+        assert_eq!(definition.ports, 27960..=27999);
+        let settings = BTreeMap::from([("dedicated".to_owned(), "2".to_owned())]);
+        let command = definition.command(&settings).unwrap().on(27961).join(" ");
+        assert!(command.contains("+set dedicated 2"), "{command}");
+        assert!(command.contains("+set net_port 27961"), "{command}");
+        // The password file runs last, so its password wins over one in the config.
+        assert!(
+            command.ends_with("+exec server.cfg +exec gspawn.cfg"),
+            "{command}"
+        );
     }
 
     #[test]

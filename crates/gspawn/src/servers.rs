@@ -725,7 +725,10 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             self.check_limit(&table)?;
         }
         // The lifetime counts from now.
-        let deadline = unix_now() + u64::from(spawn.lifetime_secs());
+        let deadline = match spawn.lifetime_secs() {
+            0 => None,
+            secs => Some(unix_now() + u64::from(secs)),
+        };
         let record = Record {
             server: Server {
                 spec: spawn.spec(),
@@ -745,7 +748,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             password: Alphanumeric.sample_string(&mut rand::rng(), 24),
             container_id: None,
             stop_asked: None,
-            deadline: Some(deadline),
+            deadline,
             package: None,
             config: Some(spawn.config.clone()),
         };
@@ -823,26 +826,48 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
     }
 
     /// Takes a port of the definition's range for the server of `record`, and opens the
-    /// server's console on it. The first port that no live server holds and that is free on
-    /// the box wins. The claim and the console go into the server's table entry in the same
-    /// step, under the lock, so no other server can take the port. The entry's record is left
-    /// as last committed, so nothing shows the port before the caller commits it with the
-    /// change to `starting`.
-    /// `None` when every port of the range is taken.
+    /// server's console on it. The port the spec names, or else the first one that no live
+    /// server holds or names and that is free on the box.
+    /// The claim and the console go into the server's table entry in the same step, under the
+    /// lock, so no other server can take the port. The entry's record is left as last
+    /// committed, so nothing shows the port before the caller commits it with the change to
+    /// `starting`.
+    /// Without a port to take, returns how the server ends.
     fn claim_port(
         &self,
         record: &Record,
         definition: &Definition,
-    ) -> Option<(u16, Arc<K::Console>)> {
+    ) -> Result<(u16, Arc<K::Console>), End> {
         let mut table = self.lock();
+        let live = || (table.values()).filter(|e| !ended(&e.record.server.status.state));
         let held = |port: u16| {
-            let holds = |e: &&Entry<K::Console>| {
-                e.record.server.status.port == Some(port) || e.claimed_port == Some(port)
-            };
-            (table.values()).any(|e| !ended(&e.record.server.status.state) && holds(&e))
+            live()
+                .any(|e| e.record.server.status.port == Some(port) || e.claimed_port == Some(port))
         };
-        let port =
-            (definition.ports.clone()).find(|&port| !held(port) && (self.port_free)(port))?;
+        let free = |port: &u16| !held(*port) && (self.port_free)(*port);
+        // A server that still waits for its image holds no port yet, and it can take no other
+        // than the one its spec names.
+        let named = |port: u16| live().any(|e| e.record.server.spec.port == Some(port));
+        let (first, last) = (definition.ports.start(), definition.ports.end());
+        let refuse = |reason, message| Err(End::failed(reason, message, None));
+        let port = match record.server.spec.port {
+            Some(port) if !definition.ports.contains(&port) => {
+                let message = format!("the package takes ports from {first} to {last}, not {port}");
+                return refuse(EndReason::PortNotAllowed, message);
+            }
+            // Another port would do no good: the broker may have given this one to players.
+            Some(port) if !free(&port) => {
+                return refuse(EndReason::PortTaken, format!("port {port} is taken"));
+            }
+            Some(port) => port,
+            None => match (definition.ports.clone()).find(|port| !named(*port) && free(port)) {
+                Some(port) => port,
+                None => {
+                    let message = format!("every port from {first} to {last} is taken");
+                    return refuse(EndReason::NoFreePort, message);
+                }
+            },
+        };
         let console = self
             .consoles
             .open(definition.console, port, &record.password);
@@ -851,7 +876,7 @@ impl<C: Containers, K: Consoles> Shared<C, K> {
             entry.claimed_port = Some(port);
             entry.console = Some(Arc::clone(&console));
         }
-        Some((port, console))
+        Ok((port, console))
     }
 
     /// Makes the agent forget the secrets of a server that has ended: empties the console
@@ -1365,10 +1390,9 @@ impl<C: Containers, K: Consoles> Life<C, K> {
                 return End::failed(EndReason::SettingNotAllowed, setting_refused(refusal), None);
             }
         };
-        let Some((port, console)) = shared.claim_port(&self.record, &definition) else {
-            let (first, last) = (definition.ports.start(), definition.ports.end());
-            let message = format!("every port from {first} to {last} is taken");
-            return End::failed(EndReason::NoFreePort, message, None);
+        let (port, console) = match shared.claim_port(&self.record, &definition) {
+            Ok(claimed) => claimed,
+            Err(end) => return end,
         };
         let command = command.on(port);
         let image = package.packaged.image_id.clone();
@@ -1716,8 +1740,11 @@ fn container_ref(record: &Record) -> String {
     named.unwrap_or_else(|| container_name(&record.server.spec.name))
 }
 
-/// SHA-256 of package, config, lifetime, and each setting's name and value, as hex.
-/// Each part is prefixed with its length, so two different specs never hash the same bytes.
+/// SHA-256 of package, config, lifetime, each setting's name and value, and the port when the
+/// spawn names one, as hex.
+/// Each part is prefixed with its length, and settings add two parts each, so a port is never
+/// read as a setting and two different specs never hash the same bytes.
+/// Stored records hold the digest, so a spec without a port keeps the one it always had.
 /// The name is the table's key and is not part of it.
 fn spec_digest(spawn: &Spawn) -> String {
     let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
@@ -1733,6 +1760,9 @@ fn spec_digest(spawn: &Spawn) -> String {
     for (name, value) in &spawn.settings {
         add(name);
         add(value);
+    }
+    if let Some(port) = spawn.port {
+        add(&port.to_string());
     }
     lower_hex(sha.finish().as_ref())
 }

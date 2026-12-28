@@ -207,6 +207,7 @@ mod tests {
                 package: "openarena:1".into(),
                 settings: Default::default(),
                 max_lifetime_secs: None,
+                port: None,
             },
             status: ServerStatus {
                 state,
@@ -480,7 +481,7 @@ mod tests {
             msg,
             json!({
                 "type": "hello",
-                "protocol": "0.7",
+                "protocol": "0.8",
                 "agent_id": "agent-1",
                 "agent_version": "0.1.0",
                 "arch": "x86_64",

@@ -50,7 +50,7 @@ include $(foreach e,$(ECOSYSTEMS),mk/$(e).mk) mk/common.mk
 
 # Below this line: what only gspawn has. The lines above are the same in every repository.
 
-.PHONY: msrv schema images image-publish integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
+.PHONY: msrv schema images image-quake3 image-publish integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
 
 # rust.mk lints the default features only. The integration tests sit behind a feature,
 # so clippy runs a second time with it.
@@ -86,6 +86,16 @@ images:
 	docker build $(if $(IMAGE_PLATFORM),--platform $(IMAGE_PLATFORM)) -t $(IMAGE_OPENARENA) \
 		--label "org.no42.gspawn.definition=$$(cat packages/openarena/gspawn.toml)" \
 		packages/openarena
+
+# Built on the box that runs it, from the owner's game files. They are commercial, so no other
+# target and no workflow builds this image, and nothing pushes it.
+IMAGE_QUAKE3 := ghcr.io/no42-org/gspawn-quake3:1
+image-quake3:
+	@[ -n "$(BASEQ3)" ] || { echo "BASEQ3 must name the directory that holds pak0.pk3" >&2; exit 1; }
+	docker build $(if $(IMAGE_PLATFORM),--platform $(IMAGE_PLATFORM)) -t $(IMAGE_QUAKE3) \
+		--build-context "baseq3=$(BASEQ3)" \
+		--label "org.no42.gspawn.definition=$$(cat packages/quake3/gspawn.toml)" \
+		packages/quake3
 
 # Pushes the image for linux/amd64, and only when its tag is not in the registry yet,
 # so a published tag never changes. The check runs first, so a refusal builds nothing.

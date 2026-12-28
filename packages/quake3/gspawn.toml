@@ -1,0 +1,37 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+# A Quake III Arena dedicated server on ioquake3. docs/packages.md describes each key.
+# The game files are commercial. The Dockerfile beside this file takes them from their owner.
+console = "quake3"
+ports = { first = 27960, last = 27999 }
+user = "10001:10001"
+data_dir = "/data"
+config_path = "baseq3/server.cfg"
+# A mod writes into a directory of its own.
+artifacts = ["*/games.log"]
+agent_config_mount = "/usr/lib/ioquake3/baseq3/gspawn.cfg"
+ready_command = "echo gspawn-ready"
+quit_command = "quit"
+password_line = "set rconpassword \"{password}\""
+command = [
+  "/usr/lib/ioquake3/ioq3ded",
+  "+set", "fs_homepath", "/data",
+  "+set", "fs_game", "{fs_game}",
+  "+set", "dedicated", "{dedicated}",
+  "+set", "net_port", "{port}",
+  "+set", "net_port6", "{port}",
+  "+set", "logfile", "2",
+  "+exec", "server.cfg",
+  "+exec", "gspawn.cfg",
+]
+
+# 1 is a LAN server. 2 also announces the server to the master servers.
+[settings.dedicated]
+default = "1"
+values = ["1", "2"]
+
+# The directory of a mod. The image must hold it beside baseq3.
+[settings.fs_game]
+default = "baseq3"
+free = true

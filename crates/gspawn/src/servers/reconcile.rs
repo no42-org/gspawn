@@ -292,6 +292,7 @@ fn unmanaged(name: String, container_id: &str) -> Record {
                 package: String::new(),
                 settings: Default::default(),
                 max_lifetime_secs: None,
+                port: None,
             },
             status: ServerStatus {
                 state: ServerState::Unmanaged,

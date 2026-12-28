@@ -13,10 +13,12 @@ use crate::{BrokerEvent, DevBroker, RequestError};
 const HELP: &str = "commands:
   agents             list the connected agents
   list <agent_id>    ask an agent for its servers
-  spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]... [--lifetime <secs>]
+  spawn <agent_id> <name> <package> <config-file>
+        [--set <name> <value>]... [--lifetime <secs>] [--port <port>]
                      start a server named <name> with the text of the
                      config file, and with each startup setting of the game.
                      The agent stops it after <secs> seconds, 12 hours if left out
+                     and never with 0. It picks the port when none is given
   stop <agent_id> <name>
   purge <agent_id> <name>
                      delete an ended server with its files
@@ -248,7 +250,7 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
         ["reject", code] => decided(broker.reject_link(code), "rejected", code),
         ["list", agent_id] => ask(broker, agent_id, Call::List).await,
         ["spawn", agent_id, name, package, path, options @ ..] => {
-            let Some((settings, max_lifetime_secs)) = spawn_options(options) else {
+            let Some(options) = spawn_options(options) else {
                 return HELP.into();
             };
             let config = match std::fs::read_to_string(path) {
@@ -258,9 +260,10 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
             let spec = Spawn {
                 name: (*name).into(),
                 package: (*package).into(),
-                settings,
+                settings: options.settings,
                 config,
-                max_lifetime_secs,
+                max_lifetime_secs: options.lifetime,
+                port: options.port,
             };
             ask(broker, agent_id, Call::Spawn { spec }).await
         }
@@ -381,28 +384,39 @@ fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).expect("protocol values serialise")
 }
 
-/// The settings named by `--set <name> <value>` groups and the lifetime of a
-/// `--lifetime <secs>`, in any order. `None` when a group is incomplete, a lifetime
-/// is not a number or something else stands between them.
-/// The agent checks the range of the lifetime.
-fn spawn_options(mut args: &[&str]) -> Option<(BTreeMap<String, String>, Option<u32>)> {
-    let mut settings = BTreeMap::new();
-    let mut lifetime = None;
+/// What the words after the config file of a `spawn` ask for.
+#[derive(Default)]
+struct SpawnOptions {
+    settings: BTreeMap<String, String>,
+    lifetime: Option<u32>,
+    port: Option<u16>,
+}
+
+/// Reads groups of `--set <name> <value>`, `--lifetime <secs>` and `--port <port>`, in any order.
+/// `None` when a group is incomplete, a number is none, or something else stands between them.
+/// The agent checks the ranges.
+fn spawn_options(mut args: &[&str]) -> Option<SpawnOptions> {
+    let mut options = SpawnOptions::default();
     while !args.is_empty() {
-        // A name or a lifetime given twice is a typing mistake, not a choice of the last one.
+        // An option given twice is a typing mistake, not a choice of the last one.
         args = match args {
             ["--set", name, value, rest @ ..] => {
-                if settings.insert((*name).into(), (*value).into()).is_some() {
+                let earlier = options.settings.insert((*name).into(), (*value).into());
+                if earlier.is_some() {
                     return None;
                 }
                 rest
             }
-            ["--lifetime", secs, rest @ ..] if lifetime.is_none() => {
-                lifetime = Some(secs.parse().ok()?);
+            ["--lifetime", secs, rest @ ..] if options.lifetime.is_none() => {
+                options.lifetime = Some(secs.parse().ok()?);
+                rest
+            }
+            ["--port", port, rest @ ..] if options.port.is_none() => {
+                options.port = Some(port.parse().ok()?);
                 rest
             }
             _ => return None,
         };
     }
-    Some((settings, lifetime))
+    Some(options)
 }

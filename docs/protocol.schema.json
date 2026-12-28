@@ -297,6 +297,16 @@
           "type": "string"
         },
         {
+          "const": "port_not_allowed",
+          "description": "The port the broker named is outside the game's range.",
+          "type": "string"
+        },
+        {
+          "const": "port_taken",
+          "description": "The port the broker named is taken.",
+          "type": "string"
+        },
+        {
           "const": "unknown",
           "description": "A reason this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
           "type": "string"
@@ -1074,7 +1084,7 @@
       "description": "What a broker asked for: the server's name, its package and its settings.\nThe `config` text of a spawn is not part of it and is never sent back.",
       "properties": {
         "max_lifetime_secs": {
-          "description": "The longest the server lives, in seconds from the spawn.\nThe agent fills in the default, so every server it manages has one.\nLeft out for an `unmanaged` server without a record.\nAn `unmanaged` server has no limit, even when its spec holds one.",
+          "description": "The longest the server lives, in seconds from the spawn. 0 means no end.\nThe agent fills in the default, so every server it manages has one.\nLeft out for an `unmanaged` server without a record.\nAn `unmanaged` server has no limit, even when its spec holds one.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -1089,6 +1099,16 @@
         "package": {
           "description": "The package, as `repository:tag`, as `hello.packages` lists it.",
           "type": "string"
+        },
+        "port": {
+          "description": "The port the broker named. Left out when the agent picked it. The port the server has\nis in the status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "settings": {
           "additionalProperties": {
@@ -1235,7 +1255,7 @@
           "type": "string"
         },
         "max_lifetime_secs": {
-          "description": "The longest the server lives, in seconds from the spawn, 60 to 604800.\nThen the agent stops it, and it ends `stopped` with the reason `lifetime`.\nLeft out, 43200 (12 hours).",
+          "description": "The longest the server lives, in seconds from the spawn, 60 to 604800.\nThen the agent stops it, and it ends `stopped` with the reason `lifetime`.\nLeft out, 43200 (12 hours). 0 means no end.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -1250,6 +1270,16 @@
         "package": {
           "description": "The package to run, as `repository:tag`.",
           "type": "string"
+        },
+        "port": {
+          "description": "The UDP game port, 1 to 65535. Left out, the agent picks one from the package's range.\nA port that is outside the range or taken ends the server as `failed`. The agent never\npicks another one in its place.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "settings": {
           "additionalProperties": {
@@ -1297,5 +1327,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.7"
+  "x-protocol-version": "0.8"
 }

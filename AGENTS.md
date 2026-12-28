@@ -21,6 +21,7 @@ CI steps call Makefile targets only.
 - `crates/gspawn`: the agent. `main.rs` holds the commands `up`, `run`, `status` and `down`. The library keeps one module per thing it knows, such as `store`, `containers`, `packages`, `service` and `status`.
 - `crates/gspawn-devbroker`: a broker for trying the agent by hand and for tests.
 - `packages/openarena`: the sample package.
+- `packages/quake3`: a package that its user builds from their own game files. No game file and no such image is ever published.
 - `install.sh` and `tests/install/run.sh`: the installer and its test, in POSIX sh.
 - `Makefile` down to its `include` line and `mk/`: copied from the CI standard, the same in every repository. They keep the standard's header. Change gspawn's own targets below the `include` line only.
 

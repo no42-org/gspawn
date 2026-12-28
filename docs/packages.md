@@ -219,6 +219,34 @@ The command runs it first and the password file `gspawn.cfg` second, so the agen
 The port comes from the command line.
 `packages/openarena/Dockerfile` builds the image, and `make images` adds the label and tags it `ghcr.io/no42-org/gspawn-openarena:1`.
 
+## Quake 3
+
+`packages/quake3` runs Quake III Arena on ioquake3.
+The files of the game are commercial, so there is no image to pull.
+You build it on the box, from the directory `baseq3` of your own copy.
+The agent uses an image that is on the box and pulls nothing.
+Do not push this image to a registry that other people can read.
+
+The directory needs `pak0.pk3` from the game and `pak1.pk3` to `pak8.pk3` from the point release 1.32.
+The build takes every `.pk3` file in it, so custom maps come along.
+It takes nothing else, so a `server.cfg` stays out.
+
+On a box without a checkout, with the directory in `/srv/baseq3`:
+
+```sh
+repo=https://github.com/no42-org/gspawn
+curl -fsSL -o gspawn.toml https://raw.githubusercontent.com/no42-org/gspawn/v0.4.0/packages/quake3/gspawn.toml
+docker build -t ghcr.io/no42-org/gspawn-quake3:1 \
+  --build-context baseq3=/srv/baseq3 \
+  --label "org.no42.gspawn.definition=$(cat gspawn.toml)" \
+  "$repo.git#v0.4.0:packages/quake3"
+```
+
+In a checkout, `make image-quake3 BASEQ3=/srv/baseq3` does the same.
+The name must be below a prefix the box trusts.
+Give an image with other maps a new tag, such as `gspawn-quake3:2`.
+A running server keeps the image it started with.
+
 ## What a config must not do
 
 The agent's port and password win at the start.

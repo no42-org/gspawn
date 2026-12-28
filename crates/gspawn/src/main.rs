@@ -222,15 +222,20 @@ async fn up_command(options: UpOptions) -> ExitCode {
         Ok(signals) => signals,
         Err(e) => return fail(1, e),
     };
-    let interrupted = |code| fail(code, "interrupted, the box is not enrolled");
+    // Returning from main would wait for a DNS lookup of `up`, which runs on a blocking thread
+    // that nothing can interrupt.
+    let interrupted = |code| -> ! {
+        eprintln!("gspawn: interrupted, the box is not enrolled");
+        std::process::exit(code)
+    };
     // `up` comes first, so an enrollment that has finished is never reported as interrupted.
     // Dropping it removes the file it reserved.
     let done = tokio::select! {
         biased;
         done = up(&options, invite) => done,
-        _ = hangup.recv() => return interrupted(129),
-        _ = interrupt.recv() => return interrupted(130),
-        _ = terminate.recv() => return interrupted(143),
+        _ = hangup.recv() => interrupted(129),
+        _ = interrupt.recv() => interrupted(130),
+        _ = terminate.recv() => interrupted(143),
     };
     let Enrolled { config, linked } = match done {
         Ok(done) => done,

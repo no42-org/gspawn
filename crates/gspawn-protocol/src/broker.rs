@@ -166,6 +166,11 @@ pub struct Spawn {
     /// Left out, 43200 (12 hours). 0 means no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_secs: Option<u32>,
+    /// The UDP game port, 1 to 65535. Left out, the agent picks one from the package's range.
+    /// A port that is outside the range or taken ends the server as `failed`. The agent never
+    /// picks another one in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 /// The lifetime of a server whose spawn names none: 12 hours.
@@ -180,6 +185,7 @@ impl Spawn {
             package: self.package.clone(),
             settings: self.settings.clone(),
             max_lifetime_secs: Some(self.lifetime_secs()),
+            port: self.port,
         }
     }
 
@@ -198,6 +204,7 @@ impl fmt::Debug for Spawn {
             .field("settings", &self.settings)
             .field("config", &"<redacted>")
             .field("max_lifetime_secs", &self.max_lifetime_secs)
+            .field("port", &self.port)
             .finish()
     }
 }
@@ -310,6 +317,7 @@ impl Call {
                         .is_none_or(|secs| secs == 0 || (60..=604_800).contains(&secs)),
                     "max_lifetime_secs must be 0 or 60 to 604800",
                 ),
+                (spawn.port != Some(0), "port must be 1 to 65535"),
             ],
             Call::Stop { name }
             | Call::Purge { name }
@@ -560,6 +568,7 @@ mod tests {
                 settings: BTreeMap::new(),
                 config: "set sv_hostname \"Final\"\nmap oa_dm1\n".into(),
                 max_lifetime_secs: None,
+                port: None,
             },
         };
         assert_wire(
@@ -804,6 +813,7 @@ mod tests {
                 package: "arena:1".into(),
                 settings: BTreeMap::from([("dedicated".into(), "1".into())]),
                 max_lifetime_secs: Some(43200),
+                port: None,
             }
         );
         assert!(!format!("{spec:?}").contains("q3dm17"));
@@ -875,6 +885,7 @@ mod tests {
             settings: BTreeMap::new(),
             config: "set rconpassword s3cret\n".into(),
             max_lifetime_secs: None,
+            port: None,
         };
         let shown = format!("{spawn:?}");
         assert!(
@@ -927,6 +938,35 @@ mod tests {
         let spawn = parsed_spawn(&spawn_with(json!({"max_lifetime_secs": 0})));
         assert_eq!(spawn.lifetime_secs(), 0);
         assert_eq!(spawn.spec().max_lifetime_secs, Some(0));
+    }
+
+    #[test]
+    fn a_spawn_can_name_the_port() {
+        let frame = spawn_with(json!({"port": 27965}));
+        let spawn = parsed_spawn(&frame);
+        assert_eq!(spawn.port, Some(27965));
+        assert_eq!(spawn.spec().port, Some(27965));
+        assert_eq!(serde_json::to_value(&spawn).unwrap(), frame["spec"]);
+
+        let spawn = parsed_spawn(&spawn_with(json!({})));
+        assert_eq!(spawn.port, None);
+        for value in [
+            serde_json::to_value(&spawn).unwrap(),
+            serde_json::to_value(spawn.spec()).unwrap(),
+        ] {
+            assert_eq!(value.get("port"), None);
+        }
+    }
+
+    #[test]
+    fn spawn_refuses_port_0() {
+        assert_eq!(
+            answer(&spawn_with(json!({"port": 0}))).outcome,
+            Outcome::Error(ProtocolError {
+                code: ErrorCode::BadRequest,
+                message: "bad spawn request: port must be 1 to 65535".into(),
+            })
+        );
     }
 
     #[test]

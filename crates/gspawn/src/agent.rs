@@ -262,6 +262,7 @@ mod tests {
                 settings: Default::default(),
                 config: "map q3dm17\n".into(),
                 max_lifetime_secs: None,
+                port: None,
             },
         };
         agent.handle(Request { id: 1, call }).await

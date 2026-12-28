@@ -510,6 +510,7 @@ fn server(name: &str, state: ServerState) -> Server {
             package: "openarena:1".into(),
             settings: Default::default(),
             max_lifetime_secs: None,
+            port: None,
         },
         status: ServerStatus {
             state,
@@ -677,9 +678,10 @@ async fn the_prompt_spawns_from_a_config_file() {
         settings,
         config: sent,
         max_lifetime_secs,
+        port,
     } = spawn;
     assert!(settings.is_empty());
-    assert_eq!(max_lifetime_secs, None);
+    assert_eq!((max_lifetime_secs, port), (None, None));
     assert_eq!(
         (name.as_str(), package.as_str(), sent.as_str()),
         ("match-7", "openarena:1", config)

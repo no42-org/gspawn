@@ -176,6 +176,7 @@ fn an_agent_event_is_printed_with_its_details_and_escaped_text() {
                     package: "openarena:1".into(),
                     settings: Default::default(),
                     max_lifetime_secs: None,
+                    port: None,
                 },
                 status: ServerStatus {
                     state: ServerState::Failed,

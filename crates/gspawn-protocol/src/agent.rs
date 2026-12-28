@@ -207,6 +207,7 @@ mod tests {
                 package: "openarena:1".into(),
                 settings: Default::default(),
                 max_lifetime_secs: None,
+                port: None,
             },
             status: ServerStatus {
                 state,

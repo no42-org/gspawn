@@ -25,6 +25,10 @@ pub struct ServerSpec {
     /// An `unmanaged` server has no limit, even when its spec holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_secs: Option<u32>,
+    /// The port the broker named. Left out when the agent picked it. The port the server has
+    /// is in the status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 /// Where a game server is in its life.
@@ -124,6 +128,10 @@ pub enum EndReason {
     SettingNotAllowed,
     /// Every port in the game's range is taken.
     NoFreePort,
+    /// The port the broker named is outside the game's range.
+    PortNotAllowed,
+    /// The port the broker named is taken.
+    PortTaken,
     /// A reason this version of the protocol does not know. Never sent.
     /// A receiver reads any value a newer peer adds as this one.
     #[serde(other)]
@@ -228,6 +236,7 @@ mod tests {
                 package: "arena:1".into(),
                 settings: BTreeMap::new(),
                 max_lifetime_secs: None,
+                port: None,
             },
             status: ServerStatus {
                 state: ServerState::Fetching,

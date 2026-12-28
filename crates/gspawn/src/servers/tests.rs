@@ -277,6 +277,7 @@ fn unmanaged(name: &str, container_id: &str) -> Server {
             package: String::new(),
             settings: BTreeMap::new(),
             max_lifetime_secs: None,
+            port: None,
         },
         status: ServerStatus {
             state: ServerState::Unmanaged,
@@ -299,6 +300,7 @@ fn spec(name: &str) -> Spawn {
         settings: BTreeMap::new(),
         config: CONFIG.into(),
         max_lifetime_secs: None,
+        port: None,
     }
 }
 
@@ -556,6 +558,98 @@ async fn two_servers_get_two_ports() {
         (first.status.port, second.status.port),
         (Some(27960), Some(27961))
     );
+}
+
+/// `spec(name)` on the port `port`.
+fn with_port(name: &str, port: u16) -> Spawn {
+    Spawn {
+        port: Some(port),
+        ..spec(name)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_gets_the_port_its_spawn_names() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_port("k1", 27965)).await.unwrap();
+    let starting = rig.until(ServerState::Starting).await;
+    assert_eq!(starting.status.port, Some(27965));
+    assert_eq!(starting.spec.port, Some(27965));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_port_outside_the_range_ends_in_failed() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_port("k1", 28000)).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::PortNotAllowed));
+    assert_eq!(
+        failed.status.message.as_deref(),
+        Some("the package takes ports from 27960 to 27999, not 28000")
+    );
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_port_in_use_on_the_box_ends_in_failed() {
+    let mut rig = Rig::with(4, |port| port != 27965).await;
+    rig.servers.spawn(with_port("k1", 27965)).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.status.reason, Some(EndReason::PortTaken));
+    assert_eq!(
+        failed.status.message.as_deref(),
+        Some("port 27965 is taken")
+    );
+    assert_eq!(failed.status.port, None);
+    assert!(rig.calls(is_start).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_port_is_taken_until_the_server_on_it_has_ended() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_port("k1", 27965)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    rig.containers.hold_save_log(true);
+    let servers = Arc::clone(&rig.servers);
+    let stop = tokio::spawn(async move { servers.stop("k1").await });
+    rig.until(ServerState::Stopping).await;
+
+    rig.servers.spawn(with_port("k2", 27965)).await.unwrap();
+    let failed = rig.until(ServerState::Failed).await;
+    assert_eq!(failed.spec.name, "k2");
+    assert_eq!(failed.status.reason, Some(EndReason::PortTaken));
+
+    rig.containers.hold_save_log(false);
+    stop.await.unwrap().unwrap();
+    rig.servers.spawn(with_port("k2", 27965)).await.unwrap();
+    assert_eq!(
+        rig.until(ServerState::Starting).await.status.port,
+        Some(27965)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_search_skips_a_named_port() {
+    let mut rig = Rig::new().await;
+    rig.servers.spawn(with_port("k1", 27960)).await.unwrap();
+    rig.until(ServerState::Ready).await;
+    rig.servers.spawn(spec("k2")).await.unwrap();
+    assert_eq!(
+        rig.until(ServerState::Starting).await.status.port,
+        Some(27961)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_digest_counts_the_port() {
+    let rig = Rig::new().await;
+    let first = rig.servers.spawn(with_port("k1", 27965)).await.unwrap();
+    let again = rig.servers.spawn(with_port("k1", 27965)).await.unwrap();
+    assert_eq!(again, first);
+    for other in [with_port("k1", 27966), spec("k1")] {
+        let refused = rig.servers.spawn(other).await;
+        assert_eq!(error_code(refused), ErrorCode::NameConflict);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2789,16 +2883,12 @@ async fn a_claimed_port_stays_out_of_the_record_and_from_other_servers() {
     let shared = &rig.servers.shared;
     let record_of = |name: &str| shared.lock()[name].record.clone();
     let claimed = shared.claim_port(&record_of(&first), &definition);
-    assert_eq!(claimed.map(|(port, _)| port), Some(27960));
+    assert_eq!(claimed.ok().map(|(port, _)| port), Some(27960));
     // Until the commit to `starting`, nothing shows the port.
     assert_eq!(record_of(&first).server.status.port, None);
     let listed = rig.servers.attach().0;
     assert!(listed.iter().all(|s| s.status.port.is_none()), "{listed:?}");
-    assert!(
-        shared
-            .claim_port(&record_of(&second), &definition)
-            .is_none()
-    );
+    assert!(shared.claim_port(&record_of(&second), &definition).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3642,6 +3732,15 @@ async fn assert_lifetime_end(rig: &mut Rig, name: &str) {
     assert_eq!(stopped.spec.name, name);
     assert_eq!(stopped.status.reason, Some(EndReason::Lifetime));
     assert_eq!(rig.record(name).stop_asked, Some(StopReason::Lifetime));
+}
+
+#[test]
+fn the_digest_of_a_spec_without_a_port_is_the_one_of_0_3_0() {
+    // Records on the boxes hold it. Another value makes a repeated spawn a `name_conflict`.
+    assert_eq!(
+        spec_digest(&spec("k1")),
+        "7ecbd50dcd13dd79efb8bb3535de7034b34bf3b9156c6c7d1bf5e9e0419e8011"
+    );
 }
 
 #[tokio::test(start_paused = true)]

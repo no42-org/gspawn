@@ -152,6 +152,7 @@ fn spawn_call(name: &str, config: &str) -> Call {
             settings: BTreeMap::new(),
             config: config.into(),
             max_lifetime_secs: None,
+            port: None,
         },
     }
 }
@@ -816,6 +817,30 @@ async fn a_server_ends_at_its_lifetime() {
     let within = Duration::from_secs(120);
     let stopped = wait_for_state(&mut events, &name, ServerState::Stopped, within).await;
     assert_eq!(stopped.status.reason, Some(EndReason::Lifetime));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_port_goes_to_one_server_only() {
+    let broker = start_broker().await;
+    let agent = agent(&broker, "info", &[]).await;
+    let mut events = broker.events();
+    for (name, state) in [
+        ("k-port-1", ServerState::Ready),
+        ("k-port-2", ServerState::Failed),
+    ] {
+        let Call::Spawn { mut spec } = spawn_call(name, CONFIG) else {
+            unreachable!();
+        };
+        spec.port = Some(27975);
+        spec.max_lifetime_secs = Some(0);
+        result(request(&broker, &agent, Call::Spawn { spec }).await);
+        let failed = state == ServerState::Failed;
+        let server = wait_for_state(&mut events, name, state, READY_WITHIN).await;
+        assert_eq!(server.spec.max_lifetime_secs, Some(0));
+        assert_eq!(server.status.port, (!failed).then_some(27975));
+        let reason = failed.then_some(EndReason::PortTaken);
+        assert_eq!(server.status.reason, reason);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

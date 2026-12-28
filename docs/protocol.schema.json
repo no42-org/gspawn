@@ -297,6 +297,16 @@
           "type": "string"
         },
         {
+          "const": "port_not_allowed",
+          "description": "The port the broker named is outside the game's range.",
+          "type": "string"
+        },
+        {
+          "const": "port_taken",
+          "description": "The port the broker named is taken.",
+          "type": "string"
+        },
+        {
           "const": "unknown",
           "description": "A reason this version of the protocol does not know. Never sent.\nA receiver reads any value a newer peer adds as this one.",
           "type": "string"
@@ -1090,6 +1100,16 @@
           "description": "The package, as `repository:tag`, as `hello.packages` lists it.",
           "type": "string"
         },
+        "port": {
+          "description": "The port the broker named. Left out when the agent picked it. The port the server has\nis in the status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "settings": {
           "additionalProperties": {
             "type": "string"
@@ -1250,6 +1270,16 @@
         "package": {
           "description": "The package to run, as `repository:tag`.",
           "type": "string"
+        },
+        "port": {
+          "description": "The UDP game port, 1 to 65535. Left out, the agent picks one from the package's range.\nA port that is outside the range or taken ends the server as `failed`. The agent never\npicks another one in its place.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "settings": {
           "additionalProperties": {

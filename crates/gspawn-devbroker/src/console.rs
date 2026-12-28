@@ -261,6 +261,7 @@ pub async fn command(broker: &DevBroker, line: &str) -> String {
                 settings,
                 config,
                 max_lifetime_secs,
+                port: None,
             };
             ask(broker, agent_id, Call::Spawn { spec }).await
         }

@@ -228,6 +228,7 @@ mod tests {
             keep_ended_hours: None,
         };
         let host = HostFacts {
+            hostname: "box".into(),
             arch: "x86_64".into(),
             cores: 8,
             memory_bytes: 1 << 30,

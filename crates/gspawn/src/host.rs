@@ -7,6 +7,8 @@
 
 /// What the broker needs to know about this host.
 pub struct HostFacts {
+    /// The box's own host name. Empty when it has none.
+    pub hostname: String,
     /// CPU architecture as Rust names it, for example `x86_64`.
     pub arch: String,
     /// Logical cores available to this process, at least 1.
@@ -22,11 +24,22 @@ impl HostFacts {
             .try_into()
             .unwrap_or(u32::MAX);
         HostFacts {
+            hostname: hostname().trim().to_string(),
             arch: std::env::consts::ARCH.to_string(),
             cores,
             memory_bytes: total_memory(),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hostname() -> String {
+    sysinfo::System::host_name().unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
@@ -67,6 +80,7 @@ mod tests {
     fn host_facts_are_plausible() {
         let h = HostFacts::detect();
         assert!(h.cores >= 1 && h.memory_bytes > 0 && !h.arch.is_empty());
+        assert!(!h.hostname.is_empty() && h.hostname.trim() == h.hostname);
     }
 
     #[test]

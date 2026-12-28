@@ -27,7 +27,7 @@ pub enum EnrollError {
 impl From<PostError> for EnrollError {
     fn from(error: PostError) -> EnrollError {
         match error {
-            PostError::Refused(message) => EnrollError::Refused(message),
+            PostError::Refused { message, .. } => EnrollError::Refused(message),
             PostError::Unreachable(cause) => EnrollError::Unreachable(cause),
             PostError::BadResponse(what) => EnrollError::BadResponse(what),
         }

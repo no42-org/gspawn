@@ -29,8 +29,11 @@ pub(crate) struct BrokerHttp {
 /// except the broker's own refusal text.
 #[derive(Debug)]
 pub(crate) enum PostError {
-    /// The broker answered with a status other than 200. The text is printable.
-    Refused(String),
+    /// The broker answered with a status other than 200. `message` is printable.
+    Refused {
+        status: u16,
+        message: String,
+    },
     /// Carries the cause, such as a certificate the agent does not trust.
     Unreachable(String),
     BadResponse(String),
@@ -73,7 +76,10 @@ impl BrokerHttp {
         if status != reqwest::StatusCode::OK {
             let message = serde_json::from_slice::<EnrollRefusal>(&answer)
                 .map_or_else(|_| status.to_string(), |r| printable(&r.error));
-            return Err(PostError::Refused(message));
+            return Err(PostError::Refused {
+                status: status.as_u16(),
+                message,
+            });
         }
         serde_json::from_slice(&answer)
             .map_err(|_| PostError::BadResponse("the answer is not the expected JSON".into()))

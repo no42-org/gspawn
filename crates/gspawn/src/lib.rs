@@ -5,6 +5,7 @@
 
 //! The gspawn agent library.
 
+pub mod account_link;
 pub mod agent;
 pub mod artifacts;
 pub mod beneath;

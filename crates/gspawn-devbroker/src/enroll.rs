@@ -67,11 +67,18 @@ impl Enrollment {
         }
     }
 
-    /// A new credential for an agent that has an ID. Every earlier one stops working.
+    /// Drops every credential of the agent but the one it connected with.
+    pub(crate) fn settle(&self, agent_id: &str, credential: &str) {
+        let mut issued = self.issued.lock().unwrap();
+        issued
+            .credentials
+            .retain(|held, owner| owner != agent_id || held == credential);
+    }
+
+    /// One more credential for an agent that has an ID. The earlier ones keep working.
     pub(crate) fn reissue(&self, agent_id: &str) -> EnrollResponse {
         let credential = new_credential();
         let mut issued = self.issued.lock().unwrap();
-        issued.credentials.retain(|_, owner| owner != agent_id);
         issued
             .credentials
             .insert(credential.clone(), agent_id.into());

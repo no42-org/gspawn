@@ -134,6 +134,8 @@ impl AccountLinks {
                 Decision::Waiting => AccountLinkState::Pending,
                 Decision::Rejected => AccountLinkState::Rejected,
                 // A new credential each time, because the answer before may have been lost.
+                // The ones before keep working, because a poll may arrive late, after the agent
+                // stored the answer to a newer one.
                 Decision::Approved {
                     agent_id,
                     account,

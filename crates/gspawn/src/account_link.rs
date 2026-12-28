@@ -27,6 +27,13 @@ const MAX_LIFETIME_SECS: u32 = 60 * 60;
 /// The longest pause between two polls, whatever the broker says, in seconds.
 const MAX_INTERVAL_SECS: u32 = 60;
 
+/// How long the agent goes on after the time to decide is over, when its last poll failed.
+/// A decision made in time waits at the broker for 90 seconds, and a poll may take 10.
+const COLLECT_WITHIN: Duration = Duration::from_secs(60);
+
+/// The pause between two polls after the time to decide is over.
+const COLLECT_INTERVAL: Duration = Duration::from_secs(2);
+
 /// What the owner needs to approve the link. Both texts are safe to print.
 #[derive(Debug, Clone)]
 pub struct Invitation {
@@ -70,6 +77,8 @@ pub enum AccountLinkError {
 /// A link to any other site than the broker's is an error and never shown.
 /// While it waits, a broker that does not answer or answers with an error is asked again.
 /// Waits as long as the broker says, and at most an hour.
+/// When the poll at the end fails, it asks for up to a minute more, because the owner may have
+/// decided in time.
 pub async fn link_account(
     broker: &BrokerUrl,
     host: &HostFacts,
@@ -110,8 +119,8 @@ pub async fn link_account(
     let poll = AccountLinkPoll {
         poll_secret: offer.poll_secret,
     };
+    let mut next = (Instant::now() + interval).min(deadline);
     loop {
-        let next = (Instant::now() + interval).min(deadline);
         sleep_until(next).await;
         let last_failure = match http.post(broker.account_link_poll(), &poll).await {
             Ok(AccountLinkState::Approved {
@@ -133,9 +142,15 @@ pub async fn link_account(
             // The broker may be restarting, or a proxy may answer in its place.
             Err(e) => Some(EnrollError::from(e).to_string()),
         };
-        // An approval in the last seconds counts, so the poll at the deadline comes first.
-        if next == deadline {
+        let now = Instant::now();
+        // An approval in the last seconds counts, so only an answer at the deadline or later
+        // ends the wait.
+        next = if next < deadline {
+            (now + interval).min(deadline)
+        } else if last_failure.is_some() && now < deadline + COLLECT_WITHIN {
+            now + COLLECT_INTERVAL
+        } else {
             return Err(AccountLinkError::Expired { last_failure });
-        }
+        };
     }
 }

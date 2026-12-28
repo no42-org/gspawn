@@ -104,7 +104,7 @@
           "type": "object"
         },
         {
-          "description": "The box is linked. Until the agent connects, each poll answers with a new credential,\nand the one before stops working.",
+          "description": "The box is linked. Until the agent connects, each poll answers with a new credential.\nThey all work until the agent connects with one.",
           "properties": {
             "account": {
               "description": "The name of the account the box belongs to now.",

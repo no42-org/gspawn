@@ -138,8 +138,10 @@ The broker answers `200` with an `AccountLinkState` body.
 
 An `approved` answer can get lost, and the agent then polls again.
 Until the agent connects, the broker answers each poll with the same agent ID and a new credential.
-The credential before stops working.
-Once the agent has connected, the state is `expired`.
+All of them work until the agent connects with one.
+Then the broker drops the others, and the state is `expired`.
+A broker must not drop them earlier.
+A poll that the agent gave up on can arrive after the agent has stored the answer to a newer one, and the stored credential must still work.
 
 `expires_in_secs` limits the decision, not its collection.
 The agent's last poll reaches the broker after the time is over, because the agent's clock starts later.
@@ -147,6 +149,7 @@ So the broker takes no decision after that time, and keeps one that was made in 
 
 Every other answer to a poll, and none at all, counts as a broker that is away for a moment.
 The agent polls again until the time is over, with a last poll at the very end.
+When that last poll fails, the agent asks again for up to 60 seconds, because the owner may have decided in time.
 The agent never follows a redirect on either call.
 
 ## Connecting

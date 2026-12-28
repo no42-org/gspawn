@@ -58,8 +58,8 @@ pub struct AccountLinkPoll {
 pub enum AccountLinkState {
     /// The owner has not decided yet.
     Pending,
-    /// The box is linked. Until the agent connects, each poll answers with a new credential,
-    /// and the one before stops working.
+    /// The box is linked. Until the agent connects, each poll answers with a new credential.
+    /// They all work until the agent connects with one.
     Approved {
         enrollment: EnrollResponse,
         /// The name of the account the box belongs to now.

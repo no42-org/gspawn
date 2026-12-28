@@ -1081,23 +1081,26 @@ async fn an_account_link_is_pending_until_it_is_approved() {
 }
 
 #[tokio::test]
-async fn a_repeated_poll_replaces_the_credential_until_the_agent_connects() {
+async fn every_credential_of_a_link_works_until_the_agent_connects_with_one() {
     let broker = start().await;
     let addr = broker.addr();
     let offer = ask_for_link(addr).await;
     assert!(broker.approve_link(&offer.code, "ronny", Some("box-1")));
-    let (first_id, first) = poll_enrollment(addr, &offer.poll_secret).await;
-    let (second_id, second) = poll_enrollment(addr, &offer.poll_secret).await;
-    assert_eq!(first_id, second_id);
-    assert_ne!(first, second);
+    let (agent_id, stored) = poll_enrollment(addr, &offer.poll_secret).await;
+    // A poll the agent gave up on, which reaches the broker late.
+    let (late_id, late) = poll_enrollment(addr, &offer.poll_secret).await;
+    assert_eq!(agent_id, late_id);
+    assert_ne!(stored, late);
 
-    let mut voided = connect(addr, Some(&first)).await;
-    assert_closed_with(&mut voided, CloseReason::Unauthorized).await;
-    let _agent = welcomed(addr, &second_id, &second).await;
+    let _agent = welcomed(addr, &agent_id, &stored).await;
+    let mut dropped = connect(addr, Some(&late)).await;
+    assert_closed_with(&mut dropped, CloseReason::Unauthorized).await;
     assert_eq!(
         poll_link(addr, &offer.poll_secret).await,
         AccountLinkState::Expired
     );
+    // The credential the agent uses stays good for its next connection.
+    welcomed(addr, &agent_id, &stored).await;
 }
 
 #[tokio::test]

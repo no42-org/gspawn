@@ -178,7 +178,11 @@ async fn an_expired_link_is_an_error() {
 #[tokio::test]
 async fn an_expiry_names_the_failure_of_the_last_poll() {
     let addr = scripted(|addr| vec![offer(&page(addr), 1, 1)]).await;
-    let err = error(addr).await.to_string();
+    let (task, invitation) = linking(addr);
+    invitation.await.unwrap();
+    // Every poll from here on fails, so the clock may jump over the waiting.
+    tokio::time::pause();
+    let err = task.await.unwrap().unwrap_err().to_string();
     assert!(
         err.starts_with("the link expired, run gspawn up again; the last poll failed: "),
         "{err}"
@@ -283,6 +287,20 @@ async fn an_approval_after_the_last_regular_poll_reaches_the_agent() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(broker.approve_link(&code, "ronny", None));
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_last_poll_is_tried_again() {
+    let addr = scripted(|addr| {
+        vec![
+            offer(&page(addr), 1, 60),
+            Send("502 Bad Gateway", String::new()),
+            HangUp,
+            ok(APPROVED),
+        ]
+    })
+    .await;
+    outcome(addr).await.unwrap();
 }
 
 #[tokio::test]

@@ -478,7 +478,7 @@ mod tests {
                     password: "s3cret".into(),
                 }],
             }),
-            json!({"type": "welcome", "protocol": "0.7", "registry_logins": [
+            json!({"type": "welcome", "protocol": "0.8", "registry_logins": [
                 {"registry": "registry.example.org", "username": "pull", "password": "s3cret"}
             ]}),
         );

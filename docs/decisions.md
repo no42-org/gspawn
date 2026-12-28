@@ -3,6 +3,25 @@
 This page records decisions that shape gspawn and that the code alone does not explain.
 Each entry says what was decided and why.
 
+## Servers that stay (v0.4.0)
+
+### The broker may name the port
+
+Players keep the address they were given, so a server that starts again needs the port it had.
+The agent never picks another port in its place, because the broker would then hand out a wrong address.
+A failed start is easy to see, and a server on an unexpected port is not.
+
+### A server may have no end
+
+A lifetime protects a box from servers that a broker forgot.
+A broker that keeps a list of servers does not forget them, so it may ask for no end with a lifetime of 0.
+The default stays 12 hours.
+
+### The Quake 3 image is built by its user
+
+The game files are commercial, so the repository holds only the definition and the build.
+The build takes the files from the owner's own copy, and no workflow runs it.
+
 ## Account links (v0.3.0)
 
 ### A box is linked by its broker, not by an identity provider

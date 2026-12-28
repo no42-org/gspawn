@@ -94,7 +94,7 @@ It never repeats what the label says.
 | Key | Type | Rule |
 | --- | --- | --- |
 | **`console`** | string | `openarena` or `quake3`. Picks the RCON dialect of the agent's console. |
-| **`ports`** | table | `{ first = 27960, last = 27999 }`. UDP ports, `first` from 1, `first` at most `last`. Each server gets the lowest port that no live server holds and the box has free. |
+| **`ports`** | table | `{ first = 27960, last = 27999 }`. UDP ports, `first` from 1, `first` at most `last`. Each server gets the port its `spawn` names, or else the lowest one that no live server holds and the box has free. |
 | **`user`** | string | `uid:gid`, both numbers, and neither is 0. The container runs as this user when the agent runs as root. Otherwise it runs as the agent's own user. |
 | **`data_dir`** | string | Absolute path in the container. The server's own directory on the box is mounted here read-write. |
 | **`config_path`** | string | Relative path below `data_dir` that names a file, with no `..`. The agent writes the broker's `config` text there before the start, and deletes the file when the server ends. It leaves the file when a directory on the way is a link. It also leaves it for a server listed as `unmanaged` whose definition the agent cannot read, until the server is dropped. |

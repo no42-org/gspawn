@@ -1,11 +1,11 @@
 # gspawn wire protocol
 
 This is the contract between a gspawn agent and its broker.
-It describes protocol version 0.7.
+It describes protocol version 0.8.
 The agent dials out to the broker, so the broker needs no route to the agent's host.
 The broker sends the requests `list`, `spawn`, `stop`, `purge`, `command`, `status` and `logs`.
 The agent answers each with a reply and reports what happens to its servers as `server_state` events.
-[Changes in 0.7](#changes-in-07) lists what differs from 0.6, [Changes in 0.6](#changes-in-06) what differs from 0.5, [Changes in 0.5](#changes-in-05) what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
+[Changes in 0.8](#changes-in-08) lists what differs from 0.7, [Changes in 0.7](#changes-in-07) what differs from 0.6, [Changes in 0.6](#changes-in-06) what differs from 0.5, [Changes in 0.5](#changes-in-05) what differs from 0.4, [Changes in 0.4](#changes-in-04) what differs from 0.3, [Changes in 0.3](#changes-in-03) what differs from 0.2, and [Changes in 0.2](#changes-in-02) what differs from 0.1.
 
 The messages are defined by [protocol.schema.json](protocol.schema.json).
 The schema is generated from the Rust types in `crates/gspawn-protocol` with `make schema`.
@@ -171,7 +171,7 @@ It states the agent's protocol version, ID, host facts, packages and servers.
 ```json
 {
   "type": "hello",
-  "protocol": "0.7",
+  "protocol": "0.8",
   "agent_id": "agent-1",
   "agent_version": "0.1.0",
   "arch": "x86_64",
@@ -195,7 +195,7 @@ It can also carry registry logins for the agent's image pulls.
 ```json
 {
   "type": "welcome",
-  "protocol": "0.7",
+  "protocol": "0.8",
   "registry_logins": [
     {"registry": "registry.example.org", "username": "pull", "password": "s3cret"}
   ]
@@ -319,7 +319,8 @@ It has these members:
 | `name` | The server's name. The broker picks it, and it is unique on one agent. See [Names](#names). |
 | `package` | The package, as `repository:tag`, in the form `hello.packages` lists. |
 | `settings` | The startup settings the broker chose, by name. Left out when there are none. A setting the broker left out is not listed, even though the agent used the default. |
-| `max_lifetime_secs` | The longest the server lives, in seconds from the spawn. The agent fills in the default, 43200, so every server it manages has it. See [spawn](#spawn). |
+| `max_lifetime_secs` | The longest the server lives, in seconds from the spawn. The agent fills in the default, 43200, so every server it manages has it. `0` means no end. See [spawn](#spawn). |
+| `port` | The port the broker named. Left out when the agent picked it. The port the server has is in the `status`. |
 
 The `config` text of a `spawn` is not part of the spec.
 The agent never sends it back, in a reply, an event or a `list`.
@@ -341,7 +342,7 @@ A member that does not apply is left out, never sent as `null`.
 | `log_tail` | At most the last 50 lines of the server's log, oldest first. |
 | `container_id` | The Docker container's ID. |
 
-An `unmanaged` server without a record has no package, no settings and no `max_lifetime_secs`.
+An `unmanaged` server without a record has no package, no settings, no `max_lifetime_secs` and no `port` in its `spec`.
 Its `spec` holds its name and an empty `package`.
 
 ### Names
@@ -414,6 +415,8 @@ After that it kills the container and the server fails with `start_timeout`.
 | `no_definition` | `failed` | The image has no definition label, or the label is invalid. The message is a fixed reason, such as `the image has no definition label`. |
 | `setting_not_allowed` | `failed` | The package has no setting of that name, or does not admit the value. The message names the setting. |
 | `no_free_port` | `failed` | Every port in the definition's range is taken. |
+| `port_not_allowed` | `failed` | The port the `spawn` names is outside the definition's range. The message names the range. |
+| `port_taken` | `failed` | The port the `spawn` names is held by another server, or is in use on the box. |
 | `agent_restarted` | `failed` | The agent restarted while the server was `fetching` without its config, or `starting` with no container yet, and cannot resume it. |
 
 An ended server stays in the list for the retention time, and keeps its name.
@@ -521,7 +524,7 @@ The broker picks the server's name.
 }
 ```
 
-`spec` has the members `name`, `package`, `settings`, `config` and `max_lifetime_secs`.
+`spec` has the members `name`, `package`, `settings`, `config`, `max_lifetime_secs` and `port`.
 `name` follows the rule in [Names](#names).
 `package` names a package as `repository:tag`.
 A package is a Docker image below a trusted registry prefix of the agent.
@@ -561,18 +564,27 @@ The `spec` that the agent returns lists the settings the broker sent, and not th
 `max_lifetime_secs` is optional.
 It is the longest the server lives, in seconds, counted from the moment the agent accepts the `spawn`.
 Left out, it is 43200, which is 12 hours.
+`0` means that the server has no end and runs until something stops it.
 At that age the agent stops the server the way `stop` does, in every state before the end, `fetching` included.
 The server then ends `stopped` with reason `lifetime`.
 A `stop` and the lifetime can meet.
 The first one sets the reason.
 The `spec` that the agent returns holds the lifetime, with the default filled in.
 
+`port` is optional.
+It is the UDP game port, for a server whose address players already have.
+Left out, the agent picks the lowest free port of the definition's range.
+The agent never picks another port in place of the one named.
+A port outside the range ends the server as `failed` with `port_not_allowed`, and one that is taken with `port_taken`.
+A server holds its port until it has ended.
+
 What the agent does depends on the server that holds the name now.
-Two specs are the same when `package`, `config`, `settings` and `max_lifetime_secs` are the same.
+Two specs are the same when `package`, `config`, `settings`, `max_lifetime_secs` and `port` are the same.
 The name is the key and is not part of the comparison.
 Two sets of settings are the same when they hold the same names with the same values.
 A setting sent with its default value differs from a setting left out.
 A `max_lifetime_secs` left out is the same as 43200.
+A `port` left out differs from every named one, even from the port the server has.
 
 | The name is held by | The agent |
 | --- | --- |
@@ -876,7 +888,8 @@ The agent refuses a request with `bad_request` when a member breaks its limit.
 | `package` | A package name: `repository:tag`, each part 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. |
 | `config` | At most 65536 bytes, no NUL. May be empty. |
 | `settings` | At most 32 members. May be left out. |
-| `max_lifetime_secs` | 60 to 604800. May be left out, which means 43200. |
+| `max_lifetime_secs` | 0, or 60 to 604800. May be left out, which means 43200. |
+| `port` | 1 to 65535. May be left out, and then the agent picks one. |
 | name of a setting | 1 to 64 characters from `a-z`, `0-9` and `_`. |
 | value of a setting | 1 to 64 bytes of visible ASCII. The definition of the package narrows this further. |
 | `name` of a `stop`, `purge`, `command`, `status`, `logs`, `artifacts` or `upload` | A server name, or the `unmanaged.` form of [Unmanaged servers](#unmanaged-servers). |
@@ -1034,6 +1047,7 @@ A leftover container then fails the start.
 
 The record holds the server's deadline as wall clock time.
 It is the time of the spawn plus its `max_lifetime_secs`.
+A server with a `max_lifetime_secs` of 0 has none.
 The agent reads it against the clock once, when it carries on with the server.
 A deadline that passed while the agent was down takes effect at the start.
 The agent stops the server at once, and it ends `stopped` with reason `lifetime`.
@@ -1101,6 +1115,8 @@ A broker must in turn protect the agents.
   With another spec it is `name_conflict`.
   Pick a fresh name for each new match.
   Or `purge` the ended server first, which frees its name at once.
+- To start a server again on the port it had, wait until the first one has ended.
+  Until then the port is taken, and the new server ends `failed` with `port_taken`.
 - Read `unknown_server` from a `purge` as success.
   The server is gone.
 - Fetch the artifacts of an ended server within the retention time.
@@ -1176,6 +1192,15 @@ A message with an unknown `type` and an `id` is a request, and the agent answers
 
 While the major is 0, a new minor may also break compatibility.
 The version check does not catch such a break, because it compares majors only.
+
+## Changes in 0.8
+
+- `spawn` and the server spec gain the optional member `port`, the UDP port the server must get.
+  It counts for the spec.
+- New end reasons `port_not_allowed` and `port_taken`, both with `failed`.
+- `max_lifetime_secs` takes `0`, which means no end.
+- An agent older than 0.8 ignores `port` and picks a port itself, and it refuses a `max_lifetime_secs` of 0 with `bad_request`.
+  A broker that needs either looks at the `protocol` of the `hello`.
 
 ## Changes in 0.7
 

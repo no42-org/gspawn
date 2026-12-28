@@ -1327,5 +1327,5 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gspawn protocol",
-  "x-protocol-version": "0.7"
+  "x-protocol-version": "0.8"
 }

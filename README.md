@@ -15,6 +15,7 @@ The first release is [v0.1.0](https://github.com/no42-org/gspawn/releases/tag/v0
 The decisions behind the last milestone are in [docs/decisions.md](docs/decisions.md).
 The agent runs game servers in Docker.
 OpenArena ships as the sample package.
+A [Quake 3 package](docs/packages.md#quake-3) is built from your own game files.
 
 The agent does this today:
 
@@ -27,7 +28,8 @@ The agent does this today:
 - pulls a package from a registry that needs a login, with a login the broker sends
 - lists the packages on the box in its `hello`
 - starts a server with the startup settings a `spawn` sets, such as `dedicated`, when the package's definition declares them
-- stops a server when its lifetime runs out
+- stops a server when its lifetime runs out, or lets it run without an end
+- gives a server the port the broker names, or picks a free one
 - keeps the log of an ended server and reads the newest lines of a server's log
 - keeps an ended server for a retention time, or until the broker purges it
 - lists the files an ended server left, with size and SHA-256: what the globs of its package's `artifacts` match, and its server log
@@ -209,7 +211,7 @@ On a Mac or Windows machine you can still run the tests, see [Makefile targets](
    The broker terminal prints `approved KDWP-TRXM` and `enrolled agent-1`, and then this line when the service connects:
 
    ```text
-   connected agent-1 (agent 0.3.0, protocol 0.7, x86_64, 2 cores, 4112908288 bytes of memory)
+   connected agent-1 (agent 0.3.0, protocol 0.8, x86_64, 2 cores, 4112908288 bytes of memory)
    ```
 
 4. Check the agent in the first terminal.
@@ -395,7 +397,7 @@ After `sudo systemctl restart gspawn`, it finds the running servers again and th
 | `approve <code> [box-name]` | Approve the account link with this code, for the account `dev`. The box gets its host name when no name is given. |
 | `reject <code>` | Reject the account link with this code. |
 | `list <agent_id>` | Ask an agent for its servers and print the reply. |
-| `spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]... [--lifetime <secs>]` | Start a server named `<name>`. `package` is a package name, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. The agent stops the server after `--lifetime` seconds, 60 to 604800, or after 12 hours. |
+| `spawn <agent_id> <name> <package> <config-file> [--set <name> <value>]... [--lifetime <secs>] [--port <port>]` | Start a server named `<name>`. `package` is a package name, as `repository:tag`. The config file's text is sent as the config. Each `--set` sets a startup setting of the package. The agent stops the server after `--lifetime` seconds, 60 to 604800, or after 12 hours. With `--lifetime 0` it never does. `--port` names the port, and without it the agent picks one. |
 | `stop <agent_id> <name>` | Stop a server. |
 | `purge <agent_id> <name>` | Delete an ended server with its container and its files. |
 | `logs <agent_id> <name> [lines]` | Print the newest log lines of a server, 1 to 1000, 50 if left out. |

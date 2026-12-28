@@ -130,6 +130,27 @@ async fn an_approved_link_returns_the_enrollment_and_the_names() {
 }
 
 #[tokio::test]
+async fn the_dev_broker_can_be_reached_by_a_name() {
+    let broker = start().await;
+    let named = format!("http://localhost:{}", broker.addr().port());
+    let url = BrokerUrl::parse(&named, true).unwrap();
+    let mut shown = None;
+    let err = link_account(
+        &url,
+        &HostFacts::detect(),
+        &Trust::new(None).unwrap(),
+        |invitation| {
+            assert!(broker.reject_link(&invitation.code));
+            shown = Some(invitation.url.clone());
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AccountLinkError::Rejected), "{err:?}");
+    assert!(shown.unwrap().starts_with(&format!("{named}/link/")));
+}
+
+#[tokio::test]
 async fn a_rejected_link_is_an_error() {
     let broker = start().await;
     let (task, invitation) = linking(broker.addr());
@@ -199,8 +220,12 @@ async fn a_link_to_another_site_is_never_shown() {
         let (task, invitation) = linking(addr);
         let err = task.await.unwrap().unwrap_err();
         assert!(
-            matches!(err, AccountLinkError::ForeignUrl),
+            matches!(err, AccountLinkError::ForeignUrl { .. }),
             "{url}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("the broker sent a link to another site, expected one at http://{addr}")
         );
         assert!(invitation.await.is_err(), "{url} was shown");
     }

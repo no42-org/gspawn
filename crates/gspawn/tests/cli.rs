@@ -947,7 +947,7 @@ async fn up_exits_1_when_the_link_is_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn up_leaves_nothing_behind_when_a_signal_ends_the_wait() {
     let broker = start_broker().await;
-    for (signal, code) in [(Signal::INT, 130), (Signal::TERM, 143)] {
+    for (signal, code) in [(Signal::HUP, 129), (Signal::INT, 130), (Signal::TERM, 143)] {
         let dir = tempfile::tempdir().unwrap();
         let etc = dir.path().join("etc");
         let linking = Linking::start(&broker, &etc.join("agent.toml"));

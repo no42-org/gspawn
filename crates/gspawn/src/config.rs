@@ -64,6 +64,11 @@ impl BrokerUrl {
         self.join(&["link", "poll"])
     }
 
+    /// The broker's scheme, host and port, such as `https://broker.example`.
+    pub fn origin(&self) -> String {
+        self.0.origin().ascii_serialization()
+    }
+
     /// True when `url` has the broker's scheme, host and port, and no user name or password.
     pub fn is_origin_of(&self, url: &Url) -> bool {
         url.origin() == self.0.origin() && url.username().is_empty() && url.password().is_none()

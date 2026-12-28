@@ -47,8 +47,11 @@ pub struct Linked {
 pub enum AccountLinkError {
     #[error("this broker offers no links, pass an enrollment token in GSPAWN_TOKEN")]
     NotOffered,
-    #[error("the broker sent a link to another site")]
-    ForeignUrl,
+    #[error("the broker sent a link to another site, expected one at {expected}")]
+    ForeignUrl {
+        /// The broker's own scheme, host and port.
+        expected: String,
+    },
     #[error("the link was rejected in the browser")]
     Rejected,
     #[error(
@@ -91,7 +94,9 @@ pub async fn link_account(
     let url = Url::parse(&offer.url)
         .ok()
         .filter(|url| broker.is_origin_of(url))
-        .ok_or(AccountLinkError::ForeignUrl)?;
+        .ok_or_else(|| AccountLinkError::ForeignUrl {
+            expected: broker.origin(),
+        })?;
 
     let lifetime = offer.expires_in_secs.clamp(1, MAX_LIFETIME_SECS);
     let interval = offer.poll_interval_secs.clamp(1, MAX_INTERVAL_SECS);

@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Json, State};
+use axum::http::{HeaderMap, StatusCode, header::HOST};
 use gspawn_protocol::{AccountLinkOffer, AccountLinkPoll, AccountLinkRequest, AccountLinkState};
 use rand::distr::{Alphanumeric, SampleString};
 use tokio::sync::broadcast;
@@ -185,11 +186,16 @@ fn new_code() -> String {
 }
 
 /// The `POST /link` handler.
+/// The page is on the host the agent called, because the agent refuses any other.
 pub(crate) async fn start(
     State(app): State<App>,
+    headers: HeaderMap,
     Json(request): Json<AccountLinkRequest>,
-) -> Json<AccountLinkOffer> {
-    Json(app.shared.account_links.offer(&app.base, request))
+) -> Result<Json<AccountLinkOffer>, StatusCode> {
+    let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+    let host = host.ok_or(StatusCode::BAD_REQUEST)?;
+    let base = format!("{}://{host}", app.scheme);
+    Ok(Json(app.shared.account_links.offer(&base, request)))
 }
 
 /// The `POST /link/poll` handler.

@@ -69,8 +69,11 @@ impl Acceptor {
 
     /// The broker's own URL, without a trailing slash.
     pub(crate) fn base(&self) -> String {
-        let scheme = if self.tls.is_some() { "https" } else { "http" };
-        format!("{scheme}://{}", self.addr)
+        format!("{}://{}", self.scheme(), self.addr)
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.tls.is_some() { "https" } else { "http" }
     }
 
     /// Serves until the returned run is stopped.
@@ -92,7 +95,7 @@ impl Acceptor {
             .with_state(App {
                 shared: self.shared.clone(),
                 stop: stop_tx.subscribe(),
-                base: self.base(),
+                scheme: self.scheme(),
             });
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();

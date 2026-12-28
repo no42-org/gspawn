@@ -213,9 +213,12 @@ async fn main() -> ExitCode {
 /// `gspawn up`: enrolls, by token or by a link it prints, then starts the service.
 /// A signal before the box is enrolled ends it with 128 plus the signal's number.
 async fn up_command(options: UpOptions) -> ExitCode {
-    let signals = signal(SignalKind::interrupt())
-        .and_then(|interrupt| Ok((interrupt, signal(SignalKind::terminate())?)));
-    let (mut interrupt, mut terminate) = match signals {
+    // A lost SSH session hangs up, which is likely while a person looks for a browser.
+    let signals = signal(SignalKind::hangup()).and_then(|hangup| {
+        let interrupt = signal(SignalKind::interrupt())?;
+        Ok((hangup, interrupt, signal(SignalKind::terminate())?))
+    });
+    let (mut hangup, mut interrupt, mut terminate) = match signals {
         Ok(signals) => signals,
         Err(e) => return fail(1, e),
     };
@@ -225,6 +228,7 @@ async fn up_command(options: UpOptions) -> ExitCode {
     let done = tokio::select! {
         biased;
         done = up(&options, invite) => done,
+        _ = hangup.recv() => return interrupted(129),
         _ = interrupt.recv() => return interrupted(130),
         _ = terminate.recv() => return interrupted(143),
     };

@@ -142,8 +142,8 @@ struct Shared {
 struct App {
     shared: Arc<Shared>,
     stop: watch::Receiver<bool>,
-    /// The broker's own URL, such as `http://127.0.0.1:8787`.
-    base: String,
+    /// `https` when serving TLS, else `http`.
+    scheme: &'static str,
 }
 
 impl DevBroker {

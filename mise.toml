@@ -3,7 +3,7 @@
 # The versions here are initial pins: Renovate bumps them in each repository and in this file.
 [tools]
 actionlint = "1.7.12"
-zizmor = "1.33.1"
+zizmor = "1.34.0"
 gitleaks = "8.30.1"
 semgrep = "1.190.0"
 docker-cli = "29.10.2"

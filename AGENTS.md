@@ -8,6 +8,7 @@ A Rust agent that runs game servers in Docker on a Linux box and dials out to a 
 - `make check`: the format check, clippy with warnings as errors, shellcheck, actionlint, zizmor, gitleaks, all tests and a release build. CI runs this.
 - `make commitlint` and `make audit`: the commit messages of the branch, and `cargo audit`. CI runs both.
 - `make msrv`: builds on the minimum Rust version, 1.88.
+- `make fuzz`: runs each fuzz target for `FUZZ_SECONDS` seconds, by default 60.
 - `make integration-linux`: the integration tests in a Linux container. They start a real game server and remove every container that carries the gspawn agent label.
 - `make schema`: regenerates `docs/protocol.schema.json` after a change of the protocol types.
 - `make release-build`: the release files in `dist/`. See `RELEASING.md`.
@@ -20,6 +21,7 @@ CI steps call Makefile targets only.
 - `crates/gspawn-protocol`: the wire types and the JSON Schema. `docs/protocol.md` describes them, and a change of the types needs `make schema`.
 - `crates/gspawn`: the agent. `main.rs` holds the commands `up`, `run`, `status` and `down`. The library keeps one module per thing it knows, such as `store`, `containers`, `packages`, `service` and `status`.
 - `crates/gspawn-devbroker`: a broker for trying the agent by hand and for tests.
+- `fuzz`: a `cargo-fuzz` target for each parser of outside text. A new such parser gets one.
 - `packages/openarena`: the sample package.
 - `packages/quake3`: a package that its user builds from their own game files. No game file and no such image is ever published.
 - `install.sh` and `tests/install/run.sh`: the installer and its test, in POSIX sh.

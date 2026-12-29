@@ -50,7 +50,7 @@ include $(foreach e,$(ECOSYSTEMS),mk/$(e).mk) mk/common.mk
 
 # Below this line: what only gspawn has. The lines above are the same in every repository.
 
-.PHONY: msrv schema images image-quake3 image-publish integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
+.PHONY: fuzz msrv schema images image-quake3 image-publish integration integration-tests integration-linux dist-archive dist-sums dist tag-check install-test
 
 # rust.mk lints the default features only. The integration tests sit behind a feature,
 # so clippy runs a second time with it.
@@ -69,6 +69,24 @@ release-build::
 msrv:
 	rustup toolchain install 1.88 --profile minimal
 	cargo +1.88 check --workspace --all-targets
+
+# How long each fuzz target runs, in seconds. `make -j4 fuzz` runs the targets side by side.
+FUZZ_SECONDS ?= 60
+FUZZ_RUNS := $(patsubst fuzz/fuzz_targets/%.rs,fuzz-run-%,$(wildcard fuzz/fuzz_targets/*.rs))
+.PHONY: fuzz-build $(FUZZ_RUNS)
+fuzz: $(FUZZ_RUNS)
+
+# No sanitizer: it needs a nightly toolchain and finds memory errors, which safe Rust does not have.
+# The target is named, because a prebuilt cargo-fuzz otherwise picks the musl target it was built for.
+FUZZ_FLAGS = --sanitizer none --target $(shell rustc -vV | sed -n 's/^host: //p')
+
+fuzz-build:
+	@$(call require,cargo-fuzz)
+	cargo fuzz build $(FUZZ_FLAGS)
+
+$(FUZZ_RUNS): fuzz-run-%: fuzz-build
+	@mkdir -p fuzz/corpus/$*
+	cargo fuzz run $(FUZZ_FLAGS) $* fuzz/corpus/$* fuzz/seeds/$* -- -max_total_time=$(FUZZ_SECONDS)
 
 # Regenerate the protocol JSON Schema from the Rust types.
 # Writes a temporary file first, so a failed build leaves the old schema in place.

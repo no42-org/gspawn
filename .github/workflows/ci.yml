@@ -50,10 +50,11 @@ jobs:
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
         with:
           queries: security-and-quality
-          # The integration tests are whole files, which no cfg leaves out.
+          # The integration tests and the fuzz targets are whole files, which no cfg leaves out.
           config: |
             paths-ignore:
               - crates/*/tests
+              - fuzz
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
   # Not a gate: the input is random, so an unrelated pull request could trip over an old bug.
   fuzz:

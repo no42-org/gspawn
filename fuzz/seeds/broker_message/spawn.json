@@ -1,0 +1,1 @@
+{"type":"spawn","id":1,"spec":{"name":"match-7","package":"openarena:1","settings":{"gametype":"4"},"config":"map oa_dm1","max_lifetime_secs":0,"port":27960}}

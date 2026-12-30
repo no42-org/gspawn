@@ -556,6 +556,7 @@ It needs no Docker.
 | `make integration-tests` | Docker, the image from `make images`, host networking | Runs the integration tests with cargo and nothing else. |
 | `make integration-linux` | Docker on any host, such as OrbStack or Docker Desktop | Builds the image on the host, then runs `make integration-tests` in a Rust container that shares the Docker daemon's network. The repository is mounted at the same path inside. |
 | `make install-test` | Linux with systemd, Docker and `sudo` | Writes the release for the host's architecture to `dist/` with `dist-archive` and `dist-sums`, installs it with `install.sh`, and drives `gspawn up`, `status` and `down` through the installed service. It changes the machine it runs on, so it is meant for CI. |
+| `make fuzz` | `make setup` | Feeds generated input to each parser that reads text from outside the agent, for `FUZZ_SECONDS` seconds each, by default 60. `make -j4 fuzz` runs them side by side. A failing input lands in `fuzz/artifacts/`. |
 | `make msrv` | `rustup` | Builds on the minimum Rust version. |
 | `make sbom` | `make setup` | Writes a CycloneDX SBOM of the agent to `dist/`. |
 | `make schema` | | Regenerates the JSON Schema. |

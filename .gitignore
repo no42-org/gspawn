@@ -13,3 +13,7 @@ openspec/
 # Build output
 build/
 dist/
+
+# What make fuzz finds
+fuzz/corpus/
+fuzz/artifacts/

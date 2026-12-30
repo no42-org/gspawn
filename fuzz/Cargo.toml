@@ -1,0 +1,49 @@
+# Copyright 2026 Ronny Trommer <ronny@no42.org>
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "gspawn-fuzz"
+description = "Fuzz targets for the parsers that read text from outside the agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# cargo-fuzz looks for this key.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+gspawn = { path = "../crates/gspawn" }
+gspawn-protocol.workspace = true
+libfuzzer-sys = "0.4.13"
+serde_json.workspace = true
+
+[[bin]]
+name = "broker_message"
+path = "fuzz_targets/broker_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "definition"
+path = "fuzz_targets/definition.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "artifact_globs"
+path = "fuzz_targets/artifact_globs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_url"
+path = "fuzz_targets/broker_url.rs"
+test = false
+doc = false
+bench = false

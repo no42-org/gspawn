@@ -22,7 +22,6 @@ permissions:
   contents: read
 
 env:
-  MISE_VERSION: 2026.10.8
   MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS: go,node,rust
 
 jobs:
@@ -38,7 +37,8 @@ jobs:
       # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
       - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7  # v5.8.0
         with:
-          version: ${{ env.MISE_VERSION }}
+          # Written out in every workflow, because Renovate does not update it in a variable.
+          version: 2026.12.21
           install: false  # make setup installs the tools
           cache: false  # the job caches the tools together with the build
       - name: Cache paths
@@ -116,7 +116,7 @@ jobs:
       # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
       - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7  # v5.8.0
         with:
-          version: ${{ env.MISE_VERSION }}
+          version: 2026.12.21
           install: false  # make setup installs the tools
           cache: false  # the job caches the tools together with the build
       # The same cache as check: the cargo tools compile for minutes on a cold runner.

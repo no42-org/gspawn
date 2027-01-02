@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
       # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
-      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7  # v5.8.0
+      - uses: jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f  # v5.9.1
         with:
           # Written out in every workflow, because Renovate does not update it in a variable.
           version: 2026.12.21
@@ -114,7 +114,7 @@ jobs:
         with:
           persist-credentials: false
       # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
-      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7  # v5.8.0
+      - uses: jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f  # v5.9.1
         with:
           version: 2026.12.21
           install: false  # make setup installs the tools

@@ -69,7 +69,7 @@ jobs:
       # An action pinned by commit in place of the standard's `curl | sh`, which runs an installer no hash pins.
       - uses: jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f  # v5.9.1
         with:
-          version: 2026.12.23
+          version: 2027.1.1
           install: false  # make setup installs the tools
           cache: false  # a job that publishes restores no cache
       - run: make setup

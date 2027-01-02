@@ -612,7 +612,7 @@ dependencies = [
 [[package]]
 name = "gcon"
 version = "0.1.0"
-source = "git+https://github.com/no42-org/gcon?rev=d8be130cdcf689c45ca411c6c51893344577bf16#d8be130cdcf689c45ca411c6c51893344577bf16"
+source = "git+https://github.com/no42-org/gcon?rev=6bce1a70abb195838e384ca469ae91a8ad12f471#6bce1a70abb195838e384ca469ae91a8ad12f471"
 dependencies = [
  "tokio",
 ]
